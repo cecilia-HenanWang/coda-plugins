@@ -1,3 +1,5 @@
+# A2.md
+
 # A2 · 备好 Agent/UI 盲测前置环境并补全规约
 
 - 角色：architect / senior（claude-sdk · claude-opus-5-5 · xhigh）
