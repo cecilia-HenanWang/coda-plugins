@@ -13,10 +13,11 @@ export function formatInstructions(settings = readSettings()) {
     return `研究记忆的记忆目录设置有误（${error.message}），记忆工具会拒绝；请用户在插件设置里改成仓库内的相对目录，改好前不要使用 memory_engine_* 工具。`;
   }
   return [
-    `当前目录已启用研究记忆：开工前先调 memory_engine_wake，按返回的 next 继续调，直到结果里 awake 为 true；记忆在 ${dir}/，随仓库提交。`,
-    '调用 memory_engine_* 工具时省略 target，即作用于当前项目；结果里带 nap 时立刻用 memory_engine_nap 完成压缩。',
-    '子 Agent 不得写记忆（不调 note、nap、forget）。',
-    '详见 Skill research-memory。',
+    '当前目录已启用研究记忆：开工前先调 memory_engine_wake，按返回的 next 继续调，直到结果里 awake 为 true（返回 blocked 时先按 nap 提示压缩再重调）。',
+    `记忆放在仓库内的 ${dir}/，随仓库提交；有长期价值的发现或决定用 memory_engine_note 记成一行，附仓内出处。`,
+    '任何结果里带 nap 压缩提示时，立刻调 memory_engine_nap 完成压缩，再做别的。',
+    '调用 memory_engine_* 工具时省略 target，即作用于当前项目。',
+    '子 Agent 不得写记忆（不调 note、nap、forget）。详见 Skill research-memory。',
   ].join('\n');
 }
 
