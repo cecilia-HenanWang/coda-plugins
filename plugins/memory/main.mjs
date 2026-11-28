@@ -1,40 +1,32 @@
 // 研究记忆：在本机登记一条 memory/engine@1 记录，处理六个工具；工具只允许本机的会话调用，按会话的工作区定位研究仓。
-// 主分支合并（pull_request.closed）后立即同步这个项目的索引。
+// 这里只做宿主适配：发布记录、本机来源校验、工作区解析、把六个工具路由到 lib/service.mjs。不碰文件系统，不订阅任何事件。
 import { hostname } from 'node:os';
+import { OPERATIONS } from './lib/definitions.mjs';
 import * as service from './lib/service.mjs';
-import { createEngine, readSettings, writeMachineSettings } from './lib/settings.mjs';
-import { resolveMnemonBin } from './lib/mnemon.mjs';
-import { syncProject } from './lib/sync.mjs';
+import { readSettings, writeMachineSettings } from './lib/settings.mjs';
 
 const ENGINE = 'memory/engine@1', MACHINE = 'coda/machine@1', THREAD = 'coda/thread@1', KEY = 'local';
-const OPERATIONS = ['recall', 'search', 'get', 'remember', 'link', 'archive'];
-// 只有读取要同步索引、要 mnemon；写操作只改工作树里的卡片。
-const READS = new Set(['recall', 'search', 'get']);
 const RETRY_FIRST = 5_000, RETRY_MAX = 300_000;
 
 const report = what => error => console.error(`研究记忆：${what}：${error?.message ?? error}`);
 let disposables = [];
 
-// `schedule`、`cancel` 只为测试里不真等：重试的计时器可以换掉；`env` 同理，测试里用它隔离 PATH。
-export async function activate(coda, { schedule = setTimeout, cancel = clearTimeout, env = process.env } = {}) {
+// `schedule`、`cancel` 只为测试里不真等：重试的计时器可以换掉。
+export async function activate(coda, { schedule = setTimeout, cancel = clearTimeout } = {}) {
   const stateDir = coda.plugin.state, knownProjects = new Map();
   let settings = readSettings(), machineId = null, machineName = null;
   let started = false, stopped = false, pending = false, inFlight = false, timer = null, delay = RETRY_FIRST, notified = false;
   disposables.push({ dispose() { stopped = true; cancel(timer); timer = null; } });
 
-  const mnemonReady = () => {
-    try { resolveMnemonBin({ mnemonPath: settings.mnemonPath, stateDir, env }); return true; } catch { return false; }
-  };
-  // 只有一个待发布状态：发布时读的是当时最新的设置、机器名和项目数；失败按退避重试。
+  // 只有一个待发布状态：发布时读的是当时最新的机器名和项目数；失败按退避重试。引擎没有外部依赖，登记了就是就绪。
   const flush = async () => {
     if (inFlight) return;
     inFlight = true;
     try {
       while (pending && !stopped) {
         pending = false;
-        const ready = mnemonReady();
         try {
-          await coda.replace(ENGINE, [{ key: KEY, spec: { name: machineName || hostname(), status: ready ? '就绪' : '缺少 mnemon', projects: knownProjects.size }, status: { ready } }]);
+          await coda.replace(ENGINE, [{ key: KEY, spec: { name: machineName || hostname(), status: '就绪', projects: knownProjects.size }, status: { ready: true } }]);
           delay = RETRY_FIRST;
         } catch (error) {
           pending = true;
@@ -81,29 +73,19 @@ export async function activate(coda, { schedule = setTimeout, cancel = clearTime
       if (added) publishLater();
     }
     try {
-      return await service[operation]({ projectId, repoDir: path, stateDir, settings, ...(READS.has(operation) && { engine: createEngine({ stateDir, projectId, settings, env }) }) }, input);
+      return await service[operation]({ projectId, repoDir: path, stateDir, settings }, input);
     } catch (error) {
+      // 业务层的错误码（definitions.mjs 的 fail）原样透传给调用方；别的错误照常抛出。
       throw /^[a-z_]+$/.test(error?.code ?? '') && !error.effects ? coda.error(error.code, error.message) : error;
     }
   };
   for (const operation of OPERATIONS) disposables.push(coda.handle(ENGINE, operation, handle(operation)));
 
-  // 缺 GitHub 插件时订阅被拒，静默降级：只剩读取时的惰性同步和定时同步。
-  try {
-    disposables.push(coda.on('pull_request.closed', event => {
-      const path = knownProjects.get(event?.project);
-      if (event?.data?.pull_request?.merged !== true || !path) return;
-      (async () => syncProject({
-        projectId: event.project, repoDir: path, stateDir, memoryDir: settings.memoryDir,
-        engine: createEngine({ stateDir, projectId: event.project, settings, env }), fetchRemote: true,
-      }))().catch(report('合并后同步失败'));
-    }));
-  } catch {}
-
   disposables.push(coda.settings.onChange(next => {
     notified = true;
     const parsed = readSettings(next);
-    save(parsed).then(saved => { if (saved) { settings = parsed; publishLater(); } });
+    // 记录的内容不依赖设置，所以设置变了不用重新发布。
+    save(parsed).then(saved => { if (saved) settings = parsed; });
   }));
   const snapshot = await coda.settings.get();
   // 启动时还没有上一份有效设置，直接用快照；落盘失败只记日志。

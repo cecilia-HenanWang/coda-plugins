@@ -2,110 +2,35 @@
   "name": "@coda-console/memory",
   "id": "memory",
   "displayName": "研究记忆",
-  "description": "研究仓本地优先的记忆沉淀：规范卡片随仓库版本管理，按主分支增量建立检索索引",
+  "description": "研究仓的长期记忆：零依赖的 OptMem 引擎，记忆是随仓库版本管理的定宽文本日志，唤醒时近处原文、远处摘要，始终落在固定的行数预算内",
   "icon": { "symbol": "brain", "color": "purple" },
-  "version": "0.1.0",
+  "version": "0.2.0",
   "coda": { "channels": ["stable", "preview"] },
   "categories": ["Skills 与工具"],
   "type": "module",
   "main": "main.mjs",
   "activationEvents": ["onStartupFinished"],
-  "uses": {
-    "coda/thread@1": ["workspace"],
-    "coda/machine@1": ["read"]
-  },
-  "optionalUses": {
-    "github/pull-request@1": ["pull-requests"]
-  },
+  "uses": { "coda/thread@1": ["workspace"], "coda/machine@1": ["read"] },
   "contributes": {
     "configuration": {
       "title": "研究记忆",
       "properties": {
-        "memory.enabled": {
-          "title": "启用研究记忆",
-          "type": "boolean",
-          "order": 0,
-          "default": false,
-          "description": "默认关闭，防止安装后影响代码仓；在需要沉淀知识的研究仓开启，或配合插件 Tag（如 research）只对研究仓生效。可按目录覆盖：控制该目录会话是否带上记忆开场说明。"
-        },
-        "memory.memoryDir": {
-          "title": "记忆目录",
-          "type": "string",
-          "order": 1,
-          "default": ".memory",
-          "description": "研究仓内存放记忆卡片的相对目录，卡片在其下的 items/<id>.md。以本机插件设置层为准，目录覆盖对它不生效。"
-        },
-        "memory.autoSync": {
-          "title": "自动同步索引",
-          "type": "boolean",
-          "order": 2,
-          "default": false,
-          "description": "目录层（可按目录覆盖）：控制该目录的定时同步，需要在研究记忆已启用的目录开启；会话读取记忆前的惰性同步不看目录覆盖，随本机插件层的这一项生效。开启后把主分支的卡片按计划、读取前增量同步进检索索引；关闭时已有索引不再被拉取，缺索引或记忆目录、向量配置变了才本地重建一次。"
-        },
-        "memory.syncSchedule": {
-          "title": "同步计划",
-          "type": "string",
-          "order": 3,
-          "default": "R/PT10M",
-          "description": "自动同步的重复间隔，ISO 8601 重复写法，默认每 10 分钟。可按目录覆盖：控制该目录的定时同步。"
-        },
-        "memory.lazySyncSeconds": {
-          "title": "惰性同步间隔（秒）",
-          "type": "integer",
-          "order": 4,
-          "default": 60,
-          "minimum": 0,
-          "description": "读取记忆时，距上次同步超过这个秒数就先同步一次；0 表示每次读取都同步。以本机插件设置层为准，目录覆盖对它不生效。"
-        },
-        "memory.mnemonPath": {
-          "title": "mnemon 路径",
-          "type": "string",
-          "order": 5,
-          "default": "",
-          "description": "mnemon 可执行文件的路径；留空则在 PATH 上查找。以本机插件设置层为准，目录覆盖对它不生效。"
-        },
-        "memory.embeddingProvider": {
-          "title": "向量服务",
-          "type": "string",
-          "order": 6,
-          "enum": ["none", "ollama", "openai-compatible"],
-          "default": "none",
-          "description": "生成检索向量的服务；none 表示不用向量，只做文本检索。以本机插件设置层为准，目录覆盖对它不生效。"
-        },
-        "memory.embeddingBaseUrl": {
-          "title": "向量服务地址",
-          "type": "string",
-          "order": 7,
-          "default": "",
-          "description": "向量服务的基础地址，如 http://127.0.0.1:11434；向量服务为 none 时忽略。以本机插件设置层为准，目录覆盖对它不生效。"
-        },
-        "memory.embeddingModel": {
-          "title": "向量模型",
-          "type": "string",
-          "order": 8,
-          "default": "",
-          "description": "向量服务使用的模型名；向量服务为 none 时忽略。以本机插件设置层为准，目录覆盖对它不生效。"
-        },
-        "memory.embeddingApiKeyEnv": {
-          "title": "向量服务密钥的环境变量名",
-          "type": "string",
-          "order": 9,
-          "default": "",
-          "description": "只填存放 API 密钥的环境变量名，不要在这里写密钥本身。以本机插件设置层为准，目录覆盖对它不生效。"
-        }
+        "memory.enabled": { "title": "启用研究记忆", "type": "boolean", "order": 0, "default": false, "description": "默认关闭，防止安装后打扰代码仓；在需要长期记忆的研究仓开启，或配合插件 Tag（如 research）只对研究仓生效。可按目录覆盖：控制该目录的会话开场是否带上记忆指令。它不拦工具：工具在任何目录都能调，第一次记录就会建出记忆目录。" },
+        "memory.wakeLines": { "title": "唤醒行数", "type": "integer", "order": 1, "default": 96, "minimum": 8, "maximum": 1000, "description": "每次唤醒（wake）输出的记忆行数预算，默认 96 行，约 8k tokens。记忆条数的二进制写法里 1 的个数多于预算时会超出几行（如预算 8、511 条记忆时输出 9 行）。记忆目录里的 config 文件写了 WAKE_LINES 时以它为准。以本机插件设置层为准，目录覆盖对它不生效。" },
+        "memory.memoryDir": { "title": "记忆目录", "type": "string", "order": 2, "default": ".memory", "description": "研究仓内存放记忆文件的相对目录：日志在其下的 LOG.txt，摘要在 TREE/。以本机插件设置层为准，目录覆盖对它不生效。" }
       }
     },
     "protocols": [
       {
         "name": "memory/engine@1",
         "title": "研究记忆引擎",
-        "description": "一个研究仓的记忆引擎：规范卡片在仓库里，检索索引在本机，会话通过它召回、检索、读取、记录、关联与归档记忆。",
+        "description": "一台机器上的研究记忆引擎：记忆是研究仓里只追加的定宽文本日志，外加一棵按 2 的幂分层的摘要树；会话通过它唤醒、记录、压缩、检索、下钻与重建摘要。",
         "spec": {
           "type": "object",
           "properties": {
-            "name": { "type": "string", "minLength": 1, "title": "研究仓", "description": "研究仓的名字。" },
+            "name": { "type": "string", "minLength": 1, "title": "机器", "description": "引擎所在机器的名字。" },
             "status": { "type": "string", "title": "状态", "description": "引擎当前状态的简述。" },
-            "projects": { "type": "integer", "minimum": 0, "title": "项目", "description": "已登记记忆的项目数。" }
+            "projects": { "type": "integer", "minimum": 0, "title": "项目", "description": "这次运行以来用过记忆工具的项目数。" }
           },
           "required": ["name", "status", "projects"],
           "additionalProperties": false
@@ -120,192 +45,229 @@
         },
         "resource": { "columns": ["name", "status", "projects"], "symbol": "brain" },
         "operations": {
+          "wake": {
+            "description": "读出当前研究仓的全景记忆：近处逐条原文，远处折叠成摘要（以 #a-b 开头的行是记忆 a 到 b 的一行摘要），总行数落在预算内。每个会话开工前先调用。结果里 awake 为 false 且带 next 时，把 next 的 part 与 snapshot 原样传回再调一次，直到 awake 为 true。awake 为 false 且带 blocked 时，要显示的某一块还没压缩：按 nap 的提示用 memory_engine_nap 逐个压完，再重新调用。最后一片可能带 nap（压缩提示），收到就立刻压缩。还没有记忆时返回初始提示，不创建任何文件。只读。",
+            "input": {
+              "type": "object",
+              "properties": {
+                "part": { "type": "integer", "minimum": 1, "description": "读第几片，从 1 起，默认 1。只在上一次结果带 next 时照抄。" },
+                "snapshot": { "type": "integer", "minimum": 1, "description": "上一片结果里 next.snapshot 的值：之后各片都按这个时刻的记忆条数渲染。第一次调用不给。" }
+              },
+              "required": [],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "awake": { "type": "boolean", "description": "是否已读完：只有最后一片（或还没有记忆时）为 true。" },
+                "total": { "type": "integer", "minimum": 0, "description": "此刻记忆的总条数。" },
+                "text": { "type": "string", "description": "这一片的记忆，每行一条，旧的在前；还没有记忆时是初始提示。" },
+                "part": { "type": "integer", "minimum": 1, "description": "这是第几片。" },
+                "parts": { "type": "integer", "minimum": 1, "description": "一共几片。" },
+                "snapshot": { "type": "integer", "minimum": 1, "description": "渲染所按的记忆条数。" },
+                "next": {
+                  "type": "object",
+                  "description": "还没读完时给出：原样传回再调一次。",
+                  "properties": {
+                    "part": { "type": "integer", "minimum": 1, "description": "下一片的序号。" },
+                    "snapshot": { "type": "integer", "minimum": 1, "description": "渲染所按的记忆条数。" }
+                  },
+                  "required": ["part", "snapshot"],
+                  "additionalProperties": false
+                },
+                "blocked": {
+                  "type": "object",
+                  "description": "要显示的某一块还没有摘要，读不出来：先完成压缩。",
+                  "properties": {
+                    "block": { "type": "string", "description": "缺摘要的那一块，如 0-31。" },
+                    "pending": { "type": "integer", "minimum": 1, "description": "此刻待压缩的总块数。" }
+                  },
+                  "required": ["block", "pending"],
+                  "additionalProperties": false
+                },
+                "nap": {
+                  "type": "object",
+                  "description": "一条压缩提示：把 block 这一块压成一行摘要，再调 memory_engine_nap 交回来。",
+                  "properties": {
+                    "block": { "type": "string", "description": "要压缩的块，如 0-1、16-31；交回时原样填进 nap 的 block。" },
+                    "limit": { "type": "integer", "minimum": 1, "description": "摘要的 UTF-8 字节数上限。" },
+                    "source": { "type": "string", "enum": ["raw", "summaries"], "description": "raw：text 是原始记忆，每条一行；summaries：text 是左右两半的摘要，共两行。" },
+                    "text": { "type": "string", "description": "要压缩的内容。" },
+                    "remaining": { "type": "integer", "minimum": 0, "description": "压完这一块之后还剩几块待压缩。" },
+                    "instruction": { "type": "string", "description": "怎么压缩、怎么交回的说明。" }
+                  },
+                  "required": ["block", "limit", "source", "text", "remaining", "instruction"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["awake"],
+              "additionalProperties": false
+            },
+            "safe": true
+          },
+          "note": {
+            "description": "追加一条记忆，返回它的编号 id。text 是一行精炼的文本，不能含换行，UTF-8 默认不超过 560 字节（约 186 个汉字）；写有长期价值的新发现或决定，末尾附仓内出处，如 [docs/x.md]。记忆只追加，不能改也不能删。结果里带 nap 时，下一步立刻用 memory_engine_nap 完成压缩。",
+            "input": {
+              "type": "object",
+              "properties": {
+                "text": { "type": "string", "minLength": 1, "description": "一行记忆的正文，首尾空白会被去掉。" }
+              },
+              "required": ["text"],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "id": { "type": "integer", "minimum": 0, "description": "这条记忆的编号，从 0 起。" },
+                "date": { "type": "string", "description": "记下的日期，YYYY-MM-DD（本机日期）。" },
+                "total": { "type": "integer", "minimum": 1, "description": "记下之后记忆的总条数。" },
+                "nap": {
+                  "type": "object",
+                  "description": "一条压缩提示：把 block 这一块压成一行摘要，再调 memory_engine_nap 交回来。",
+                  "properties": {
+                    "block": { "type": "string", "description": "要压缩的块，如 0-1、16-31；交回时原样填进 nap 的 block。" },
+                    "limit": { "type": "integer", "minimum": 1, "description": "摘要的 UTF-8 字节数上限。" },
+                    "source": { "type": "string", "enum": ["raw", "summaries"], "description": "raw：text 是原始记忆，每条一行；summaries：text 是左右两半的摘要，共两行。" },
+                    "text": { "type": "string", "description": "要压缩的内容。" },
+                    "remaining": { "type": "integer", "minimum": 0, "description": "压完这一块之后还剩几块待压缩。" },
+                    "instruction": { "type": "string", "description": "怎么压缩、怎么交回的说明。" }
+                  },
+                  "required": ["block", "limit", "source", "text", "remaining", "instruction"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["id", "date", "total"],
+              "additionalProperties": false
+            }
+          },
+          "nap": {
+            "description": "完成或查询压缩。记忆每凑满一块（2 条、4 条、8 条……）就要由你把它压成一行摘要。不带参数时返回下一个待压缩的块（nap，含要压缩的原文或两半摘要），没有待压缩的块时 done 为 true。带 block 与 summary 时写下这一块的摘要，并返回下一个待压缩的块。block 照抄提示里的写法（如 0-1、16-31）；summary 是一行文本，不超过提示里 limit 给的字节数，只保留有长期价值的内容，不要编造。块必须按提示的顺序压缩，压错块会被拒绝并告知正确的块。block 与 summary 要么都给，要么都不给。",
+            "input": {
+              "type": "object",
+              "properties": {
+                "block": { "type": "string", "pattern": "^\\d+-\\d+$", "description": "要压缩的块，照抄压缩提示里的 block，如 16-31（两端都含）。" },
+                "summary": { "type": "string", "minLength": 1, "description": "这一块的一行摘要。" }
+              },
+              "required": [],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "done": { "type": "boolean", "description": "是否已没有待压缩的块。" },
+                "nap": {
+                  "type": "object",
+                  "description": "一条压缩提示：把 block 这一块压成一行摘要，再调 memory_engine_nap 交回来。",
+                  "properties": {
+                    "block": { "type": "string", "description": "要压缩的块，如 0-1、16-31；交回时原样填进 nap 的 block。" },
+                    "limit": { "type": "integer", "minimum": 1, "description": "摘要的 UTF-8 字节数上限。" },
+                    "source": { "type": "string", "enum": ["raw", "summaries"], "description": "raw：text 是原始记忆，每条一行；summaries：text 是左右两半的摘要，共两行。" },
+                    "text": { "type": "string", "description": "要压缩的内容。" },
+                    "remaining": { "type": "integer", "minimum": 0, "description": "压完这一块之后还剩几块待压缩。" },
+                    "instruction": { "type": "string", "description": "怎么压缩、怎么交回的说明。" }
+                  },
+                  "required": ["block", "limit", "source", "text", "remaining", "instruction"],
+                  "additionalProperties": false
+                },
+                "status": { "type": "string", "enum": ["saved", "already_settled", "raced"], "description": "带参数时给出。saved：已写下；already_settled：这一块早已压好，什么都没改；raced：写的时候被别的会话抢先，什么都没改。" },
+                "block": { "type": "string", "description": "带参数时回显这次提交的块。" }
+              },
+              "required": ["done"],
+              "additionalProperties": false
+            }
+          },
           "recall": {
-            "description": "按问题召回相关记忆卡片，按相关度排序返回。intent 说明问题的取向：why 找原因与结论，when 找时间线，entity 围绕某个实体，general 泛检索，auto 自动判断（默认）。默认不含已被取代的卡片，含当前工作树里尚未合并的草稿；includeSuperseded 可放开已取代的，includeDrafts 传 false 可排除草稿。只读。",
+            "description": "用正则表达式搜索全部记忆的原文（JavaScript 正则语法，不区分大小写），对整行「#编号 日期 正文」匹配，返回最新的若干条，按从旧到新排列。命中太多时只给最新的一部分，并把 truncated 置为 true：把正则收窄再查。只读。",
             "input": {
               "type": "object",
               "properties": {
-                "query": { "type": "string", "minLength": 1, "description": "要召回的问题或关键词。" },
-                "intent": { "type": "string", "enum": ["auto", "why", "when", "entity", "general"], "description": "问题的取向，默认 auto。" },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "最多返回几张卡片。" },
-                "includeSuperseded": { "type": "boolean", "description": "是否包含已被取代的卡片，默认否。" },
-                "includeDrafts": { "type": "boolean", "description": "是否包含当前工作树相对主分支尚未合并的草稿卡片，默认是；传 false 可排除。" }
+                "pattern": { "type": "string", "minLength": 1, "maxLength": 512, "description": "正则表达式，如 缓存|LRU。" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "最多返回几条，默认 200。" }
               },
-              "required": ["query"],
+              "required": ["pattern"],
               "additionalProperties": false
             },
             "result": {
               "type": "object",
               "properties": {
-                "items": {
-                  "type": "array",
-                  "description": "召回的卡片，按相关度从高到低。",
-                  "items": { "type": "object", "description": "一张卡片：id、kind、status、content（正文）、refs、entities、tags、importance，加上 score、matchedVia、superseded、draft（是否未合并的草稿）与 contradictions（对立卡片，含出处）。" }
-                },
-                "indexedCommit": { "type": ["string", "null"], "description": "索引对应的主分支提交；还没有索引时为 null。" },
-                "draftCount": { "type": "integer", "description": "当前工作树里未合并的草稿卡片数。" }
+                "matches": { "type": "integer", "minimum": 0, "description": "命中的总条数。" },
+                "shown": { "type": "integer", "minimum": 0, "description": "这次给出的条数。" },
+                "truncated": { "type": "boolean", "description": "是否只给出了最新的一部分。" },
+                "text": { "type": "string", "description": "命中的记忆，每行一条，旧的在前；没有命中时为空。" }
               },
-              "required": ["items"],
-              "additionalProperties": true
+              "required": ["matches", "shown", "truncated", "text"],
+              "additionalProperties": false
             },
             "safe": true
           },
-          "search": {
-            "description": "按条件检索记忆卡片：关键词 query，或按 kind、status、entity、tag、ref（来源）过滤，条件之间取交集。只读。",
+          "zoom": {
+            "description": "把一个块展开成左右两半，逐层下钻直到原文：只有一条记忆的半边给原文，更大的半边给它的摘要（还没压缩的写「尚未压缩」）。block 写 wake 里摘要行开头的范围，如 16-31。只读。",
             "input": {
               "type": "object",
               "properties": {
-                "query": { "type": "string", "description": "关键词；不给则只按过滤条件列出。" },
-                "kind": { "type": "string", "enum": ["fact", "conclusion", "hypothesis", "observation"], "description": "按卡片种类过滤。" },
-                "status": { "type": "string", "enum": ["active", "contested", "superseded", "archived"], "description": "按卡片状态过滤。" },
-                "entity": { "type": "string", "description": "按实体过滤。" },
-                "tag": { "type": "string", "description": "按标签过滤。" },
-                "ref": { "type": "string", "description": "按来源引用过滤。" },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "最多返回几张卡片。" },
-                "includeDrafts": { "type": "boolean", "description": "是否包含当前工作树相对主分支尚未合并的草稿卡片，默认是；传 false 可排除。" }
+                "block": { "type": "string", "pattern": "^\\d+-\\d+$", "description": "要展开的块，如 16-31（两端都含）。" }
               },
+              "required": ["block"],
               "additionalProperties": false
             },
             "result": {
               "type": "object",
               "properties": {
-                "items": {
-                  "type": "array",
-                  "description": "命中的卡片。",
-                  "items": { "type": "object", "description": "一张卡片：字段同召回；给了 query 时带 score。" }
-                },
-                "indexedCommit": { "type": ["string", "null"], "description": "索引对应的主分支提交；还没有索引时为 null。" }
+                "block": { "type": "string", "description": "回显展开的块。" },
+                "text": { "type": "string", "description": "左右两半，每半一行；还没有记忆的半边不出现。" }
               },
-              "required": ["items"],
-              "additionalProperties": true
+              "required": ["block", "text"],
+              "additionalProperties": false
             },
             "safe": true
           },
-          "get": {
-            "description": "按 id 读取一张记忆卡片的全部字段与正文。只读。",
+          "forget": {
+            "description": "丢掉一个块的摘要，以及由它建出来的所有上层摘要（摘要写错或压坏时用），之后按返回的 nap 提示重新压缩。只动摘要，原始记忆一条不少。",
             "input": {
               "type": "object",
               "properties": {
-                "id": { "type": "string", "minLength": 1, "description": "卡片 id。" },
-                "includeDrafts": { "type": "boolean", "description": "是否也在当前工作树相对主分支尚未合并的草稿里找，默认是；传 false 可排除。" }
+                "block": { "type": "string", "pattern": "^\\d+-\\d+$", "description": "要丢掉摘要的块，如 16-31（两端都含）。" }
               },
-              "required": ["id"],
+              "required": ["block"],
               "additionalProperties": false
             },
             "result": {
               "type": "object",
               "properties": {
-                "card": { "type": "object", "description": "卡片的全部字段与正文（content），含 draft 与 contradictions。" },
-                "draft": { "type": "boolean", "description": "是否是尚未合入主分支的草稿。" },
-                "neighbors": { "type": "object", "description": "相邻卡片的摘要（id、status、refs）：supersedes、supersededBy、contradicts、related。" },
-                "indexedCommit": { "type": ["string", "null"], "description": "索引对应的主分支提交；还没有索引时为 null。" }
+                "forgotten": { "type": "integer", "minimum": 1, "description": "丢掉的摘要条数。" },
+                "from": { "type": "string", "description": "被丢掉的摘要里最小、最靠前的那一块。" },
+                "nap": {
+                  "type": "object",
+                  "description": "一条压缩提示：把 block 这一块压成一行摘要，再调 memory_engine_nap 交回来。",
+                  "properties": {
+                    "block": { "type": "string", "description": "要压缩的块，如 0-1、16-31；交回时原样填进 nap 的 block。" },
+                    "limit": { "type": "integer", "minimum": 1, "description": "摘要的 UTF-8 字节数上限。" },
+                    "source": { "type": "string", "enum": ["raw", "summaries"], "description": "raw：text 是原始记忆，每条一行；summaries：text 是左右两半的摘要，共两行。" },
+                    "text": { "type": "string", "description": "要压缩的内容。" },
+                    "remaining": { "type": "integer", "minimum": 0, "description": "压完这一块之后还剩几块待压缩。" },
+                    "instruction": { "type": "string", "description": "怎么压缩、怎么交回的说明。" }
+                  },
+                  "required": ["block", "limit", "source", "text", "remaining", "instruction"],
+                  "additionalProperties": false
+                }
               },
-              "required": ["card"],
-              "additionalProperties": true
-            },
-            "safe": true
-          },
-          "remember": {
-            "description": "记录一条记忆：新建一张卡片写进当前工作树的记忆目录，合入主分支后进入检索索引。refs 是来源引用（至少一项，如文件、提交或链接）；正文不超过 8000 字节。标签最多 20 个（每个不超过 100 字节），实体最多 50 个（每个不超过 200 字节）。关系（supersedes、contradicts、related）指向的卡片必须已存在。给 appendToId 时不新建，也不改正文，只把 refs（必填）、entities、tags 合并进已有卡片。supersedes 取代旧卡片，contradicts 标记与旧卡片矛盾，related 标记相关。",
-            "input": {
-              "type": "object",
-              "properties": {
-                "content": { "type": "string", "description": "记忆的正文（Markdown），新建时必填；给了 appendToId 时不能给。" },
-                "kind": { "type": "string", "enum": ["fact", "conclusion", "hypothesis", "observation"], "description": "卡片种类，默认 observation。" },
-                "refs": { "type": "array", "minItems": 1, "items": { "type": "string" }, "description": "来源引用，至少一项；给 appendToId 补充来源时同样必填。" },
-                "entities": { "type": "array", "maxItems": 50, "items": { "type": "string" }, "description": "涉及的实体，最多 50 个，每个不超过 200 字节（UTF-8）。" },
-                "tags": { "type": "array", "maxItems": 20, "items": { "type": "string" }, "description": "标签，最多 20 个，每个不超过 100 字节（UTF-8）。" },
-                "importance": { "type": "integer", "minimum": 1, "maximum": 5, "description": "重要度，默认 3。" },
-                "supersedes": { "type": "array", "items": { "type": "string" }, "description": "被这张卡片取代的卡片 id。" },
-                "contradicts": { "type": "array", "items": { "type": "string" }, "description": "与这张卡片矛盾的卡片 id。" },
-                "related": { "type": "array", "items": { "type": "string" }, "description": "相关的卡片 id。" },
-                "appendToId": { "type": "string", "description": "给已有卡片补充来源，而不是新建。" },
-                "status": { "type": "string", "enum": ["active", "contested"], "description": "新卡片的初始状态，默认 active。" }
-              },
-              "required": ["refs"],
+              "required": ["forgotten", "from"],
               "additionalProperties": false
-            },
-            "result": {
-              "type": "object",
-              "properties": {
-                "id": { "type": "string", "description": "写入的卡片 id。" },
-                "created": { "type": "boolean", "description": "是新建的卡片（true）还是合并进已有卡片（false）。" },
-                "path": { "type": "string", "description": "卡片在仓库里的相对路径。" },
-                "status": { "type": "string", "description": "卡片的当前状态。" },
-                "card": { "type": "object", "description": "写入后的卡片。" }
-              },
-              "required": ["id", "created", "path"],
-              "additionalProperties": true
-            }
-          },
-          "link": {
-            "description": "在两张卡片之间建立或撤销一条关系：supersedes（from 取代 to）、contradicts（互相矛盾）、related（相关），并联动卡片状态。remove 为 true 时撤销这条关系。",
-            "input": {
-              "type": "object",
-              "properties": {
-                "from": { "type": "string", "minLength": 1, "description": "起点卡片 id。" },
-                "to": { "type": "string", "minLength": 1, "description": "终点卡片 id。" },
-                "relation": { "type": "string", "enum": ["supersedes", "contradicts", "related"], "description": "关系种类。" },
-                "remove": { "type": "boolean", "description": "为 true 时撤销这条关系，默认建立。" }
-              },
-              "required": ["from", "to", "relation"],
-              "additionalProperties": false
-            },
-            "result": {
-              "type": "object",
-              "properties": {
-                "changed": { "type": "array", "items": { "type": "string" }, "description": "被改动的卡片 id。" }
-              },
-              "required": ["changed"],
-              "additionalProperties": true
-            }
-          },
-          "archive": {
-            "description": "归档一张卡片：状态置为 archived 并记下原因，文件保留以便审计，不再参与默认检索。",
-            "input": {
-              "type": "object",
-              "properties": {
-                "id": { "type": "string", "minLength": 1, "description": "要归档的卡片 id。" },
-                "reason": { "type": "string", "description": "归档原因。" }
-              },
-              "required": ["id"],
-              "additionalProperties": false
-            },
-            "result": {
-              "type": "object",
-              "properties": {
-                "id": { "type": "string", "description": "被归档的卡片 id。" },
-                "path": { "type": "string", "description": "卡片在仓库里的相对路径。" },
-                "status": { "type": "string", "description": "归档后的状态，固定为 archived。" }
-              },
-              "required": ["id"],
-              "additionalProperties": true
             }
           }
         },
         "permissions": {
-          "use": {
-            "title": "读写当前研究仓的本地记忆卡片与检索索引",
-            "sessions": true,
-            "operations": ["recall", "search", "get", "remember", "link", "archive"]
-          }
+          "use": { "title": "读写当前研究仓里的记忆文件", "sessions": true, "operations": ["wake", "note", "nap", "recall", "zoom", "forget"] }
         }
       }
     ],
     "protocolImplementations": ["memory/engine@1"],
-    "setup": {
-      "command": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/setup.mjs\""
-    },
     "skills": ["skills/research-memory"],
     "instructions": { "command": "\"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/instructions.mjs\"" }
   },
   "engines": { "node": ">=24", "coda": 15 },
   "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/coda-console/coda-plugins.git",
-    "directory": "plugins/memory"
-  },
+  "repository": { "type": "git", "url": "git+https://github.com/coda-console/coda-plugins.git", "directory": "plugins/memory" },
   "publishConfig": { "access": "public" },
-  "files": ["main.mjs", "lib", "scripts", "skills", ".coda", "README.md"]
+  "files": ["main.mjs", "lib", "scripts", "skills", "README.md"]
 }
