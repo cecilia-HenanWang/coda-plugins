@@ -16,12 +16,49 @@
 
 ## 前置状态（派工方备好）
 
-1. Coda 里装的是本分支构建的 memory 插件，插件页显示版本 `0.2.0`。
-2. 研究仓 `R`：一个只有一次初始提交的空 Git 仓库，没有 `.memory`，已在 Coda 里登记为目录，可以在里面开会话。
-3. memory 的三项设置都是默认值，本机插件层与 `R` 的目录层都没改过。
-4. 可以在 `R` 里执行命令，可以开多个会话，可以改插件设置（设置页，或 `change-setting` 流程；需要人点「应用」时照常请求，拿不到批准的场景记为未验证）。
+全部在 macmini 上做：本机，`coda://machines/49057de5-4a09-465b-af32-2c3bc655bfab`，Coda 预览版后端，数据目录 `~/.coda-preview/data`。
 
-开工前先核对：`git -C R status --porcelain` 输出为空，`ls -la R` 里没有 `.memory`。证据：命令输出。
+1. **插件**：Coda 里装的是本分支构建的 memory 插件「研究记忆」，只装在 macmini。
+   - 来源：仓库 `https://github.com/coda-console/coda-plugins.git`，目录 `plugins/memory`，分支 `dickda/req-7f4532b0-1a04-4186-a682-c12bbf1c220c`。
+   - 装的时候钉在提交 `569d6f99b64aeb93e7ea0e36367072778922c0c7`，这个提交的 `plugins/memory` 树是 `03b5625fef33f5fd81a33652eeed8e49febd05d4`。
+   - 插件跟着这条分支走。「自动更新插件」开着时，分支有了新提交，大约 15 分钟内就会换过去。所以判定标准不是提交号逐字相同，而是**装着的那个提交与待验证提交的 `plugins/memory` 树相同**（见「开工前核对」第 3 条）。
+   - 在插件页核对（证据：截图）：
+     - 设置窗口右上角的机器菜单里有**两个同名「macmini」**。要选「已安装」里有 dickda、测试机、桌面宠物的那一个，它是预览版后端、`49057de5`；在「电脑」分组里排第 2 个。另一个是同一台 Mac 上另一套后端，商店会报 `NSURLErrorDomain错误-1009`，与本次无关。
+     - 打开「插件 › 已安装 › 研究记忆」：页顶信息里的版本是 `0.2.0` 加 `Git`，状态「已就绪」，三项设置都标「默认」。
+     - 「来源」写成 `coda-console/coda-plugins · plugins/memory · 0.2.0（<7 位提交号>）`。提交号要与核对第 2 条打印的 `commit` 开头相同。页面上不显示分支名，分支以核对第 2 条的 `ref` 为准。
+     - 2026-11-29 安装时的截图在 `/Users/leavan/.coda-preview/data/uploads/dickda-memory-a2/`（`01-confirm.png` 是安装确认页，`02-plugin-page.png` 是插件页，`03-plugin-source.png` 是来源），可以拿来对照。
+2. **研究仓 `R`**：`R` 是 `/Users/leavan/work/research/memory-verify-R`，在 Coda 里登记成 macmini（预览版后端）上的目录 `memory-verify-R`。它是空 Git 仓库：分支 `main` 上只有一次空的初始提交 `c95966116ee5cb12d2d94736e7cbccbcb8caac82`，没有远程，也没有 `.memory`。
+   - 登记目录时，Coda 往 `R` 里铺了 Skill 的符号链接：`.agents/skills/*` 和 `.claude/skills/*`，其中有 `research-memory`。同时把这些链接写进了 `.git/info/exclude`，还写了 `.git/coda-skills`。这些都是 Coda 正常的做法，不算对 `R` 的改动，`git status` 仍然是空的。
+   - **在 `R` 里开会话一律选「直接工作」，不要用工作树。** 记忆工具按会话的检出目录找研究仓：工作树会话会把 `.memory` 建在工作树里，`R/.memory` 下的核对对不上，场景 7b 的两个会话也会写进两个不同的目录。每开一个会话，都在会话信息里核对「工作环境」是直接工作、路径是 `R`。
+3. **设置**：memory 的三项设置都是默认值（关 / `96` / `.memory`），本机插件层与 `R` 的目录层都没改过。
+4. **权限**：可以在 `R` 里执行命令，可以开多个会话，可以改插件设置（设置页，或 `change-setting` 流程；需要人点「应用」时照常请求，拿不到批准的场景记为未验证）。
+
+### 开工前核对
+
+逐条执行。证据是命令和完整输出。任何一条不符，就判未通过并写明是哪一条，不要自己改装环境。`V` 是待验证提交的检出目录，也就是 Verifier 的工作目录。
+
+```sh
+R=/Users/leavan/work/research/memory-verify-R
+D=~/.coda-preview/data
+DB="file:$D/product.sqlite?mode=ro"
+# 1. 研究仓：第一条打印 1，第二条没有输出；ls 里只有 . .. .agents .claude .git，没有 .memory
+git -C "$R" rev-list --count HEAD
+git -C "$R" status --porcelain
+ls -la "$R"
+# 2. 装着的来源：repo 是 coda-plugins，path 是 plugins/memory，ref 是上面的分支；commit 记作 C
+sqlite3 -readonly "$DB" "select source_json from plugins where id='memory'"
+C=$(sqlite3 -readonly "$DB" "select json_extract(source_json,'$.commit') from plugins where id='memory'")
+# 3. 装着的就是待验证的：打印的两行相同
+git -C "$V" cat-file -e "$C" 2>/dev/null || git -C "$V" fetch -q origin dickda/req-7f4532b0-1a04-4186-a682-c12bbf1c220c
+git -C "$V" rev-parse "$C:plugins/memory" HEAD:plugins/memory
+# 4. 设置没改过：插件层是 {}；R 的目录层是 0
+sqlite3 -readonly "$DB" "select settings_json from plugins where id='memory'"
+sqlite3 -readonly "$DB" "select count(*) from project_plugins pp join projects p on p.id = pp.project_id where pp.plugin_id='memory' and p.root_path='$R'"
+# 5. R 已登记为目录：一行 memory-verify-R|path|0
+sqlite3 -readonly "$DB" "select name, provider, deleted from projects where root_path='$R'"
+# 6. 引擎记录：恰有 1 条，机器是 macmini
+coda resources list memory-1engine-21
+```
 
 ## 场景 1 · 设置页
 
@@ -172,3 +209,17 @@
 ## 结论怎么写
 
 逐场景给出「通过 / 未通过 / 未验证」与证据的位置。7 个场景全部通过才能 `passed: true`；场景 4 与场景 5 是最终验收锚点，这两个场景里的任何一处不符都是 `must`。
+
+## 验收结束后的清理（派工方做，验收期间不做）
+
+Verifier 不做这些。等证据归档、需求有了结论，再由派工方或用户来做。
+
+1. **设置**：场景 5 把插件层的 `memory.wakeLines` 改成了 `8`，场景 2 打开了 `R` 目录层的 `memory.enabled`。
+   - 要继续用分支版，就用 `change-setting` 把这两处写回 `null`：插件层省略 `project`；目录层的 `project` 写 `R`。
+   - 要卸载，卸载会一并清掉插件层设置；`R` 的目录层照上一条清掉，或者连同目录一起删掉（见第 3 条）。
+2. **插件**：分支版只给这次验收用。需求合并后分支会被删掉，Coda 就再也读不到这个来源了。
+   - 只卸载：「设置 › 插件 › 研究记忆」，只卸 macmini 这一台。
+   - 换成正式版：0.2.0 发到 npm 以后，先卸载分支版，再从商店装 `@coda-console/memory`。插件页的「来源」应改写为 npm，版本是发布的那个，三项设置是默认值。
+3. **研究仓 `R`**：
+   - 保留：`R/.memory` 就是证据，原样留着。下次盲测要另建一个空仓，换个新路径；不要在原来的 `R` 上删 `.memory` 凑出空仓。
+   - 删除：先在 Coda 目录列表里 `memory-verify-R` 的「⋯ › 删除」把它从列表拿掉（磁盘上的文件不动），再 `rm -rf /Users/leavan/work/research/memory-verify-R`。场景 7a 的 `OUT`（路径以证据里记的为准）和可能留下的 `R/.memory.bak` 也一起删。
