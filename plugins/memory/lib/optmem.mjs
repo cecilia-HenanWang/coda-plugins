@@ -18,7 +18,7 @@
 //      B ≥ 53 时对所有安全整数严格不超过 B。
 //
 // 这里的函数失败时抛 fail(code, message)，消息一律中文；各函数会抛哪些 code 写在各自的说明里。
-import { fail } from './definitions.mjs';
+import { ENTRY_MAX, KNOBS, LOG_REC, TREE_REC, fail } from './definitions.mjs';
 
 /**
  * 一个块：半开区间 [lo, hi)。size = hi - lo 是 2 的幂，lo % size === 0。size 为 1 的块就是一条记忆。
@@ -29,8 +29,6 @@ import { fail } from './definitions.mjs';
  * 一条日志记录解码后的样子。
  * @typedef {{id: number, date: string, text: string}} LogEntry
  */
-
-const TODO = name => fail('not_implemented', `optmem.${name} 尚未实现`);
 
 /**
  * wake 要显示的块：把 [0, T) 铺成至多 budget 块（例外见 I4），越靠近现在越细。与上游的 cover 逐块相同
@@ -50,7 +48,45 @@ const TODO = name => fail('not_implemented', `optmem.${name} 尚未实现`);
  * @param {number} budget  行数预算，正整数
  * @returns {Block[]}  按 lo 升序，满足 I4
  */
-export function cover(T, budget) { throw TODO('cover'); }
+export function cover(T, budget) {
+  if (T <= 0) return [];
+  if (T <= budget) return Array.from({ length: T }, (_, lo) => ({ lo, hi: lo + 1 }));
+
+  let root = 1;
+  while (root < T) root *= 2;
+
+  // 二分只需要块数。最后一轮沿同一棵树收集块，先左后右即为日志顺序。
+  function tile(alpha, blocks) {
+    function visit(lo, hi) {
+      if (lo >= T) return 0;
+      const size = hi - lo;
+      if (size > 1 && (hi > T || size > alpha * (T - lo))) {
+        const mid = lo + size / 2;
+        return visit(lo, mid) + visit(mid, hi);
+      }
+      blocks?.push({ lo, hi });
+      return 1;
+    }
+    return visit(0, root);
+  }
+
+  let low = 0, high = 1;
+  for (let round = 0; round < 60; round++) {
+    const alpha = (low + high) / 2;
+    if (tile(alpha) > budget) low = alpha;
+    else high = alpha;
+  }
+  const blocks = [];
+  tile(high, blocks);
+  while (blocks.length < budget) {
+    const index = blocks.findLastIndex(({ lo, hi }) => hi - lo > 1);
+    if (index < 0) break;
+    const { lo, hi } = blocks[index];
+    const mid = lo + (hi - lo) / 2;
+    blocks.splice(index, 1, { lo, hi: mid }, { lo: mid, hi });
+  }
+  return blocks;
+}
 
 /**
  * 解析块的写法 `<lo>-<hi>`（两端都含，wake 与压缩提示里就是这么写的）："16-31" → {lo: 16, hi: 32}。
@@ -58,14 +94,25 @@ export function cover(T, budget) { throw TODO('cover'); }
  * @returns {Block}
  * @throws invalid_argument  不是字符串、不匹配 ^\d+-\d+$、size < 2、size 不是 2 的幂、lo 没有按 size 对齐、端点超出安全整数
  */
-export function parseBlock(text) { throw TODO('parseBlock'); }
+export function parseBlock(text) {
+  const match = typeof text === 'string' && /^(\d+)-(\d+)$/.exec(text);
+  if (!match) throw fail('invalid_argument', '块应写成两个十进制编号，如 16-31');
+  const lo = Number(match[1]), hi = Number(match[2]) + 1;
+  const size = hi - lo;
+  // 大整数靠近 2 的幂时 log2 会舍入为整数，还要用幂本身核对。
+  if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi) ||
+      size < 2 || 2 ** Math.round(Math.log2(size)) !== size || lo % size !== 0) {
+    throw fail('invalid_argument', `块 ${text} 的端点须为安全整数，长度须为 2 的幂且至少为 2，起点须按长度对齐`);
+  }
+  return { lo, hi };
+}
 
 /**
  * 块的写法，parseBlock 的逆：{lo: 16, hi: 32} → "16-31"。对一切 size ≥ 2 的合法块 b，parseBlock(blockLabel(b)) 深等于 b。
  * @param {Block} block  size 不小于 2（单条记忆不用块的写法，直接写它的编号）
  * @returns {string}
  */
-export function blockLabel(block) { throw TODO('blockLabel'); }
+export function blockLabel(block) { return `${block.lo}-${block.hi - 1}`; }
 
 /**
  * 能建而还没建的块，最小的块优先：size 从 2 起逐层翻倍到不超过 T，每层列出 k = countAt(size) … floor(T / size) - 1 的块
@@ -76,7 +123,17 @@ export function blockLabel(block) { throw TODO('blockLabel'); }
  * @param {number} [limit]                     最多列几个，正整数；不给就全列
  * @returns {Block[]}
  */
-export function pendingBlocks(T, countAt, limit) { throw TODO('pendingBlocks'); }
+export function pendingBlocks(T, countAt, limit) {
+  const blocks = [];
+  for (let size = 2; size <= T; size *= 2) {
+    const complete = Math.floor(T / size);
+    for (let k = countAt(size); k < complete; k++) {
+      blocks.push({ lo: k * size, hi: (k + 1) * size });
+      if (blocks.length === limit) return blocks;
+    }
+  }
+  return blocks;
+}
 
 /**
  * pendingBlocks(T, countAt) 会列出多少块，不实际列出：各层 max(0, floor(T / size) - countAt(size)) 之和。
@@ -85,7 +142,13 @@ export function pendingBlocks(T, countAt, limit) { throw TODO('pendingBlocks'); 
  * @param {(size: number) => number} countAt
  * @returns {number}
  */
-export function pendingCount(T, countAt) { throw TODO('pendingCount'); }
+export function pendingCount(T, countAt) {
+  let total = 0;
+  for (let size = 2; size <= T; size *= 2) {
+    total += Math.max(0, Math.floor(T / size) - countAt(size));
+  }
+  return total;
+}
 
 /**
  * 校验一条记忆或一条摘要的文本，返回规范形（trim 之后的文本，满足 I2）。
@@ -96,7 +159,38 @@ export function pendingCount(T, countAt) { throw TODO('pendingCount'); }
  * @throws invalid_argument  不是字符串、trim 后为空、含换行或其他控制字符（[\u0000-\u001f\u007f\u2028\u2029]）、
  *                           有孤立代理项（!isWellFormed()）、UTF-8 字节数超过 entryChars；消息说明是哪一种，超长时带实际字节数与上限
  */
-export function checkText(text, entryChars) { throw TODO('checkText'); }
+export function checkText(text, entryChars) {
+  if (typeof text !== 'string') throw fail('invalid_argument', '正文必须是字符串');
+  const trimmed = text.trim();
+  if (!trimmed) throw fail('invalid_argument', '正文不能为空');
+  if (/[\r\n\u2028\u2029]/u.test(trimmed)) throw fail('invalid_argument', '正文必须写在一行内');
+  if (/[\u0000-\u001f\u007f]/u.test(trimmed)) throw fail('invalid_argument', '正文不能含控制字符');
+  if (!trimmed.isWellFormed()) throw fail('invalid_argument', '正文含有孤立的 Unicode 代理项');
+  const bytes = Buffer.byteLength(trimmed);
+  if (bytes > entryChars) throw fail('invalid_argument', `正文有 ${bytes} 字节，上限为 ${entryChars} 字节`);
+  return trimmed;
+}
+
+function encodeRecord(text, width, prefix = '') {
+  if (checkText(text, ENTRY_MAX) !== text) throw fail('invalid_argument', '正文首尾不能有空白');
+  const buf = Buffer.alloc(width, 0x20);
+  buf.write(prefix + text);
+  buf[width - 1] = 0x0a;
+  return buf;
+}
+
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function decodeRecord(buf, width, code, label) {
+  if (!Buffer.isBuffer(buf) || buf.length !== width) throw fail(code, `${label}应为 ${width} 字节`);
+  if (buf[width - 1] !== 0x0a) throw fail(code, `${label}末尾缺少换行`);
+  if (buf.indexOf(0x0a) !== width - 1) throw fail(code, `${label}含有内部换行`);
+  try {
+    return utf8.decode(buf.subarray(0, -1)).trimEnd();
+  } catch {
+    throw fail(code, `${label}含有非法 UTF-8 字节`);
+  }
+}
 
 /**
  * 编码一条日志记录：`#<id> <date> <text>` 的 UTF-8 字节，补 ASCII 空格到 LOG_REC - 1 字节，再加一个 \n。
@@ -108,7 +202,13 @@ export function checkText(text, entryChars) { throw TODO('checkText'); }
  * @returns {Buffer}  长度恒为 LOG_REC
  * @throws invalid_argument  前置条件不满足；绝不返回长度不是 LOG_REC 的 Buffer
  */
-export function encodeLog(id, date, text) { throw TODO('encodeLog'); }
+export function encodeLog(id, date, text) {
+  if (!Number.isSafeInteger(id) || id < 0) throw fail('invalid_argument', '记忆编号必须是非负安全整数');
+  if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    throw fail('invalid_argument', '日期应写作 YYYY-MM-DD');
+  }
+  return encodeRecord(text, LOG_REC, `#${id} ${date} `);
+}
 
 /**
  * 严格解码一条日志记录（I3）。buf 必须恰好是 LOG_REC 字节：末字节是 \n，其余字节没有 \n，是合法 UTF-8，
@@ -118,7 +218,14 @@ export function encodeLog(id, date, text) { throw TODO('encodeLog'); }
  * @returns {LogEntry}
  * @throws store_corrupt  任一条不满足；消息指出 index 与哪一条不满足
  */
-export function decodeLog(buf, index) { throw TODO('decodeLog'); }
+export function decodeLog(buf, index) {
+  const label = `日志记录 #${index}`;
+  const line = decodeRecord(buf, LOG_REC, 'store_corrupt', label);
+  const match = /^#(\d+) (\d{4}-\d{2}-\d{2}) (.+)$/u.exec(line);
+  if (!match) throw fail('store_corrupt', `${label}缺少合法的编号、日期或正文`);
+  if (match[1] !== String(index)) throw fail('store_corrupt', `${label}位置的编号为 #${match[1]}`);
+  return { id: index, date: match[2], text: match[3] };
+}
 
 /**
  * 编码一条树记录：摘要的 UTF-8 字节，补 ASCII 空格到 TREE_REC - 1 字节，再加一个 \n。
@@ -127,7 +234,7 @@ export function decodeLog(buf, index) { throw TODO('decodeLog'); }
  * @returns {Buffer}  长度恒为 TREE_REC
  * @throws invalid_argument  前置条件不满足；绝不返回长度不是 TREE_REC 的 Buffer
  */
-export function encodeTree(text) { throw TODO('encodeTree'); }
+export function encodeTree(text) { return encodeRecord(text, TREE_REC); }
 
 /**
  * 解码一条树记录。buf 必须恰好是 TREE_REC 字节、末字节是 \n、其余字节没有 \n、是合法 UTF-8，去掉行尾空白后非空。
@@ -136,7 +243,11 @@ export function encodeTree(text) { throw TODO('encodeTree'); }
  * @returns {string}
  * @throws summary_corrupt  记录空白，或任一条不满足
  */
-export function decodeTree(buf) { throw TODO('decodeTree'); }
+export function decodeTree(buf) {
+  const text = decodeRecord(buf, TREE_REC, 'summary_corrupt', '树记录');
+  if (!text) throw fail('summary_corrupt', '树记录的摘要为空');
+  return text;
+}
 
 /**
  * 把若干行分成片，每片都放得进任何宿主的输出上限。一片满了才开下一片：当前片已有 partLines 行，
@@ -146,7 +257,22 @@ export function decodeTree(buf) { throw TODO('decodeTree'); }
  * @param {{partChars: number, partLines: number}} sizes  两个都是正整数
  * @returns {string[][]}
  */
-export function paginate(lines, { partChars, partLines }) { throw TODO('paginate'); }
+export function paginate(lines, { partChars, partLines }) {
+  const pages = [];
+  let page = [], bytes = 0;
+  for (const line of lines) {
+    const cost = Buffer.byteLength(line) + 1;
+    if (page.length && (page.length >= partLines || bytes + cost > partChars)) {
+      pages.push(page);
+      page = [];
+      bytes = 0;
+    }
+    page.push(line);
+    bytes += cost;
+  }
+  if (page.length) pages.push(page);
+  return pages;
+}
 
 /**
  * 解析记忆目录里 config 文件的内容，返回它覆盖了哪些尺寸。写法与上游相同：逐行，`#` 起到行尾是注释，
@@ -157,4 +283,24 @@ export function paginate(lines, { partChars, partLines }) { throw TODO('paginate
  * @returns {{WAKE_LINES?: number, ENTRY_CHARS?: number, PART_CHARS?: number, PART_LINES?: number}}  只含文件里写了的键，键名与 KNOBS 相同
  * @throws config_invalid  键不在 KNOBS 里、值不是正整数、ENTRY_CHARS 大于 ENTRY_MAX；消息带 where 与行号
  */
-export function parseConfig(text, where) { throw TODO('parseConfig'); }
+export function parseConfig(text, where) {
+  const config = {};
+  for (const [index, raw] of text.split(/\r\n?|\n/).entries()) {
+    const line = raw.split('#', 1)[0];
+    const equals = line.indexOf('=');
+    if (equals < 0) continue;
+    const key = line.slice(0, equals).trim().toUpperCase();
+    const value = line.slice(equals + 1).trim();
+    const at = `${where} 第 ${index + 1} 行`;
+    if (!Object.hasOwn(KNOBS, key)) throw fail('config_invalid', `${at} 的尺寸名「${key}」无效`);
+    const number = Number(value);
+    if (!/^\d+$/.test(value) || !Number.isSafeInteger(number) || number < 1) {
+      throw fail('config_invalid', `${at} 的 ${key} 必须是安全范围内的正整数`);
+    }
+    if (key === 'ENTRY_CHARS' && number > ENTRY_MAX) {
+      throw fail('config_invalid', `${at} 的 ENTRY_CHARS 不能超过 ${ENTRY_MAX} 字节`);
+    }
+    config[key] = number;
+  }
+  return config;
+}

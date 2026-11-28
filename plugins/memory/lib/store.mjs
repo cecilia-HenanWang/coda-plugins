@@ -28,7 +28,13 @@
 //     消息写明是哪个路径（相对仓库）。
 //   · 没有列在说明里的文件系统错误（EACCES、ENOSPC、EIO…）原样抛出，不吞、不改写。
 //   · 写函数拿不到有效凭证是调用方的 bug：assert 失败抛 AssertionError，不带 code。
-import { fail } from './definitions.mjs';
+import assert from 'node:assert/strict';
+import { constants } from 'node:fs';
+import { lstat, mkdir, open, realpath, stat } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, sep, win32 } from 'node:path';
+import { CONFIG_FILE, KNOBS, LOG_FILE, LOG_REC, TREE_DIR, TREE_REC, fail } from './definitions.mjs';
+import { blockLabel, checkText, decodeLog, decodeTree, encodeLog, encodeTree, parseConfig } from './optmem.mjs';
+import { normalizeMemoryDir } from './settings.mjs';
 
 /**
  * 一个打开的记忆目录。只由 openStore 构造，是冻结的普通对象（sizes 一并冻结）；别处不要自己拼。
@@ -44,7 +50,116 @@ import { fail } from './definitions.mjs';
  * @typedef {{readonly held: boolean}} ProjectLock               锁凭证，见 queue.mjs
  */
 
-const TODO = name => fail('not_implemented', `store.${name} 尚未实现`);
+// Store 对外保留用户选择的路径。每次访问都以打开时的真实仓根重新验证记忆目录，
+// 避免在两次调用之间被改指到仓外的链接仍能读写。
+const repoRoots = new WeakMap();
+const SCAN_RECORDS = 256;
+const { O_RDONLY, O_RDWR, O_CREAT, O_EXCL, O_NOFOLLOW, O_NONBLOCK } = constants;
+
+function wrongType(rel, directory) {
+  return fail('store_corrupt', `${rel} 必须是${directory ? '目录' : '普通文件'}`);
+}
+
+async function memoryDirectory(root, rel) {
+  const dir = join(root, rel);
+  for (let probe = dir; ; probe = dirname(probe)) {
+    let info;
+    try {
+      info = await lstat(probe);
+    } catch (error) {
+      if (probe !== root && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) continue;
+      if (error.code === 'ELOOP') throw fail('memory_dir_outside', `${rel} 的符号链接无法解析`);
+      throw error;
+    }
+    let real;
+    try {
+      real = await realpath(probe);
+    } catch (error) {
+      if (['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error.code)) {
+        throw fail('memory_dir_outside', `${rel} 的符号链接没有可用的目标`);
+      }
+      throw error;
+    }
+    const fromRoot = relative(root, real);
+    if (isAbsolute(fromRoot) || fromRoot === '..' || fromRoot.startsWith(`..${sep}`)) {
+      throw fail('memory_dir_outside', `记忆目录 ${rel} 指向仓库之外`);
+    }
+    if (info.isSymbolicLink()) info = await stat(real);
+    if (!info.isDirectory()) throw wrongType(relative(root, probe), true);
+    return { path: join(real, relative(probe, dir)), rel };
+  }
+}
+
+async function entry(parent, name, directory = false) {
+  const path = join(parent.path, name), rel = join(parent.rel, name);
+  let info;
+  try {
+    info = await lstat(path);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return { path, rel, info: null };
+  }
+  if (directory ? !info.isDirectory() : !info.isFile()) throw wrongType(rel, directory);
+  return { path, rel, info };
+}
+
+async function logFile(store) {
+  return entry(await memoryDirectory(repoRoots.get(store), store.rel), LOG_FILE);
+}
+
+async function treeDirectory(store) {
+  return entry(await memoryDirectory(repoRoots.get(store), store.rel), TREE_DIR, true);
+}
+
+function layerFile(tree, size) {
+  if (!Number.isSafeInteger(size) || size < 2 || 2 ** Math.round(Math.log2(size)) !== size) {
+    throw fail('invalid_argument', '树层大小须为 2 的幂且至少为 2');
+  }
+  return entry(tree, String(size));
+}
+
+async function openExisting(file, flags = O_RDONLY) {
+  if (!file.info) return null;
+  let handle;
+  try {
+    handle = await open(file.path, flags | O_NOFOLLOW | O_NONBLOCK);
+    if (!(await handle.stat()).isFile()) throw wrongType(file.rel, false);
+    return handle;
+  } catch (error) {
+    await handle?.close();
+    if (error.code === 'ENOENT') return null;
+    if (['ELOOP', 'EMLINK', 'EISDIR', 'ENXIO'].includes(error.code)) throw wrongType(file.rel, false);
+    throw error;
+  }
+}
+
+async function readAt(handle, start, length) {
+  const buf = Buffer.allocUnsafe(length);
+  const { bytesRead } = await handle.read(buf, 0, length, start);
+  return buf.subarray(0, bytesRead);
+}
+
+async function readLogs(handle, lo, hi) {
+  const length = (hi - lo) * LOG_REC;
+  const buf = handle && await readAt(handle, lo * LOG_REC, length);
+  if (!buf || buf.length !== length) throw fail('store_corrupt', `日志读不满 #${lo} 至 #${hi - 1}`);
+  const records = [];
+  for (let offset = 0; offset < length; offset += LOG_REC) {
+    records.push(decodeLog(buf.subarray(offset, offset + LOG_REC), lo + offset / LOG_REC));
+  }
+  return records;
+}
+
+// 调用方已校验记录、完整前缀与残尾。首次追加才建目录、独占建文件。
+async function appendRecord(file, existing, length, offset, record) {
+  if (!existing) await mkdir(dirname(file.path), { recursive: true });
+  await using created = existing ? null : await open(file.path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW);
+  const handle = existing ?? created;
+  if (length !== offset) await handle.truncate(offset);
+  const { bytesWritten } = await handle.write(record, 0, record.length, offset);
+  if (bytesWritten !== record.length) throw new Error(`${file.rel} 写入不完整，仅写入 ${bytesWritten} 字节`);
+  await handle.sync();
+}
 
 /**
  * 校验路径边界（I5），读 config，算出生效的尺寸。不创建任何东西：记忆目录不存在也照常返回（之后读到的都是空）。
@@ -60,7 +175,46 @@ const TODO = name => fail('not_implemented', `store.${name} 尚未实现`);
  * @throws store_corrupt       记忆目录、LOG.txt、config、TREE 的类型不对
  * @throws config_invalid      config 不是合法 UTF-8，或 parseConfig 不接受
  */
-export async function openStore(repoDir, memoryDir, { wakeLines }) { throw TODO('openStore'); }
+export async function openStore(repoDir, memoryDir, { wakeLines }) {
+  let rel;
+  try {
+    rel = normalizeMemoryDir(memoryDir);
+  } catch (error) {
+    throw fail('memory_dir_invalid', error.message);
+  }
+  if (!rel || win32.isAbsolute(rel) || rel.includes('\0') || memoryDir.trim().split('/').includes('..')) {
+    throw fail('memory_dir_invalid', `memoryDir 必须是仓库内的相对目录：${JSON.stringify(memoryDir)}`);
+  }
+  const root = await realpath(repoDir);
+  const memory = await memoryDirectory(root, rel);
+  await entry(memory, LOG_FILE);
+  await entry(memory, TREE_DIR, true);
+  const config = await entry(memory, CONFIG_FILE);
+  await using handle = await openExisting(config);
+  let sizes = {};
+  if (handle) {
+    const bytes = await handle.readFile();
+    let text;
+    try {
+      text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    } catch {
+      throw fail('config_invalid', `${config.rel} 含有非法 UTF-8 字节`);
+    }
+    sizes = parseConfig(text, config.rel);
+  }
+  const store = Object.freeze({
+    dir: join(repoDir, rel),
+    rel,
+    sizes: Object.freeze({
+      wakeLines: sizes.WAKE_LINES ?? wakeLines ?? KNOBS.WAKE_LINES,
+      entryChars: sizes.ENTRY_CHARS ?? KNOBS.ENTRY_CHARS,
+      partChars: sizes.PART_CHARS ?? KNOBS.PART_CHARS,
+      partLines: sizes.PART_LINES ?? KNOBS.PART_LINES,
+    }),
+  });
+  repoRoots.set(store, root);
+  return store;
+}
 
 /**
  * 日志里完整记录的条数：floor(LOG.txt 的字节数 / LOG_REC)；文件或目录不存在为 0。只看长度，不解码。
@@ -68,7 +222,10 @@ export async function openStore(repoDir, memoryDir, { wakeLines }) { throw TODO(
  * @returns {Promise<number>}
  * @throws store_corrupt  LOG.txt 不是普通文件
  */
-export async function logCount(store) { throw TODO('logCount'); }
+export async function logCount(store) {
+  const file = await logFile(store);
+  return Math.floor((file.info?.size ?? 0) / LOG_REC);
+}
 
 /**
  * 记忆 [lo, hi)，一次 seek 一次读；在 Buffer 上按 LOG_REC 切片，逐条用 decodeLog(片, lo + i) 严格解码（I1、I3）。
@@ -79,7 +236,15 @@ export async function logCount(store) { throw TODO('logCount'); }
  * @returns {Promise<LogEntry[]>}  恰好 hi - lo 条，按 id 升序
  * @throws store_corrupt  读不满 hi - lo 条完整记录（日志比快照短），或任何一条解码失败
  */
-export async function logSlice(store, lo, hi) { throw TODO('logSlice'); }
+export async function logSlice(store, lo, hi) {
+  if (lo === hi) return [];
+  const file = await logFile(store);
+  if (hi > Math.floor((file.info?.size ?? 0) / LOG_REC)) {
+    throw fail('store_corrupt', `日志读不满 #${lo} 至 #${hi - 1}`);
+  }
+  await using handle = await openExisting(file);
+  return await readLogs(handle, lo, hi);
+}
 
 /**
  * 记忆 [0, T)，按 id 升序流式给出。分块读（每块固定条数），同一时刻只持有一块，内存占用与日志规模无关；
@@ -89,7 +254,13 @@ export async function logSlice(store, lo, hi) { throw TODO('logSlice'); }
  * @returns {AsyncGenerator<LogEntry, void, void>}
  * @throws store_corrupt  读不满 T 条完整记录，或任何一条解码失败
  */
-export async function* logScan(store, T) { throw TODO('logScan'); }
+export async function* logScan(store, T) {
+  if (T === 0) return;
+  await using handle = await openExisting(await logFile(store));
+  for (let lo = 0; lo < T; lo += SCAN_RECORDS) {
+    yield* await readLogs(handle, lo, Math.min(T, lo + SCAN_RECORDS));
+  }
+}
 
 /**
  * size 那一层已建的摘要条数：floor(TREE/<size> 的字节数 / TREE_REC)；文件或 TREE 目录不存在为 0。只看长度，不解码。
@@ -98,7 +269,10 @@ export async function* logScan(store, T) { throw TODO('logScan'); }
  * @returns {Promise<number>}
  * @throws store_corrupt  TREE 不是目录，或 TREE/<size> 不是普通文件
  */
-export async function treeCount(store, size) { throw TODO('treeCount'); }
+export async function treeCount(store, size) {
+  const file = await layerFile(await treeDirectory(store), size);
+  return Math.floor((file.info?.size ?? 0) / TREE_REC);
+}
 
 /**
  * 块 [lo, hi) 的摘要，一次 seek 一次读。未建（文件不存在，或读不满一条记录）返回 null。
@@ -108,7 +282,23 @@ export async function treeCount(store, size) { throw TODO('treeCount'); }
  * @throws summary_corrupt  记录在但空白或解码失败；消息带块的写法（如 16-31），并提示用 memory_engine_forget 丢掉它再重建
  * @throws store_corrupt    TREE 不是目录，或 TREE/<size> 不是普通文件
  */
-export async function treeGet(store, block) { throw TODO('treeGet'); }
+export async function treeGet(store, block) {
+  const size = block.hi - block.lo;
+  const file = await layerFile(await treeDirectory(store), size);
+  const index = block.lo / size;
+  if (index >= Math.floor((file.info?.size ?? 0) / TREE_REC)) return null;
+  await using handle = await openExisting(file);
+  if (!handle) return null;
+  const buf = await readAt(handle, index * TREE_REC, TREE_REC);
+  if (buf.length < TREE_REC) return null;
+  try {
+    return decodeTree(buf);
+  } catch (error) {
+    if (error.code !== 'summary_corrupt') throw error;
+    const label = blockLabel(block);
+    throw fail('summary_corrupt', `块 ${label}：${error.message}，请用 memory_engine_forget 丢弃 ${label} 后重建`);
+  }
+}
 
 /**
  * 追加一条记忆，返回它的 id。LOG.txt 唯一的写入路径，协议见 I8；第一行 assert(lock?.held)（I7）。
@@ -122,7 +312,25 @@ export async function treeGet(store, block) { throw TODO('treeGet'); }
  * @throws invalid_argument  encodeLog 不接受
  * @throws store_corrupt     残尾含 \n、最后一条完整记录解码失败，或 LOG.txt 不是普通文件；文件逐字节不变
  */
-export async function logAppend(store, lock, date, text) { throw TODO('logAppend'); }
+export async function logAppend(store, lock, date, text) {
+  assert(lock?.held);
+  checkText(text, store.sizes.entryChars);
+  const file = await logFile(store);
+  await using handle = await openExisting(file, O_RDWR);
+  const length = handle ? (await handle.stat()).size : 0;
+  const id = Math.floor(length / LOG_REC), offset = id * LOG_REC;
+  const record = encodeLog(id, date, text);
+  if (length) {
+    // 一次读出最后的完整记录和所有残尾；两者都过校验后才允许截尾。
+    const start = Math.max(0, offset - LOG_REC);
+    const end = await readAt(handle, start, length - start);
+    if (end.length !== length - start) throw fail('store_corrupt', `${file.rel} 末尾短读`);
+    if (end.subarray(offset - start).includes(0x0a)) throw fail('store_corrupt', `${file.rel} 残尾含换行`);
+    if (id > 0) decodeLog(end.subarray(0, LOG_REC), id - 1);
+  }
+  await appendRecord(file, handle, length, offset, record);
+  return id;
+}
 
 /**
  * 写下块 [lo, hi) 的摘要（I9）；第一行 assert(lock?.held)（I7）。
@@ -137,7 +345,21 @@ export async function logAppend(store, lock, date, text) { throw TODO('logAppend
  * @throws invalid_argument  encodeTree 不接受
  * @throws store_corrupt     TREE 不是目录，或 TREE/<size> 不是普通文件
  */
-export async function treePut(store, lock, block, text) { throw TODO('treePut'); }
+export async function treePut(store, lock, block, text) {
+  assert(lock?.held);
+  checkText(text, store.sizes.entryChars);
+  const record = encodeTree(text);
+  const size = block.hi - block.lo;
+  const file = await layerFile(await treeDirectory(store), size);
+  const index = block.lo / size;
+  if (Math.floor((file.info?.size ?? 0) / TREE_REC) !== index) return false;
+  await using handle = await openExisting(file, O_RDWR);
+  const length = handle ? (await handle.stat()).size : 0;
+  const count = Math.floor(length / TREE_REC);
+  if (count !== index) return false;
+  await appendRecord(file, handle, length, count * TREE_REC, record);
+  return true;
+}
 
 /**
  * 忘掉块 [lo, hi) 的摘要和一切由它建出来的摘要（I9）；第一行 assert(lock?.held)（I7）。
@@ -151,4 +373,26 @@ export async function treePut(store, lock, block, text) { throw TODO('treePut');
  * @returns {Promise<Block[]>}  被丢弃的块：先按层从小到大，层内按 lo 升序；一条都没丢时为 []
  * @throws store_corrupt  TREE 不是目录，或 TREE/<size> 不是普通文件
  */
-export async function treeDrop(store, lock, block, T) { throw TODO('treeDrop'); }
+export async function treeDrop(store, lock, block, T) {
+  assert(lock?.held);
+  const tree = await treeDirectory(store);
+  const cuts = [];
+  await using handles = new AsyncDisposableStack();
+  for (let size = block.hi - block.lo; size <= T; size *= 2) {
+    const file = await layerFile(tree, size);
+    const keep = Math.floor(block.lo / size);
+    if (Math.floor((file.info?.size ?? 0) / TREE_REC) <= keep) continue;
+    const handle = handles.use(await openExisting(file, O_RDWR));
+    if (!handle) continue;
+    const count = Math.floor((await handle.stat()).size / TREE_REC);
+    if (count > keep) cuts.push({ handle, size, keep, count });
+  }
+  // 所有相关层都已校验，实际截断也用同一批句柄。
+  const dropped = [];
+  for (const { handle, size, keep, count } of cuts) {
+    await handle.truncate(keep * TREE_REC);
+    await handle.sync();
+    for (let i = keep; i < count; i++) dropped.push({ lo: i * size, hi: (i + 1) * size });
+  }
+  return dropped;
+}
