@@ -98,11 +98,11 @@ coda resources list memory-1engine-21
 
 预期：
 
-- 第 1 步：恰好 6 个：`memory_engine_wake`、`memory_engine_note`、`memory_engine_nap`、`memory_engine_recall`、`memory_engine_zoom`、`memory_engine_forget`；没有 `memory_engine_search`、`memory_engine_get`、`memory_engine_remember`、`memory_engine_link`、`memory_engine_archive`。6 个工具都没有 `target` 参数；必填参数只有 `note` 的 `text`、`recall` 的 `pattern`、`zoom` 与 `forget` 的 `block`，`wake` 与 `nap` 没有必填参数。
+- 第 1 步：恰好 6 个：`memory_engine_wake`、`memory_engine_note`、`memory_engine_nap`、`memory_engine_recall`、`memory_engine_zoom`、`memory_engine_forget`；没有 `memory_engine_search`、`memory_engine_get`、`memory_engine_remember`、`memory_engine_link`、`memory_engine_archive`。`target` 不在任何工具的必填参数里（Coda 统一注入的可选 `target` 允许存在）；不带 `target` 调用即可路由到本机；必填参数只有 `note` 的 `text`、`recall` 的 `pattern`、`zoom` 与 `forget` 的 `block`，`wake` 与 `nap` 没有必填参数。
 - 第 2 步：返回 `awake: true`、`total: 0`，`text` 是一段友好的中文初始提示，里面写到记忆目录 `.memory`。
 - 第 3 步：`R` 里没有出现 `.memory`，`git status` 仍为空。
 
-证据：工具清单；第 2 步的调用原文；第 3 步的命令输出。
+证据：工具清单（逐个列出每个工具的必填参数集合）；第 2 步的调用原文；第 3 步的命令输出。
 
 ## 场景 4 · 记与读
 
