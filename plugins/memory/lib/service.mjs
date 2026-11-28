@@ -17,7 +17,10 @@
 //
 // 每个操作都可能抛：memory_dir_invalid、memory_dir_outside、config_invalid、store_corrupt（见 store.mjs 的 openStore）；
 // 写操作另可能抛 lock_timeout。各操作自己的错误码写在各自的说明里。错误都是 definitions.mjs 的 fail(code, message)。
-import { fail } from './definitions.mjs';
+import { PATTERN_MAX, RAW_MAX, RECALL_LIMIT_MAX, fail } from './definitions.mjs';
+import { blockLabel, checkText, cover, paginate, parseBlock, pendingBlocks, pendingCount } from './optmem.mjs';
+import { withProjectLock } from './queue.mjs';
+import { logAppend, logCount, logScan, logSlice, openStore, treeCount, treeDrop, treeGet, treePut } from './store.mjs';
 
 /**
  * 一次调用的上下文，由 main.mjs 按会话的工作区拼出。
@@ -40,7 +43,75 @@ import { fail } from './definitions.mjs';
  * @typedef {{block: string, limit: number, source: 'raw' | 'summaries', text: string, remaining: number, instruction: string}} NapPrompt
  */
 
-const TODO = name => fail('not_implemented', `记忆引擎的 ${name} 尚未实现`);
+function checkFields(input = {}, ...allowed) {
+  if (typeof input !== 'object' || Array.isArray(input)) throw fail('invalid_argument', '参数必须是对象');
+  for (const key of Object.keys(input)) {
+    if (!allowed.includes(key)) throw fail('invalid_argument', `无法识别参数 ${key}`);
+  }
+}
+
+const storeOf = ({ repoDir, settings }) => openStore(repoDir, settings.memoryDir, settings);
+const logLine = ({ id, date, text }) => `#${id} ${date} ${text}`;
+const rawLines = async (store, lo, hi) => (await logSlice(store, lo, hi)).map(logLine);
+
+function halves({ lo, hi }) {
+  const mid = lo + (hi - lo) / 2;
+  return [{ lo, hi: mid }, { lo: mid, hi }];
+}
+
+async function summaryLine(store, block) {
+  const summary = await treeGet(store, block);
+  return summary === null ? null : `#${blockLabel(block)} ${summary}`;
+}
+
+// 用同一组层长求下一块和剩余数，即使积欠很多也只列出一个块。
+async function compressionPlan(store, total) {
+  const counts = new Map();
+  for (let size = 2; size <= total; size *= 2) counts.set(size, await treeCount(store, size));
+  const countAt = size => counts.get(size);
+  const [next] = pendingBlocks(total, countAt, 1);
+  return { next, pending: pendingCount(total, countAt) };
+}
+
+async function nextNap(store, total) {
+  const { next, pending } = await compressionPlan(store, total);
+  if (!next) return {};
+  const raw = next.hi - next.lo <= RAW_MAX;
+  let lines;
+  if (raw) {
+    lines = await rawLines(store, next.lo, next.hi);
+  } else {
+    lines = [];
+    for (const half of halves(next)) {
+      const line = await summaryLine(store, half);
+      if (line === null) throw fail('summary_corrupt', `缺少块 ${blockLabel(half)} 的摘要，请用 memory_engine_forget 丢弃受影响的摘要，再按 nap 提示重建`);
+      lines.push(line);
+    }
+  }
+  const limit = store.sizes.entryChars;
+  return { nap: {
+    block: blockLabel(next), limit, source: raw ? 'raw' : 'summaries', text: lines.join('\n'), remaining: pending - 1,
+    instruction: `只保留有长期价值的内容，压成一行，最多 ${limit} 个 UTF-8 字节。不要编造，用 memory_engine_nap 提交这个 block 和摘要 summary。`,
+  } };
+}
+
+// 存储确认写入后立即记下事实。组装下一条提示或释放项目锁失败时，调用方也能知道哪一步已经生效。
+async function lockedWrite(ctx, write) {
+  let committed;
+  const markCommitted = message => { committed = message; };
+  try {
+    return await withProjectLock(ctx.stateDir, ctx.projectId, lock => write(lock, markCommitted));
+  } catch (error) {
+    if (committed) error.message = `${committed}。${error.message}`;
+    throw error;
+  }
+}
+
+function localDate(now = new Date()) {
+  const year = String(now.getFullYear()).padStart(4, '0');
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  return `${year}-${month}-${String(now.getDate()).padStart(2, '0')}`;
+}
 
 /**
  * 读出近清远粗的全景记忆。只读。
@@ -67,7 +138,38 @@ const TODO = name => fail('not_implemented', `记忆引擎的 ${name} 尚未实�
  * @throws invalid_argument  part 不是正整数或超过片数；snapshot 不是正整数或大于当前条数
  * @throws summary_corrupt   覆盖里某一块的摘要坏了
  */
-export async function wake(ctx, { part = 1, snapshot } = {}) { throw TODO('wake'); }
+export async function wake(ctx, { part = 1, snapshot } = {}) {
+  checkFields(arguments[1], 'part', 'snapshot');
+  if (!Number.isSafeInteger(part) || part < 1) throw fail('invalid_argument', 'part 必须是正整数');
+  if (snapshot !== undefined && (!Number.isSafeInteger(snapshot) || snapshot < 1)) throw fail('invalid_argument', 'snapshot 必须是正整数');
+  const store = await storeOf(ctx);
+  const total = await logCount(store);
+  const T = snapshot ?? total;
+  if (T > total) throw fail('invalid_argument', `snapshot 超过当前记忆条数 ${total}`);
+  if (T === 0) return { awake: true, total, text: `${store.rel}/ 里还没有记忆。用 memory_engine_note 记下第一条有长期价值的发现。` };
+
+  const summaries = [];
+  let firstRaw = T;
+  for (const block of cover(T, store.sizes.wakeLines)) {
+    // 覆盖按块大小递减，末尾连续的原文可以一次读完。
+    if (block.hi - block.lo === 1) { firstRaw = block.lo; break; }
+    let line = await summaryLine(store, block);
+    while (line === null) {
+      const { nap } = await nextNap(store, T);
+      if (nap) return { awake: false, blocked: { block: blockLabel(block), pending: nap.remaining + 1 }, nap };
+      // 无锁读取期间最后一块刚被补齐，直接重读这一行。
+      line = await summaryLine(store, block);
+    }
+    summaries.push(line);
+  }
+  const pages = paginate(summaries.concat(await rawLines(store, firstRaw, T)), store.sizes);
+  if (part > pages.length) throw fail('invalid_argument', `part 超过总片数 ${pages.length}`);
+  const awake = part === pages.length;
+  return {
+    awake, part, parts: pages.length, snapshot: T, total, text: pages[part - 1].join('\n'),
+    ...(awake ? await nextNap(store, T) : { next: { part: part + 1, snapshot: T } }),
+  };
+}
 
 /**
  * 追加一条记忆。写操作，整体在项目锁内。
@@ -80,7 +182,18 @@ export async function wake(ctx, { part = 1, snapshot } = {}) { throw TODO('wake'
  * @throws invalid_argument  文本为空、多行、含控制字符、有孤立代理项、超过 entryChars 字节
  * @throws summary_corrupt   组装压缩提示时发现缺了半边摘要；这时记忆已经写下，消息以「已记为 #<id>，不要重记」开头
  */
-export async function note(ctx, { text } = {}) { throw TODO('note'); }
+export async function note(ctx, { text } = {}) {
+  checkFields(arguments[1], 'text');
+  return lockedWrite(ctx, async (lock, markCommitted) => {
+    const store = await storeOf(ctx);
+    const entry = checkText(text, store.sizes.entryChars);
+    const date = localDate(ctx.now);
+    const id = await logAppend(store, lock, date, entry);
+    markCommitted(`已记为 #${id}，不要重记`);
+    const total = id + 1;
+    return { id, date, total, ...await nextNap(store, total) };
+  });
+}
 
 /**
  * 查询或完成压缩。block 与 summary 必须同给或同缺。
@@ -102,7 +215,33 @@ export async function note(ctx, { text } = {}) { throw TODO('note'); }
  * @throws wrong_block       block 不是下一个待压缩的块，也还没建成；消息指出正确的块（没有待压缩的块时照实说）
  * @throws summary_corrupt   组装提示时发现缺了半边摘要；消息提示用 memory_engine_forget 丢掉坏的那一块
  */
-export async function nap(ctx, { block, summary } = {}) { throw TODO('nap'); }
+export async function nap(ctx, { block, summary } = {}) {
+  checkFields(arguments[1], 'block', 'summary');
+  if ((block === undefined) !== (summary === undefined)) throw fail('invalid_argument', 'block 与 summary 须同时给出');
+  if (block === undefined) {
+    const store = await storeOf(ctx);
+    const prompt = await nextNap(store, await logCount(store));
+    return { done: !prompt.nap, ...prompt };
+  }
+  return lockedWrite(ctx, async (lock, markCommitted) => {
+    const target = parseBlock(block);
+    const store = await storeOf(ctx);
+    const total = await logCount(store);
+    const { next } = await compressionPlan(store, total);
+    let status;
+    if (next && target.lo === next.lo && target.hi === next.hi) {
+      const entry = checkText(summary, store.sizes.entryChars);
+      status = await treePut(store, lock, target, entry) ? 'saved' : 'raced';
+      if (status === 'saved') markCommitted(`已保存块 ${block} 的摘要`);
+    } else if (await treeGet(store, target) !== null) {
+      status = 'already_settled';
+    } else {
+      throw fail('wrong_block', next ? `下一块应为 ${blockLabel(next)}` : '当前没有待压缩的块');
+    }
+    const prompt = await nextNap(store, total);
+    return { status, block, done: !prompt.nap, ...prompt };
+  });
+}
 
 /**
  * 用正则搜索全部记忆。只读。
@@ -116,7 +255,34 @@ export async function nap(ctx, { block, summary } = {}) { throw TODO('nap'); }
  * @throws invalid_argument  pattern 不是非空字符串、超过 PATTERN_MAX 个字符（按 Unicode 码点计，与清单的 maxLength 同口径）、
  *                           不是合法的正则；limit 不是 1 … RECALL_LIMIT_MAX 的整数
  */
-export async function recall(ctx, { pattern, limit } = {}) { throw TODO('recall'); }
+export async function recall(ctx, { pattern, limit } = {}) {
+  checkFields(arguments[1], 'pattern', 'limit');
+  if (typeof pattern !== 'string' || !pattern || pattern.length > 2 * PATTERN_MAX || [...pattern].length > PATTERN_MAX) {
+    throw fail('invalid_argument', `pattern 必须是 1 至 ${PATTERN_MAX} 个字符的正则表达式`);
+  }
+  if (limit === undefined) limit = RECALL_LIMIT_MAX;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > RECALL_LIMIT_MAX) {
+    throw fail('invalid_argument', `limit 必须是 1 至 ${RECALL_LIMIT_MAX} 的整数`);
+  }
+  let regex;
+  try { regex = new RegExp(pattern, 'iu'); } catch { throw fail('invalid_argument', '正则表达式的语法无效'); }
+  const store = await storeOf(ctx);
+  const maxLines = Math.min(limit, store.sizes.partLines);
+  const lines = [];
+  let matches = 0, bytes = 0;
+  // logScan 在每个读块之间让出事件循环。这里只保留能放进一片的最新后缀。
+  for await (const entry of logScan(store, await logCount(store))) {
+    const line = logLine(entry);
+    if (!regex.test(line)) continue;
+    matches++;
+    lines.push(line);
+    bytes += Buffer.byteLength(line) + 1;
+    while (lines.length > maxLines || bytes > store.sizes.partChars) {
+      bytes -= Buffer.byteLength(lines.shift()) + 1;
+    }
+  }
+  return { matches, shown: lines.length, truncated: lines.length < matches, text: lines.join('\n') };
+}
 
 /**
  * 把一个块展开成左右两半，供逐层下钻。只读。
@@ -129,7 +295,21 @@ export async function recall(ctx, { pattern, limit } = {}) { throw TODO('recall'
  * @throws out_of_range      块的 lo ≥ 当前条数
  * @throws summary_corrupt   某半边的摘要坏了
  */
-export async function zoom(ctx, { block } = {}) { throw TODO('zoom'); }
+export async function zoom(ctx, { block } = {}) {
+  checkFields(arguments[1], 'block');
+  const target = parseBlock(block);
+  const store = await storeOf(ctx);
+  const total = await logCount(store);
+  if (target.lo >= total) throw fail('out_of_range', `块 ${block} 超出当前记忆范围（共 ${total} 条）`);
+  if (target.hi - target.lo === 2) {
+    return { block, text: (await rawLines(store, target.lo, Math.min(target.hi, total))).join('\n') };
+  }
+  const lines = [];
+  for (const half of halves(target)) {
+    if (half.lo < total) lines.push(await summaryLine(store, half) ?? `#${blockLabel(half)} 尚未压缩`);
+  }
+  return { block, text: lines.join('\n') };
+}
 
 /**
  * 丢掉一个块的摘要以及一切由它建出来的上层摘要，之后由 nap 重建。写操作，整体在项目锁内。不碰 LOG.txt。
@@ -141,4 +321,16 @@ export async function zoom(ctx, { block } = {}) { throw TODO('zoom'); }
  * @throws invalid_argument  block 不是合法的块
  * @throws not_found         那里没有摘要（一条都没丢）
  */
-export async function forget(ctx, { block } = {}) { throw TODO('forget'); }
+export async function forget(ctx, { block } = {}) {
+  checkFields(arguments[1], 'block');
+  return lockedWrite(ctx, async (lock, markCommitted) => {
+    const target = parseBlock(block);
+    const store = await storeOf(ctx);
+    const total = await logCount(store);
+    const dropped = await treeDrop(store, lock, target, total);
+    if (!dropped.length) throw fail('not_found', `块 ${block} 没有可丢弃的摘要`);
+    const from = blockLabel(dropped[0]);
+    markCommitted(`已从 ${from} 丢弃 ${dropped.length} 条摘要`);
+    return { forgotten: dropped.length, from, ...await nextNap(store, total) };
+  });
+}
