@@ -1,3 +1,5 @@
+# B5.md
+
 # B5 修复复评的四条回归
 
 当前 Work Order 分支为 `agent/58c015ba-6ca3-4180-bff8-6e9626644390`，与需求分支 `dickda/req-7f4532b0-1a04-4186-a682-c12bbf1c220c` 同从 `3349d3e43c56065f0b7fc3f9aa4b1b4d690373b4` 开始。`git merge-base --is-ancestor cab37367ad19059c83fd94176ff0cced158598cc HEAD` 退出 0。
