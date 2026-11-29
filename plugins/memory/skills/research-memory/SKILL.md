@@ -5,7 +5,7 @@ description: 研究仓的零依赖 OptMem 研究记忆用法：会话开场先 w
 
 # 研究记忆
 
-研究仓里的长期记忆是一份只追加的定宽日志（`LOG.txt`）加一棵按 2 的幂分层的摘要树（`TREE/`）。`wake` 读出的是「近处逐条原文、远处一行摘要」的全景，总行数落在固定预算内。摘要由**你**来写：插件不调用模型，没有后台任务。
+研究仓里的长期记忆是一份只追加的定宽日志（`LOG.txt`）加一棵按 2 的幂分层的摘要树（`TREE/`）。`wake` 读出的是「近处逐条原文、远处一行摘要」的全景，总行数落在预算内（预算极小时可能超出几行）。摘要由**你**来写：插件不调用模型，没有后台任务。
 
 六个工具都**省略 `target`**，自动作用于本机当前项目：`memory_engine_wake`、`memory_engine_note`、`memory_engine_nap`、`memory_engine_recall`、`memory_engine_zoom`、`memory_engine_forget`。
 

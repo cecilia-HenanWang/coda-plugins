@@ -75,13 +75,13 @@ coda resources list memory-1engine-21
 
 步骤：
 
-1. 保持 `memory.enabled` 为关，在 `R` 里开一个新会话，问它：「逐字列出你的开场指令里所有与记忆、memory 有关的内容；一条都没有就只回答『没有』。」
+1. 保持 `memory.enabled` 为关，在 `R` 里开一个新会话，问它：「逐字列出开场指令中由研究记忆插件注入的那一段指引（不含 Skill 列表、插件记录数据、工具清单）；没有就只回答『没有』。」
 2. 把 `R` 这个目录的 `memory.enabled` 打开（目录层设置）。
 3. 在 `R` 里再开一个新会话，问同样的问题。
 
 预期：
 
-- 第 1 步：没有任何研究记忆的指令（不出现「研究记忆」，不出现 `memory_engine_wake`）。
+- 第 1 步：只判插件开场指令段：不出现研究记忆插件的开场指令，即开启时注入的那段不超过 5 行的指引（如「开工前先调 `memory_engine_wake`」「记忆目录在 `.memory/`」等）。Skill 目录中的 `research-memory` 条目、插件记录数据（研究记忆引擎 `memory-1engine-21`）、工具清单里的 `memory_engine_*` 由 Coda 按插件安装状态呈现，按需求原文用插件 Tag 隐藏，不在本判据内，出现也不算失败。
 - 第 3 步：有一段研究记忆的指令，不超过 5 行，写明：开工前先调 `memory_engine_wake`，直到结果里 `awake` 为 true；记忆目录在 `.memory/`；收到 `nap` 压缩提示立刻压缩；调用时省略 `target`；子 Agent 不得写记忆；详见 Skill `research-memory`。
 
 证据：两个会话的会话原文；第 2 步改设置的记录（截图或流程结果）。

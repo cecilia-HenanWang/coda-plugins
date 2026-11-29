@@ -2,7 +2,7 @@
   "name": "@coda-console/memory",
   "id": "memory",
   "displayName": "研究记忆",
-  "description": "研究仓的长期记忆：零依赖的 OptMem 引擎，记忆是随仓库版本管理的定宽文本日志，唤醒时近处原文、远处摘要，始终落在固定的行数预算内",
+  "description": "研究仓的长期记忆：零依赖的 OptMem 引擎，记忆是随仓库版本管理的定宽文本日志，唤醒时近处原文、远处摘要，落在行数预算内（预算极小时可能超出几行）",
   "icon": { "symbol": "brain", "color": "purple" },
   "version": "0.2.0",
   "coda": { "channels": ["stable", "preview"] },
@@ -46,7 +46,7 @@
         "resource": { "columns": ["name", "status", "projects"], "symbol": "brain" },
         "operations": {
           "wake": {
-            "description": "读出当前研究仓的全景记忆：近处逐条原文，远处折叠成摘要（以 #a-b 开头的行是记忆 a 到 b 的一行摘要），总行数落在预算内。每个会话开工前先调用。结果里 awake 为 false 且带 next 时，把 next 的 part 与 snapshot 原样传回再调一次，直到 awake 为 true。awake 为 false 且带 blocked 时，要显示的某一块还没压缩：按 nap 的提示用 memory_engine_nap 逐个压完，再重新调用。最后一片可能带 nap（压缩提示），收到就立刻压缩。还没有记忆时返回初始提示，不创建任何文件。只读。",
+            "description": "读出当前研究仓的全景记忆：近处逐条原文，远处折叠成摘要（以 #a-b 开头的行是记忆 a 到 b 的一行摘要），总行数落在预算内（预算极小时可能超出几行）。每个会话开工前先调用。结果里 awake 为 false 且带 next 时，把 next 的 part 与 snapshot 原样传回再调一次，直到 awake 为 true。awake 为 false 且带 blocked 时，要显示的某一块还没压缩：按 nap 的提示用 memory_engine_nap 逐个压完，再重新调用。最后一片可能带 nap（压缩提示），收到就立刻压缩。还没有记忆时返回初始提示，不创建任何文件。只读。",
             "input": {
               "type": "object",
               "properties": {
