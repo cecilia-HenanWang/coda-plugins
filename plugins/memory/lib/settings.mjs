@@ -3,18 +3,20 @@
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import { DEFAULT_MEMORY_DIR, KNOBS, WAKE_LINES_MAX, WAKE_LINES_MIN, fail } from './definitions.mjs';
 
 /** @typedef {{enabled: boolean, wakeLines: number, memoryDir: string}} Settings  只由 readSettings 构造 */
 
-// 仓内相对目录须已是规范写法。空段涵盖起首、重复及末尾的斜杠，也挡住了以 // 开头的 UNC。
+// 用原路径检查 .. 段，用归一后的路径检查盘符，以免 ./ 掩盖盘符。
 export function normalizeMemoryDir(memoryDir) {
-  if (typeof memoryDir !== 'string' || memoryDir.trim() !== memoryDir || /^[a-z]:/i.test(memoryDir) ||
-      /[\\\0]/.test(memoryDir) || memoryDir.split('/').some(part => !part || part === '.' || part === '..')) {
-    throw fail('memory_dir_invalid', `memoryDir 必须是仓库内的规范相对目录：${JSON.stringify(memoryDir)}`);
+  const path = typeof memoryDir === 'string' ? memoryDir.trim() : '';
+  const dir = posix.normalize(path).replace(/\/$/, '');
+  if (dir === '.' || posix.isAbsolute(path) || /^[a-z]:/i.test(dir) ||
+      /[\\\0]/.test(path) || path.split('/').includes('..')) {
+    throw fail('memory_dir_invalid', `memoryDir 必须是仓库内的相对目录：${JSON.stringify(memoryDir)}`);
   }
-  return memoryDir;
+  return dir;
 }
 
 /**

@@ -287,11 +287,11 @@ const configMax = { WAKE_LINES: WAKE_LINES_MAX, ENTRY_CHARS: ENTRY_MAX, PART_CHA
 /**
  * 解析记忆目录里 config 文件的内容，返回它覆盖了哪些尺寸。写法与上游相同：逐行，`#` 起到行尾是注释，
  * 去掉首尾空白后没有 `=` 的行跳过；有 `=` 的行按第一个 `=` 分成键与值，键不分大小写（转成大写再比），
- * 值必须匹配 ^\d+$ 且是不小于 1 的安全整数；同一个键写了多次取最后一次。
+ * 值必须匹配 ^\d+$ 且是不小于 1 的安全整数；同一个键写了多次取最后一次。唤醒与分页预算超过上限时按上限生效。
  * @param {string} text   文件内容
  * @param {string} where  给人看的文件位置（如 ".memory/config"），出错时与行号（从 1 起）一起写进消息
  * @returns {{WAKE_LINES?: number, ENTRY_CHARS?: number, PART_CHARS?: number, PART_LINES?: number}}  只含文件里写了的键，键名与 KNOBS 相同
- * @throws config_invalid  键不在 KNOBS 里、值不是正整数或超出该项的上限；消息带 where 与行号
+ * @throws config_invalid  键不在 KNOBS 里、值不是安全正整数或 ENTRY_CHARS 超过 ENTRY_MAX；消息带 where 与行号
  */
 export function parseConfig(text, where) {
   const config = {};
@@ -307,10 +307,10 @@ export function parseConfig(text, where) {
     if (!/^\d+$/.test(value) || !Number.isSafeInteger(number) || number < 1) {
       throw fail('config_invalid', `${at} 的 ${key} 必须是安全范围内的正整数`);
     }
-    if (number > configMax[key]) {
-      throw fail('config_invalid', `${at} 的 ${key} 不能超过 ${configMax[key]}`);
+    if (key === 'ENTRY_CHARS' && number > ENTRY_MAX) {
+      throw fail('config_invalid', `${at} 的 ENTRY_CHARS 不能超过 ${ENTRY_MAX} 字节`);
     }
-    config[key] = number;
+    config[key] = Math.min(number, configMax[key]);
   }
   return config;
 }

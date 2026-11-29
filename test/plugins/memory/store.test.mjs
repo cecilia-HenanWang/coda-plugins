@@ -189,7 +189,6 @@ test('树的残尾读作未建；前置块缺失、已建或文本无效时不�
     assert.equal(await treePut(store, lock, first, '重复'), false);
     assert.equal(await treePut(store, lock, { lo: 4, hi: 6 }, '缺块'), false);
     chmodSync(file, 0o644);
-    assert.deepEqual(await treeDrop(store, lock, second, 4), []);
     await assert.rejects(treePut(store, lock, second, ' 非规范'), invalid);
     assert.deepEqual(snapshot(w.repo), before);
     assert.equal(await treePut(store, lock, second, '补齐🧠'), true);
@@ -216,24 +215,58 @@ test('坏摘要报块号与 forget 补救方式，仍可丢弃和重建', async 
   }
 });
 
-test('树层含换行的短记录使读取、追加和级联丢弃报损坏，保留各层原字节', async t => {
+test('树层短记录含换行时读取和追加报损坏，forget 可连同子层和父层后缀一起丢弃', async t => {
   const w = workspace(t), store = await w.open();
   mkdirSync(w.tree, { recursive: true });
-  writeFileSync(join(w.tree, '2'), encodeTree('子块'));
+  const child = join(w.tree, '2');
   const layer = join(w.tree, '4'), prefix = encodeTree('父块');
   const badTail = Buffer.from('被删掉行尾空格的摘要\n');
   for (const count of [0, 1]) {
+    writeFileSync(child, encodeTree('子块'));
     writeFileSync(layer, count ? Buffer.concat([prefix, badTail]) : badTail);
     const before = snapshot(w.repo), block = { lo: 4 * count, hi: 4 * count + 4 };
-    const damaged = error => ['summary_corrupt', 'store_corrupt'].includes(error.code);
+    const damaged = { code: 'summary_corrupt' };
     await assert.rejects(treeCount(store, 4), damaged);
     await assert.rejects(treeGet(store, block), damaged);
     await assert.rejects(treeGet(store, { lo: 0, hi: 4 }), damaged);
     await w.locked(async lock => {
       await assert.rejects(treePut(store, lock, block, '新摘要'), damaged);
-      await assert.rejects(treeDrop(store, lock, first, 8), damaged);
+      assert.deepEqual(snapshot(w.repo), before);
+      const dropped = await treeDrop(store, lock, first, 8);
+      assert.deepEqual(dropped, [first, { lo: 0, hi: 4 }, ...(count ? [block] : [])]);
     });
+    assert.equal(statSync(child).size, 0);
+    assert.equal(statSync(layer).size, 0);
+  }
+});
+
+test('forget 可从指定块清除仅剩的短记录，保留此前的完整摘要', async t => {
+  const w = workspace(t), store = await w.open();
+  mkdirSync(w.tree, { recursive: true });
+  const file = join(w.tree, '2'), prefix = encodeTree('保留');
+  for (const tail of [Buffer.from('少了行尾空格\n'), encodeTree('🧠').subarray(0, 2)]) {
+    writeFileSync(file, Buffer.concat([prefix, tail]));
+    assert.deepEqual(await w.locked(lock => treeDrop(store, lock, second, 4)), [second]);
+    assert.deepEqual(readFileSync(file), prefix);
+  }
+});
+
+test('forget 在任何截断前校验各层保留区，指出应先丢弃的坏块', async t => {
+  const w = workspace(t), store = await w.open();
+  mkdirSync(w.tree, { recursive: true });
+  const leaves = join(w.tree, '2'), parents = join(w.tree, '4');
+  writeFileSync(leaves, Buffer.concat(Array(8).fill(encodeTree('子块'))));
+  const firstParent = encodeTree('第一个父块');
+  // 4-7 落在 12-13 的截断边界前。覆盖中间的坏定宽记录和提前结束的坏短记录。
+  for (const suffix of [Buffer.concat([Buffer.alloc(TREE_REC, 0xff), encodeTree('第三个父块'), encodeTree('待丢弃')]),
+    Buffer.from('删掉了行尾空格\n')]) {
+    writeFileSync(parents, Buffer.concat([firstParent, suffix]));
+    const before = snapshot(w.repo);
+    await assert.rejects(w.locked(lock => treeDrop(store, lock, { lo: 12, hi: 14 }, 16)),
+      { code: 'summary_corrupt', message: /memory_engine_forget.*4-7/ });
     assert.deepEqual(snapshot(w.repo), before);
+    await w.locked(lock => treeDrop(store, lock, { lo: 4, hi: 8 }, 16));
+    assert.deepEqual(readFileSync(parents), firstParent);
   }
 });
 

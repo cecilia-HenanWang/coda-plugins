@@ -18,8 +18,8 @@ description: 研究仓的零依赖 OptMem 研究记忆用法：会话开场先 w
 
 会话开工前先调 `memory_engine_wake`，读出全景记忆再动手：
 
-1. 结果的 `awake` 为 `false` 且带 `next` 时，把其中的 `part`、`snapshot`、`digest` 原样传回，再调一次，直到 `awake` 为 `true`。各片按首片的记忆条数渲染。如果提示翻页期间记忆有变，不带参数重新 `wake`。
-2. `awake` 为 `false` 且带 `blocked`，说明要显示的某一块还没压缩，读不出来：先按结果里的 `nap` 提示用 `memory_engine_nap` 逐块压完，再重新调 `wake`（从头开始，不带 `part` 与 `snapshot`）。
+1. 结果的 `awake` 为 `false` 且带 `next` 时，把整个 `next` 对象（含 `part`、`snapshot`、`digest`）原样作为下一次 `wake` 的参数，直到 `awake` 为 `true`。各片按首片的记忆条数渲染。如果提示翻页期间记忆有变，不带参数重新 `wake`。
+2. `awake` 为 `false` 且带 `blocked`，说明要显示的某一块还没压缩。先按结果里的 `nap` 提示用 `memory_engine_nap` 逐块压完，再不带参数重新调 `wake`。
 3. 空库时 `wake` 只返回初始提示，不建任何文件，这是正常的。
 4. 最后一片可能带 `nap` 提示，收到就立刻压缩（见下）。
 

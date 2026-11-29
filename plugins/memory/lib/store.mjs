@@ -304,6 +304,16 @@ export async function treeCount(store, size) {
   return fileCount(file, TREE_REC);
 }
 
+function decodeTreeBlock(buf, block) {
+  try {
+    return decodeTree(buf);
+  } catch (error) {
+    if (error.code !== 'summary_corrupt') throw error;
+    const label = blockLabel(block);
+    throw fail('summary_corrupt', `块 ${label}：${error.message}，请用 memory_engine_forget 丢弃 ${label} 后重建`);
+  }
+}
+
 /**
  * 块 [lo, hi) 的摘要。文件、记录不存在或只留下不含换行的残尾时返回 null。
  * @param {Store} store
@@ -324,13 +334,7 @@ export async function treeGet(store, block) {
     checkTail(buf, file, TREE_REC);
     return null;
   }
-  try {
-    return decodeTree(buf);
-  } catch (error) {
-    if (error.code !== 'summary_corrupt') throw error;
-    const label = blockLabel(block);
-    throw fail('summary_corrupt', `块 ${label}：${error.message}，请用 memory_engine_forget 丢弃 ${label} 后重建`);
-  }
+  return decodeTreeBlock(buf, block);
 }
 
 /**
@@ -385,16 +389,32 @@ export async function treePut(store, lock, block, text) {
   return true;
 }
 
+// 逐批校验将保留的字节。文件提前结束时，只允许最后留有不含换行的崩溃残尾。
+async function validateTreePrefix(handle, size, length) {
+  const batch = SCAN_RECORDS * TREE_REC;
+  for (let start = 0; start < length; start += batch) {
+    const bytes = Math.min(batch, length - start);
+    const buf = await readAt(handle, start, bytes);
+    for (let offset = 0; offset < bytes; offset += TREE_REC) {
+      const record = buf.subarray(offset, offset + TREE_REC);
+      const position = start + offset;
+      if (record.length < TREE_REC && position + record.length === length && !record.includes(0x0a)) return;
+      const lo = position / TREE_REC * size;
+      decodeTreeBlock(record, { lo, hi: lo + size });
+    }
+  }
+}
+
 /**
  * 忘掉块 [lo, hi) 的摘要和一切由它建出来的摘要（I9）；第一行 assert(lock?.held)（I7）。
- * 从 size = hi - lo 起逐层翻倍检查，再从最高层向下实际截断：这一层的条数 n 大于 k = floor(lo / size) 时，把文件截到 k 条，
- * 被截掉的块 [i·size, (i+1)·size)（i = k … n-1）记入结果；n ≤ k 的层不动。同层在它之后的块一并丢掉，之后由 nap 重建。
- * 不碰 LOG.txt。
+ * 从 size = hi - lo 起逐层翻倍，每层保留前 floor(lo / size) 个位置。先检查所有保留区，
+ * 再从最高层向下截掉越过边界的全部字节，包括损坏的记录。由 nap 用 LOG.txt 重建。
  * @param {Store} store
  * @param {ProjectLock} lock  锁凭证
  * @param {Block} block     size 不小于 2
  * @param {number} T        当前记忆条数（锁内取的 logCount）
  * @returns {Promise<Block[]>}  被丢弃的块：先按层从小到大，层内按 lo 升序；一条都没丢时为 []
+ * @throws summary_corrupt  保留区有坏摘要，消息指出应当先丢弃的块
  * @throws store_corrupt  TREE 不是目录，或 TREE/<size> 不是普通文件
  */
 export async function treeDrop(store, lock, block, T) {
@@ -405,17 +425,31 @@ export async function treeDrop(store, lock, block, T) {
   for (let size = block.hi - block.lo; size <= T; size *= 2) {
     const file = await layerFile(tree, size);
     const keep = Math.floor(block.lo / size);
-    if (await fileCount(file, TREE_REC) <= keep) continue;
+    const cutoff = keep * TREE_REC;
+    if (!file.info?.size) continue;
+    if (file.info.size <= cutoff) {
+      await using reader = await openExisting(file);
+      if (!reader) continue;
+      const length = (await reader.stat()).size;
+      if (length <= cutoff) {
+        await validateTreePrefix(reader, size, length);
+        continue;
+      }
+    }
     const handle = handles.use(await openExisting(file, O_RDWR));
     if (!handle) continue;
-    const { count } = await recordLayout(file, handle, TREE_REC);
-    if (count <= keep) continue;
-    cuts.push({ handle, keep });
+    const length = (await handle.stat()).size;
+    await validateTreePrefix(handle, size, Math.min(length, cutoff));
+    if (length <= cutoff) continue;
+    cuts.push({ handle, cutoff });
+    let count = Math.floor(length / TREE_REC);
+    // 只剩半条的块也能显式丢弃。完整块之后超出日志范围的零头随截断清除，不另报块号。
+    if (length % TREE_REC && (count === keep || count < Math.floor(T / size))) count++;
     for (let i = keep; i < count; i++) dropped.push({ lo: i * size, hi: (i + 1) * size });
   }
   // 先让父层的截断持久化，再动子层。中途失败时剩余层仍可按 nap 的顺序重建。
-  for (const { handle, keep } of cuts.reverse()) {
-    await handle.truncate(keep * TREE_REC);
+  for (const { handle, cutoff } of cuts.reverse()) {
+    await handle.truncate(cutoff);
     await handle.sync();
   }
   return dropped;

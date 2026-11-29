@@ -174,12 +174,10 @@ test('config 忽略空行、注释与无等号的行，键不分大小写，同�
   assert.deepEqual(parseConfig('  \n# ENTRY_CHARS = 0', 'config'), {});
 });
 
-test('config 接受分页与唤醒上限，超出一单位即报 config_invalid 和行号', () => {
+test('config 的唤醒和分页预算超过上限时取上限', () => {
   for (const [key, maximum] of Object.entries({ PART_CHARS: 200000, PART_LINES: 2000, WAKE_LINES: 1000 })) {
-    assert.deepEqual(parseConfig(`${key}=${maximum}`, 'config'), { [key]: maximum });
-    for (const number of [maximum + 1, Number.MAX_SAFE_INTEGER]) {
-      assert.throws(() => parseConfig(`# 注释\n${key}=${number}`, '.notes/config'),
-        { code: 'config_invalid', message: new RegExp(`\\.notes/config.*第 2 行.*${key}.*${maximum}`) });
+    for (const number of [maximum, maximum + 1, Number.MAX_SAFE_INTEGER]) {
+      assert.deepEqual(parseConfig(`${key}=${number}`, '.notes/config'), { [key]: maximum });
     }
   }
 });

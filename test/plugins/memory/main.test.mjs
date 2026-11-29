@@ -181,7 +181,7 @@ test('发布在途时合并机器名与项目数的变化，仅重发最终状�
   assert.deepEqual(records, [expectedRecord('测试机', 0), expectedRecord('最终名', 1)]);
 });
 
-test('宿主按 wake 清单收发 next.digest，续页参数可原样传回', async t => {
+test('宿主按 wake 清单的必填字段传回完整 next 即可读到末页', async t => {
   const h = fixture(t);
   await h.start();
   await h.call('note', { text: '第一页' });
@@ -189,14 +189,19 @@ test('宿主按 wake 清单收发 next.digest，续页参数可原样传回', as
   writeFileSync(join(h.repo, '.memory', 'config'), 'PART_LINES=1');
   const first = await h.call('wake');
   assert.match(first.next.digest, /^[0-9a-f]{16}$/);
-  const last = await h.call('wake', first.next);
+  const operation = manifest.contributes.protocols[0].operations.wake;
+  const nextSchema = operation.result.properties.next;
+  const continuation = Object.fromEntries(nextSchema.required.map(key => [key, first.next[key]]));
+  const last = await h.call('wake', continuation);
+  assert.deepEqual(continuation, first.next);
   assert.match(last.text, /^#1 .* 第二页$/);
   assert.equal(last.awake, true);
-  const operation = manifest.contributes.protocols[0].operations.wake;
-  for (const schema of [operation.input, operation.result.properties.next]) {
+  assert.match(operation.description, /next 对象原样传回/);
+  assert.match(operation.description, /digest/);
+  assert.ok(!operation.input.required.includes('digest'));
+  for (const schema of [operation.input, nextSchema]) {
     assert.equal(schema.properties.digest.type, 'string');
     assert.equal(schema.properties.digest.pattern, '^[0-9a-f]{16}$');
-    assert.ok(!schema.required.includes('digest'));
   }
 });
 
@@ -307,15 +312,19 @@ test('启动保存失败沿用上次落盘的目录，设置通知早于初始�
   assert.match((await h.call('wake')).text, /通知值\//);
 });
 
-test('目录开启研究记忆并覆盖 memoryDir 时，工具与真实开场指令仍读取同一机器目录', async t => {
-  const h = fixture(t, { 'memory.enabled': false, 'memory.memoryDir': '机器记忆' });
+test('机器目录改写为 notes/memory/ 后，wake 读回已有记忆，开场指令显示同一目录', async t => {
+  const h = fixture(t, { 'memory.enabled': false, 'memory.memoryDir': 'notes/memory' });
   await h.start();
   await h.call('note', { text: '仓内出处 [a.md]' });
-  assert.equal(existsSync(join(h.repo, '机器记忆', 'LOG.txt')), true);
+  assert.equal(existsSync(join(h.repo, 'notes/memory', 'LOG.txt')), true);
+  const original = await h.call('wake');
+  assert.match(original.text, /^#0 .* 仓内出处 \[a\.md\]$/);
+  await h.change({ 'memory.enabled': false, 'memory.memoryDir': 'notes/memory/' });
+  assert.deepEqual(await h.call('wake'), original);
   const directory = { 'memory.enabled': true, 'memory.memoryDir': '目录覆盖' };
   const intro = execFileSync(process.execPath, [instructions], { cwd: h.repo, encoding: 'utf8',
     env: { ...process.env, CODA_PLUGIN_STATE: h.state, CODA_PLUGIN_SETTINGS: JSON.stringify(directory) } });
-  assert.match(intro, /机器记忆\//);
+  assert.match(intro, / notes\/memory\/，/);
   assert.doesNotMatch(intro, /目录覆盖/);
   assert.equal(existsSync(join(h.repo, '目录覆盖')), false);
 });

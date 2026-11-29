@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | `memory.enabled` | 关 | 该目录的会话开场是否带上记忆指令；可按目录覆盖。只控制开场指令，不拦工具 |
 | `memory.wakeLines` | 96 | 每次唤醒输出的行数预算，8–1000，96 行约 8k tokens；记忆目录里的 `config` 写了 `WAKE_LINES` 时以它为准 |
-| `memory.memoryDir` | `.memory` | 仓内相对目录，以本机插件设置层为准，目录覆盖对它不生效。各段用单个 `/` 分隔，如 `research/memory`，省略末尾斜杠，不含 `.` 或 `..` 路径段 |
+| `memory.memoryDir` | `.memory` | 仓内相对目录，以本机插件设置层为准，目录覆盖对它不生效。`./notes/memory/` 与 `notes/memory` 指向同一目录。路径中禁止 `..` 段和反斜杠 |
 
 默认关闭，防止安装后打扰普通代码仓。在需要长期记忆的研究仓开启，或配合插件 Tag（如 `research`）只对研究仓生效。
 
@@ -20,7 +20,7 @@
 
 | 工具 | 作用 | 只读 |
 | --- | --- | --- |
-| `memory_engine_wake` | 读出全景记忆，近处逐条原文，远处折叠成 `#a-b` 摘要行。把 `next` 中的 `part`、`snapshot`、`digest` 原样传回，读到 `awake` 为 true 为止 | 是 |
+| `memory_engine_wake` | 读出全景记忆，近处逐条原文，远处折叠成 `#a-b` 摘要行。把结果里的整个 `next` 对象（含 `part`、`snapshot`、`digest`）原样传给下一次调用，读到 `awake` 为 true 为止 | 是 |
 | `memory_engine_note` | 追加一条记忆（一行，UTF-8 不超过 560 字节，约 186 个汉字），返回编号 | |
 | `memory_engine_nap` | 完成或查询压缩：把凑满的一块压成一行摘要 | |
 | `memory_engine_recall` | 用正则（JavaScript 语法，不区分大小写）搜全部记忆原文，返回最新的若干条 | 是 |
@@ -40,7 +40,7 @@
 
 - `LOG.txt`：每条记录是 `#<id> <YYYY-MM-DD> <正文>`，补空格到 599 字节再加 `\n`，共 600 字节。记忆 `i` 就在 `[i·600, (i+1)·600)`，位置即编号。
 - `TREE/<size>`：每条是一块的一行摘要，补空格到 567 字节再加 `\n`，共 568 字节；第 `k` 块在 `[k·568, (k+1)·568)`。摘要树只是缓存，整个删掉后可由 `nap` 从 `LOG.txt` 重建。
-- `config` 可选，按需手写，每行 `键=正整数`。仓内配置优先于插件设置和默认值。超出下表上限会报 `config_invalid`。
+- `config` 可选，每行写作 `键=正整数`，仓内配置优先于插件设置和默认值。`WAKE_LINES`、`PART_CHARS`、`PART_LINES` 超过上限时按下表上限生效。`ENTRY_CHARS` 受定宽记录限制，超过 560 字节会报 `config_invalid`。
 
 | 配置键 | 计量方式 | 默认值 | 上限 |
 | --- | --- | ---: | ---: |

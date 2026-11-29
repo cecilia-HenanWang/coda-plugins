@@ -69,19 +69,24 @@ test('启用：自定义记忆目录写进指令，仍不超过 5 行', () => {
   assert.ok(lines(child.stdout).length <= 5);
 });
 
-test('记忆目录写法在开场指令和 openStore 一致，拒绝盘符、UNC 和非规范路径', async t => {
+test('开场指令和 openStore 归一安全相对目录，均拒绝越界和跨平台非法写法', async t => {
   const repo = tempState(t);
   for (const dir of ['cache/../.memory', 'C:/memory', 'd:memory', '//server/share', '\\\\server\\share',
-    'a\\b', 'a\0b', '/abs', '../outside', './memory', 'a//b', 'memory/', '  memory ', '', '.']) {
+    'a\\b', 'a\0b', '/abs', '../outside', './C:/memory', ' ./d:memory ', '  /abs ', '', '.', './']) {
     const settings = readSettings({ ...ON, 'memory.memoryDir': dir });
     const text = formatInstructions(settings);
     assert.match(text, /记忆目录设置有误/, JSON.stringify(dir));
     assert.doesNotMatch(text, /memory_engine_wake/);
     await assert.rejects(openStore(repo, dir, settings), { code: 'memory_dir_invalid' }, JSON.stringify(dir));
   }
-  const settings = readSettings({ ...ON, 'memory.memoryDir': '研究/..记录' });
-  const store = await openStore(repo, settings.memoryDir, settings);
-  assert.ok(formatInstructions(settings).includes(store.rel + '/'));
+  for (const [dir, expected] of [['notes/memory/', 'notes/memory'], ['./x', 'x'], ['a//./b//', 'a/b'],
+    ['  memory ', 'memory'], ['研究/..记录', '研究/..记录']]) {
+    const settings = readSettings({ ...ON, 'memory.memoryDir': dir });
+    const store = await openStore(repo, settings.memoryDir, settings);
+    assert.equal(store.rel, expected);
+    assert.equal(store.dir, join(repo, expected));
+    assert.ok(formatInstructions(settings).includes(' ' + store.rel + '/，'), dir);
+  }
 });
 
 test('非法记忆目录：只输出一行配置有误的提示，退出码 0，不公布会被工具拒绝的路径', () => {

@@ -357,14 +357,11 @@ test('zoom 给出原文、现有摘要、尚未压缩的半边，跳过未来半
   await assert.rejects(zoom(w.ctx, { block: '1-4' }), invalid);
 });
 
-test('2000 条中文记忆在上限配置下，wake 各片含 nap、recall 和 zoom 均小于 1 MiB', async t => {
+test('三项预算超限时，2000 条中文记忆的 wake 各片、recall、zoom 和 note 均小于 1 MiB', async t => {
   const w = workspace(t), count = 2000, cap = 1024 * 1024;
   const body = '研'.repeat(186) + '"\\';
   seed(w, count, () => body);
-  writeFileSync(w.config, 'WAKE_LINES=2000\nPART_CHARS=2000000\nPART_LINES=2000');
-  await assert.rejects(wake(w.ctx), { code: 'config_invalid' });
-
-  writeFileSync(w.config, 'WAKE_LINES=1000\nPART_CHARS=200000\nPART_LINES=2000');
+  writeFileSync(w.config, 'WAKE_LINES=1001\nPART_CHARS=200001\nPART_LINES=2001');
   for (const size of [2, 4, 8]) seedLayer(w, size, count / size, () => body);
   let lines = 0, page = await wake(w.ctx);
   assert.ok(page.parts > 1);
@@ -383,6 +380,10 @@ test('2000 条中文记忆在上限配置下，wake 各片含 nap、recall 和 z
   const expanded = await zoom(w.ctx, { block: '0-1' });
   assert.equal(expanded.text, [raw(0, body), raw(1, body)].join('\n'));
   assert.ok(Buffer.byteLength(JSON.stringify(expanded)) < cap);
+  const added = await note(w.ctx, { text: body });
+  assert.equal(added.id, count);
+  assert.equal(added.total, count + 1);
+  assert.ok(Buffer.byteLength(JSON.stringify(added)) < cap);
 });
 
 test('已有日志中的 JSON 转义和 zoom 回显的长块号也计入 1 MiB', async t => {
@@ -429,6 +430,30 @@ test('forget 截断同层后续兄弟和上层摘要，可按提示完整重建�
   }
   assert.deepEqual(result, { status: 'saved', block: '0-31', done: true });
   assert.equal((await zoom(w.ctx, { block: '0-31' })).text, '#0-15 摘要 0-15\n#16-31 重建 16-31');
+  assert.equal(fileHash(w.log), before);
+});
+
+test('forget 0-1 可丢弃去掉行尾空格的 2-3 和父摘要，按 nap 重建至 done，日志哈希不变', async t => {
+  const w = workspace(t);
+  seed(w, 4);
+  seedLayer(w, 4, 1);
+  const layer = join(w.tree, '2');
+  writeFileSync(layer, Buffer.concat([encodeTree(summary('0-1')), Buffer.from(summary('2-3') + '\n')]));
+  writeFileSync(w.config, 'WAKE_LINES=1');
+  const before = fileHash(w.log);
+  await assert.rejects(wake(w.ctx), { code: 'summary_corrupt' });
+  let result = await forget(w.ctx, { block: '0-1' });
+  assert.equal(result.from, '0-1');
+  assert.equal(result.forgotten, 3);
+  assert.equal(statSync(layer).size, 0);
+  assert.equal(statSync(join(w.tree, '4')).size, 0);
+  for (const block of ['0-1', '2-3', '0-3']) {
+    assert.equal(result.nap.block, block);
+    result = await nap(w.ctx, { block, summary: '重建 ' + block });
+    assert.equal(result.status, 'saved');
+  }
+  assert.equal(result.done, true);
+  assert.equal((await wake(w.ctx)).text, '#0-3 重建 0-3');
   assert.equal(fileHash(w.log), before);
 });
 

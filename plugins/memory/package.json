@@ -46,7 +46,7 @@
         "resource": { "columns": ["name", "status", "projects"], "symbol": "brain" },
         "operations": {
           "wake": {
-            "description": "读出当前研究仓的全景记忆：近处逐条原文，远处折叠成摘要（以 #a-b 开头的行是记忆 a 到 b 的一行摘要），总行数落在预算内（预算极小时可能超出几行）。每个会话开工前先调用。结果里 awake 为 false 且带 next 时，把 next 的 part 与 snapshot 原样传回再调一次，直到 awake 为 true。awake 为 false 且带 blocked 时，要显示的某一块还没压缩：按 nap 的提示用 memory_engine_nap 逐个压完，再重新调用。最后一片可能带 nap（压缩提示），收到就立刻压缩。还没有记忆时返回初始提示，不创建任何文件。只读。",
+            "description": "读出当前研究仓的全景记忆：近处逐条原文，远处折叠成摘要（以 #a-b 开头的行是记忆 a 到 b 的一行摘要），总行数落在预算内（预算极小时可能超出几行）。每个会话开工前先调用。awake 为 false 且带 next 时，把结果里的 next 对象原样传回（含 part、snapshot、digest），直到 awake 为 true。awake 为 false 且带 blocked 时，要显示的某一块还没压缩：按 nap 的提示用 memory_engine_nap 逐个压完，再重新调用。最后一片可能带 nap（压缩提示），收到就立刻压缩。还没有记忆时返回初始提示，不创建任何文件。只读。",
             "input": {
               "type": "object",
               "properties": {
@@ -74,7 +74,7 @@
                     "snapshot": { "type": "integer", "minimum": 1, "description": "渲染所按的记忆条数。" },
                     "digest": { "type": "string", "pattern": "^[0-9a-f]{16}$", "description": "本次分页的校验值，续页时原样传回。" }
                   },
-                  "required": ["part", "snapshot"],
+                  "required": ["part", "snapshot", "digest"],
                   "additionalProperties": false
                 },
                 "blocked": {
