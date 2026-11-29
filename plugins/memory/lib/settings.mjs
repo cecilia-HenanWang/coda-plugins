@@ -1,36 +1,48 @@
-// 插件设置（contributes.configuration 里的 memory.*）与每个项目的检索引擎。
+// 插件设置（contributes.configuration 里的三项 memory.*）、记忆目录写法的校验，以及机器层设置的落盘。
+// 只碰状态目录（<stateDir>/machine-settings.json），不碰研究仓。
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { MnemonEngine, buildMnemonEnv, resolveMnemonBin } from './mnemon.mjs';
-import { projectDir } from './queue.mjs';
+import { join, posix } from 'node:path';
+import { DEFAULT_MEMORY_DIR, KNOBS, WAKE_LINES_MAX, WAKE_LINES_MIN, fail } from './definitions.mjs';
 
-const text = (value, fallback) => (typeof value === 'string' && value.trim() ? value.trim() : fallback);
+/** @typedef {{enabled: boolean, wakeLines: number, memoryDir: string}} Settings  只由 readSettings 构造 */
 
-// raw 是宿主给的扁平设置（键为 memory.xxx），缺的补默认值。
+// 用原路径检查 .. 段，用归一后的路径检查盘符，以免 ./ 掩盖盘符。
+export function normalizeMemoryDir(memoryDir) {
+  const path = typeof memoryDir === 'string' ? memoryDir.trim() : '';
+  const dir = posix.normalize(path).replace(/\/$/, '');
+  if (dir === '.' || posix.isAbsolute(path) || /^[a-z]:/i.test(dir) ||
+      /[\\\0]/.test(path) || path.split('/').includes('..')) {
+    throw fail('memory_dir_invalid', `memoryDir 必须是仓库内的相对目录：${JSON.stringify(memoryDir)}`);
+  }
+  return dir;
+}
+
+/**
+ * raw 是宿主给的扁平设置（键为 memory.xxx）。
+ * wakeLines 不是 WAKE_LINES_MIN–WAKE_LINES_MAX 的整数时取 KNOBS.WAKE_LINES。memoryDir 缺省才取默认值，
+ * 显式给出的值原样交给 normalizeMemoryDir，让开场指令和工具看到同一写法。
+ * @param {Record<string, unknown>} [raw]
+ * @returns {Settings}
+ */
 export function readSettings(raw = {}) {
-  const lazy = raw['memory.lazySyncSeconds'];
+  const lines = raw['memory.wakeLines'];
+  const { 'memory.memoryDir': memoryDir = DEFAULT_MEMORY_DIR } = raw;
   return {
     enabled: raw['memory.enabled'] === true,
-    memoryDir: text(raw['memory.memoryDir'], '.memory'),
-    autoSync: raw['memory.autoSync'] === true,
-    syncSchedule: text(raw['memory.syncSchedule'], 'R/PT10M'),
-    lazySyncSeconds: Number.isFinite(lazy) && lazy >= 0 ? lazy : 60,
-    mnemonPath: text(raw['memory.mnemonPath'], ''),
-    embeddingProvider: text(raw['memory.embeddingProvider'], 'none'),
-    embeddingBaseUrl: text(raw['memory.embeddingBaseUrl'], ''),
-    embeddingModel: text(raw['memory.embeddingModel'], ''),
-    embeddingApiKeyEnv: text(raw['memory.embeddingApiKeyEnv'], ''),
+    wakeLines: Number.isInteger(lines) && lines >= WAKE_LINES_MIN && lines <= WAKE_LINES_MAX ? lines : KNOBS.WAKE_LINES,
+    memoryDir,
   };
 }
 
-// 机器层设置（不含密钥）落在 <stateDir>/machine-settings.json：会话工具、合并事件、定时流程与开场说明读同一份，
-// 不会因为某个目录覆盖了这些设置而各写各的卡片目录、各用各的向量配置。
-// 其中 autoSync 是本机插件层的值（会话读前惰性同步用它）；目录层的 autoSync 只管定时同步，调用方不要用它覆盖目录层。
-const MACHINE_KEYS = ['memoryDir', 'autoSync', 'lazySyncSeconds', 'mnemonPath', 'embeddingProvider', 'embeddingBaseUrl', 'embeddingModel', 'embeddingApiKeyEnv'];
+// 机器层设置落在 <stateDir>/machine-settings.json：会话工具（main.mjs）与开场指令（scripts/instructions.mjs）读同一份，
+// 不会因为某个目录覆盖了 memory.memoryDir 而一个写这个目录、一个报那个目录。
+// memory.enabled 与 memory.wakeLines 不在其中：前者按目录生效，后者由 main.mjs 直接从本机插件层的设置里读。
+export const MACHINE_KEYS = ['memoryDir'];
 const MACHINE_FILE = 'machine-settings.json';
 
+// 先写临时文件再改名：读的一方要么看到旧的整份，要么看到新的整份。写失败时抛出，临时文件不留。
 export async function writeMachineSettings(stateDir, settings) {
   const file = join(stateDir, MACHINE_FILE), temp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   await mkdir(stateDir, { recursive: true });
@@ -49,14 +61,4 @@ export function readMachineSettings(stateDir) {
     const saved = JSON.parse(readFileSync(join(stateDir, MACHINE_FILE), 'utf8'));
     return Object.fromEntries(MACHINE_KEYS.filter(key => saved?.[key] !== undefined).map(key => [`memory.${key}`, saved[key]]));
   } catch { return {}; }
-}
-
-// 每个项目一个引擎：数据目录在项目的状态目录下。找不到 mnemon 时抛 mnemon_missing。
-export function createEngine({ stateDir, projectId, settings, env = process.env }) {
-  return new MnemonEngine({
-    bin: resolveMnemonBin({ mnemonPath: settings.mnemonPath, stateDir, env }),
-    dataDir: join(projectDir(stateDir, projectId), 'mnemon'),
-    env: buildMnemonEnv(settings, env),
-    embedding: settings,
-  });
 }

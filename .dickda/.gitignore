@@ -1,0 +1,3 @@
+# Local temporary scratch only; runtime state lives in git-dir/dickda/
+/*.tmp
+/*.tmp.html

@@ -1,351 +1,521 @@
-import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { execFile } from 'node:child_process';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import fsp from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
-import { MnemonEngine } from '../../../plugins/memory/lib/mnemon.mjs';
-import { projectDir } from '../../../plugins/memory/lib/queue.mjs';
-import * as service from '../../../plugins/memory/lib/service.mjs';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { ENTRY_MAX, LOG_REC, TREE_REC } from '../../../plugins/memory/lib/definitions.mjs';
+import { decodeLog, encodeLog, encodeTree } from '../../../plugins/memory/lib/optmem.mjs';
+import { forget, nap, note, recall, wake, zoom } from '../../../plugins/memory/lib/service.mjs';
 import { readSettings } from '../../../plugins/memory/lib/settings.mjs';
-import { syncProject } from '../../../plugins/memory/lib/sync.mjs';
-import { fakeBin } from './helpers.mjs';
+import { fileHash, snapshot, temporary } from './helpers.mjs';
 
-const git = (dir, ...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
-const PROJECT = 'proj-1';
+const date = '2026-11-29';
+const localMidnight = new Date(2026, 10, 29, 0, 1);
+const invalid = { code: 'invalid_argument' };
+const run = promisify(execFile);
+const child = fileURLToPath(new URL('./note-child.mjs', import.meta.url));
+const memoryText = id => `记忆 ${id} 🧠`;
+const raw = (id, text = memoryText(id)) => `#${id} ${date} ${text}`;
+const label = (lo, size) => `${lo}-${lo + size - 1}`;
+const summary = block => `摘要 ${block}`;
+const summaryLine = block => `#${block} ${summary(block)}`;
+const range = (count, fn) => Array.from({ length: count }, (_, i) => fn(i));
 
-// 一个研究仓（main 上只有 README）、状态目录和指向假 mnemon 的引擎；merge() 相当于把工作树里的卡片合进 main。
-const setup = (t, settings = {}) => {
-  const root = mkdtempSync(join(tmpdir(), 'memory-service-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const repoDir = join(root, 'repo'), stateDir = join(root, 'state');
+function workspace(t) {
+  const root = temporary(t), repoDir = join(root, '研究仓'), stateDir = join(root, 'state');
   mkdirSync(repoDir);
-  git(repoDir, 'init', '-q', '-b', 'main');
-  for (const [key, value] of [['user.name', 'tester'], ['user.email', 'tester@example.com'], ['commit.gpgsign', 'false']]) git(repoDir, 'config', key, value);
-  writeFileSync(join(repoDir, 'README.md'), 'x\n');
-  git(repoDir, 'add', '-A');
-  git(repoDir, 'commit', '-q', '-m', 'init');
-  const engine = new MnemonEngine({ bin: fakeBin(root), dataDir: join(projectDir(stateDir, PROJECT), 'mnemon'), env: process.env });
-  const ctx = { projectId: PROJECT, repoDir, stateDir, settings: readSettings({ 'memory.autoSync': true, ...settings }), engine };
-  const merge = () => { git(repoDir, 'add', '-A'); git(repoDir, 'commit', '-q', '-m', 'merge'); return git(repoDir, 'rev-parse', 'HEAD'); };
-  return { ctx, repoDir, merge };
-};
-const remember = (ctx, content, extra = {}) => service.remember(ctx, { content, refs: ['exp-1'], ...extra });
-const ids = result => result.items.map(item => item.id);
+  const ctx = { projectId: 'research', repoDir, stateDir, settings: readSettings(), now: localMidnight };
+  const dir = join(repoDir, ctx.settings.memoryDir);
+  return { ctx, root, dir, log: join(dir, 'LOG.txt'), tree: join(dir, 'TREE'), config: join(dir, 'config') };
+}
 
-test('remember、link、archive 的返回形状与落盘位置', async t => {
-  const { ctx, repoDir } = setup(t);
-  const a = await remember(ctx, '盐度甲', { kind: 'fact' });
-  assert.equal(a.created, true);
-  assert.equal(a.status, 'active');
-  assert.equal(a.path, `.memory/items/${a.id}.md`);
-  assert.equal(a.card.content, '盐度甲');
-  assert.match(readFileSync(join(repoDir, a.path), 'utf8'), /^---\nid: /);
-  const b = await remember(ctx, '盐度乙');
-  assert.deepEqual((await service.link(ctx, { from: a.id, to: b.id, relation: 'related' })).changed.sort(), [a.id, b.id].sort());
-  assert.deepEqual(await service.archive(ctx, { id: a.id, reason: '重复' }), { id: a.id, path: a.path, status: 'archived' });
-  await assert.rejects(service.archive(ctx, { id: 'nope' }), /卡片不存在/);
+function seed(w, count, textAt = memoryText) {
+  mkdirSync(w.dir, { recursive: true });
+  writeFileSync(w.log, Buffer.concat(range(count, id => encodeLog(id, date, textAt(id)))));
+}
+
+function seedLayer(w, size, count, textForBlock = summary) {
+  mkdirSync(w.tree, { recursive: true });
+  writeFileSync(join(w.tree, String(size)), Buffer.concat(range(count, i => encodeTree(textForBlock(label(i * size, size))))));
+}
+
+// 在指定的那次真实文件同步前抛 EIO；写入与截断都照常经过文件系统。
+async function failSync(t, path, call) {
+  await using handle = await fsp.open(path);
+  const sync = t.mock.method(Object.getPrototypeOf(handle), 'sync');
+  sync.mock.mockImplementationOnce(async () => { throw Object.assign(new Error('文件同步失败'), { code: 'EIO' }); }, call - 1);
+}
+
+// 在取得真实的层长后执行一次外部文件变动，精确控制无共享锁的写方与当前调用的顺序。
+function afterLayerStat(t, path, change) {
+  const lstat = fsp.lstat;
+  let changed = false;
+  const patch = t.mock.method(fsp, 'lstat', async (target, ...args) => {
+    const info = await lstat(target, ...args);
+    if (target === path && !changed) { changed = true; change(); }
+    return info;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { patch.mock.restore(); syncBuiltinESMExports(); });
+}
+
+test('空库提示目录和第一条的记法；首条以本机日期写入并逐字读回', async t => {
+  const w = workspace(t);
+  w.ctx.settings.memoryDir = 'research/memory';
+  const before = snapshot(w.root);
+  const empty = await wake(w.ctx, { part: 7 });
+  assert.deepEqual(empty, { awake: true, total: 0, text: empty.text });
+  assert.match(empty.text, /research\/memory/);
+  assert.match(empty.text, /memory_engine_note/);
+  await assert.rejects(wake(w.ctx, { snapshot: 1 }), invalid);
+  assert.deepEqual(snapshot(w.root), before);
+
+  const text = '研究记忆定宽存储验证'.repeat(18) + ' [docs/a.md]';
+  assert.deepEqual(await note(w.ctx, { text: `  ${text}  ` }), { id: 0, total: 1, date });
+  assert.deepEqual(await wake(w.ctx), { awake: true, total: 1, snapshot: 1, part: 1, parts: 1, text: raw(0, text) });
+  assert.deepEqual(await nap(w.ctx), { done: true });
 });
 
-test('草稿默认立刻可见，includeDrafts:false 排除，合并进 main 后 draft 变 false', async t => {
-  const { ctx, merge } = setup(t);
-  const a = await remember(ctx, '盐度实验的结论甲');
-
-  const recalled = await service.recall(ctx, { query: '盐度' });
-  assert.deepEqual(ids(recalled), [a.id]);
-  assert.equal(recalled.items[0].draft, true);
-  assert.equal(recalled.items[0].content, '盐度实验的结论甲');
-  assert.deepEqual(recalled.items[0].refs, ['exp-1']);
-  assert.equal(recalled.draftCount, 1);
-  assert.deepEqual(ids(await service.search(ctx, { query: '盐度' })), [a.id]);
-  assert.equal((await service.search(ctx, {})).items[0].draft, true);
-  const got = await service.get(ctx, { id: a.id });
-  assert.equal(got.draft, true);
-  assert.equal(got.card.content, '盐度实验的结论甲');
-
-  assert.deepEqual((await service.recall(ctx, { query: '盐度', includeDrafts: false })).items, []);
-  assert.deepEqual((await service.search(ctx, { includeDrafts: false })).items, []);
-  await assert.rejects(service.get(ctx, { id: a.id, includeDrafts: false }), { code: 'not_found' });
-
-  const commit = merge();
-  const merged = await service.recall(ctx, { query: '盐度' });
-  assert.equal(merged.indexedCommit, commit);
-  assert.equal(merged.draftCount, 0);
-  assert.equal(merged.items[0].draft, false);
-  assert.equal(merged.items[0].matchedVia, 'keyword');
-  assert.equal(merged.items[0].score, 0.5);
-  assert.equal((await service.get(ctx, { id: a.id })).draft, false);
-  assert.equal((await service.search(ctx, { query: '盐度' })).items[0].draft, false);
-  assert.deepEqual(ids(await service.recall(ctx, { query: '盐度', includeDrafts: false })), [a.id]);
-  await assert.rejects(service.get(ctx, { id: 'missing' }), { code: 'not_found' });
-});
-
-test('草稿覆盖 main 的同 id 版本（appendToId 补来源），草稿删除的卡片被隐藏', async t => {
-  const { ctx, repoDir, merge } = setup(t);
-  const a = await remember(ctx, '盐度甲');
-  const b = await remember(ctx, '盐度乙');
-  merge();
-  assert.deepEqual((await service.get(ctx, { id: a.id })).card.refs, ['exp-1']);
-
-  const appended = await service.remember(ctx, { appendToId: a.id, refs: ['exp-2'] });
-  assert.equal(appended.created, false);
-  assert.equal(appended.id, a.id);
-  const draft = (await service.recall(ctx, { query: '盐度' })).items.find(item => item.id === a.id);
-  assert.equal(draft.draft, true);
-  assert.deepEqual(draft.refs, ['exp-1', 'exp-2']);
-  assert.deepEqual((await service.get(ctx, { id: a.id, includeDrafts: false })).card.refs, ['exp-1']);
-  merge();
-  const after = (await service.recall(ctx, { query: '盐度' })).items.find(item => item.id === a.id);
-  assert.equal(after.draft, false);
-  assert.deepEqual(after.refs, ['exp-1', 'exp-2']);
-
-  rmSync(join(repoDir, b.path));
-  assert.deepEqual(ids(await service.recall(ctx, { query: '盐度' })), [a.id]);
-  assert.deepEqual(ids(await service.search(ctx, {})), [a.id]);
-  await assert.rejects(service.get(ctx, { id: b.id }), { code: 'not_found' });
-  assert.equal((await service.get(ctx, { id: b.id, includeDrafts: false })).card.id, b.id);
-});
-
-test('supersedes：默认不返回被取代的卡片，includeSuperseded 放开并带 superseded 标记', async t => {
-  const { ctx, merge } = setup(t);
-  const a = await remember(ctx, '盐度旧结论');
-  merge();
-  const b = await remember(ctx, '盐度新结论', { supersedes: [a.id] });
-
-  for (const stage of ['草稿', '已合并']) {
-    if (stage === '已合并') merge();
-    assert.deepEqual(ids(await service.recall(ctx, { query: '盐度' })), [b.id], stage);
-    const all = await service.recall(ctx, { query: '盐度', includeSuperseded: true });
-    assert.deepEqual(Object.fromEntries(all.items.map(item => [item.id, item.superseded])), { [a.id]: true, [b.id]: false }, stage);
-    const got = await service.get(ctx, { id: a.id });
-    assert.equal(got.card.status, 'superseded');
-    assert.deepEqual(got.neighbors.supersededBy, [{ id: b.id, status: 'active', refs: ['exp-1'] }]);
-    assert.deepEqual((await service.get(ctx, { id: b.id })).neighbors.supersedes.map(item => item.id), [a.id]);
+test('wake 分页以 snapshot 渲染，total 跟随追加，最后一片带当前压缩提示', async t => {
+  const w = workspace(t);
+  seed(w, 5);
+  writeFileSync(w.config, 'PART_LINES=2\n');
+  const first = await wake(w.ctx);
+  const digest = first.next.digest;
+  assert.match(digest, /^[0-9a-f]{16}$/);
+  assert.deepEqual(first, { awake: false, total: 5, snapshot: 5, part: 1, parts: 3,
+    text: [raw(0), raw(1)].join('\n'), next: { part: 2, snapshot: 5, digest } });
+  const added = await note(w.ctx, { text: memoryText(5) });
+  assert.equal(added.id, 5);
+  assert.equal(added.nap.limit, ENTRY_MAX);
+  assert.equal(added.nap.remaining, 3);
+  const second = await wake(w.ctx, first.next);
+  assert.deepEqual(second, { awake: false, total: 6, snapshot: 5, part: 2, parts: 3,
+    text: [raw(2), raw(3)].join('\n'), next: { part: 3, snapshot: 5, digest } });
+  const last = await wake(w.ctx, second.next);
+  assert.deepEqual(last, { awake: true, total: 6, snapshot: 5, part: 3, parts: 3, text: raw(4), nap: last.nap });
+  assert.equal(last.nap.remaining, 3);
+  assert.equal(last.nap.text, [raw(0), raw(1)].join('\n'));
+  assert.deepEqual(await wake(w.ctx, { snapshot: 1 }), { awake: true, total: 6, snapshot: 1, part: 1, parts: 1, text: raw(0), nap: added.nap });
+  for (const input of [{ part: 4 }, { snapshot: 7 }, { part: 0 }, { part: 1.5 }, { snapshot: null }, { snapshot: 0 }, { part: '2' }]) {
+    await assert.rejects(wake(w.ctx, input), invalid);
   }
 });
 
-test('contradicts：双向附带对立卡片及其出处', async t => {
-  const { ctx, merge } = setup(t);
-  const a = await remember(ctx, '盐度升高', { refs: ['paper-a'] });
-  merge();
-  const b = await remember(ctx, '盐度降低', { refs: ['paper-b'], contradicts: [a.id] });
-
-  for (const stage of ['草稿', '已合并']) {
-    if (stage === '已合并') merge();
-    const draft = stage === '草稿';
-    const items = Object.fromEntries((await service.recall(ctx, { query: '盐度' })).items.map(item => [item.id, item]));
-    assert.equal(items[a.id].status, 'contested', stage);
-    assert.deepEqual(items[a.id].contradictions, [{ id: b.id, status: 'contested', content: '盐度降低', refs: ['paper-b'], draft }], stage);
-    assert.deepEqual(items[b.id].contradictions, [{ id: a.id, status: 'contested', content: '盐度升高', refs: ['paper-a'], draft }], stage);
-    assert.deepEqual((await service.get(ctx, { id: a.id })).card.contradictions.map(item => item.id), [b.id], stage);
-    assert.deepEqual((await service.search(ctx, { query: '升高' })).items[0].contradictions.map(item => item.id), [b.id], stage);
+test('wake 拒绝翻页期间变化的预算或正文，从新首片可以读回 #1', async t => {
+  const w = workspace(t);
+  seed(w, 4);
+  writeFileSync(w.config, 'PART_LINES=1\n');
+  const first = await wake(w.ctx);
+  assert.equal(first.text, raw(0));
+  const changed = { ...invalid, message: /记忆在翻页期间变了，请不带 part\/snapshot 从第 1 页重新 wake/ };
+  writeFileSync(w.config, 'PART_LINES=2');
+  await assert.rejects(wake(w.ctx, first.next), changed);
+  assert.equal((await wake(w.ctx)).text, [raw(0), raw(1)].join('\n'));
+  for (const config of ['PART_LINES=1\nPART_CHARS=100', 'PART_LINES=1\nWAKE_LINES=8']) {
+    writeFileSync(w.config, config);
+    await assert.rejects(wake(w.ctx, first.next), changed);
   }
-  // 对立卡片归档后：它自己仍带着指向的卡片；指向它的一方因自己的 contradicts 还在，仍能看到它，状态是 archived。
-  await service.archive(ctx, { id: b.id, reason: '撤回' });
-  assert.deepEqual((await service.get(ctx, { id: a.id })).card.contradictions.map(item => [item.id, item.status]), [[b.id, 'archived']]);
-});
-
-test('archive：默认检索隐藏，get 与 search(status:archived) 仍可审计', async t => {
-  const { ctx, merge } = setup(t);
-  const a = await remember(ctx, '盐度应当归档');
-  const b = await remember(ctx, '盐度保留');
-  merge();
-  await service.archive(ctx, { id: a.id, reason: '重复' });
-
-  for (const stage of ['草稿', '已合并']) {
-    if (stage === '已合并') merge();
-    assert.deepEqual(ids(await service.recall(ctx, { query: '盐度' })), [b.id], stage);
-    assert.deepEqual(ids(await service.search(ctx, { query: '盐度' })), [b.id], stage);
-    assert.deepEqual(ids(await service.search(ctx, {})), [b.id], stage);
-    assert.deepEqual(ids(await service.search(ctx, { status: 'archived' })), [a.id], stage);
-    assert.deepEqual(ids(await service.search(ctx, { query: '盐度', status: 'archived' })), [a.id], stage);
-    const got = await service.get(ctx, { id: a.id });
-    assert.equal(got.card.status, 'archived');
-    assert.equal(got.card.archived_reason, '重复');
+  writeFileSync(w.config, 'PART_LINES=1\n');
+  seed(w, 4, id => id === 3 ? '只有最后一片的原文变化' : memoryText(id));
+  await assert.rejects(wake(w.ctx, first.next), changed);
+  const current = await wake(w.ctx);
+  assert.equal((await wake(w.ctx, current.next)).text, raw(1));
+  for (const digest of [undefined, 17, 'ABCDE', 'f'.repeat(16)]) {
+    await assert.rejects(wake(w.ctx, { ...current.next, digest }), invalid);
   }
 });
 
-test('search 的过滤条件取交集：kind、status、entity、tag、ref，ref 可用子串', async t => {
-  const { ctx } = setup(t);
-  const a = await remember(ctx, '甲', { kind: 'fact', entities: ['海水'], tags: ['t1'], refs: ['commit:abc123'] });
-  await remember(ctx, '乙', { kind: 'hypothesis', entities: ['海水'], tags: ['t2'], refs: ['https://example.com/x'] });
-  assert.equal((await service.search(ctx, {})).items.length, 2);
-  assert.deepEqual(ids(await service.search(ctx, { kind: 'fact' })), [a.id]);
-  assert.deepEqual(ids(await service.search(ctx, { entity: '海水', tag: 't1' })), [a.id]);
-  assert.deepEqual(ids(await service.search(ctx, { ref: 'abc12' })), [a.id]);
-  assert.deepEqual(ids(await service.search(ctx, { ref: 'commit:abc123' })), [a.id]);
-  assert.deepEqual(await service.search(ctx, { entity: '海水', tag: 't1', kind: 'hypothesis' }).then(ids), []);
-  assert.deepEqual(await service.search(ctx, { status: 'contested' }).then(ids), []);
-  assert.equal((await service.search(ctx, {})).items.length, 2);
-  assert.equal((await service.search(ctx, { limit: 1 })).items.length, 1);
-  // 草稿的实体、标签也参与关键词匹配。
-  assert.equal((await service.recall(ctx, { query: 't2' })).items.length, 1);
+test('翻页期间从 4 条追加到 6 条，最后一页的 nap 照抄即可提交', async t => {
+  const w = workspace(t);
+  seed(w, 4);
+  seedLayer(w, 2, 2);
+  writeFileSync(w.config, 'PART_LINES=2');
+  const first = await wake(w.ctx);
+  await note(w.ctx, { text: memoryText(4) });
+  await note(w.ctx, { text: memoryText(5) });
+  const last = await wake(w.ctx, first.next);
+  assert.equal(last.text, [raw(2), raw(3)].join('\n'));
+  assert.equal(last.awake, true);
+  const saved = await nap(w.ctx, { block: last.nap.block, summary: '新追加的两条记忆' });
+  assert.equal(saved.status, 'saved');
+  assert.equal(saved.block, '4-5');
 });
 
-test('autoSync 关闭：只在没建过索引时同步一次；离线（没有 origin）不挡读取', async t => {
-  const { ctx, merge } = setup(t, { 'memory.autoSync': false });
-  const a = await remember(ctx, '盐度甲');
-  const first = merge();
-  assert.equal((await service.recall(ctx, { query: '盐度' })).indexedCommit, first);
-  const b = await remember(ctx, '盐度乙');
-  merge();
-  const later = await service.recall(ctx, { query: '盐度' });
-  assert.equal(later.indexedCommit, first);
-  // 新合并的卡片尚未进索引，但相对索引提交它仍是草稿，所以还是看得到。
-  assert.deepEqual(later.items.map(item => [item.id, item.draft]).sort(), [[a.id, false], [b.id, true]].sort());
+test('wake 显示旧快照的缺块时，blocked 待办数和 nap 与当前计划一致', async t => {
+  const w = workspace(t);
+  seed(w, 6);
+  seedLayer(w, 2, 2);
+  writeFileSync(w.config, 'WAKE_LINES=1');
+  const result = await wake(w.ctx, { snapshot: 4 });
+  assert.deepEqual(result.blocked, { block: '0-3', pending: 2 });
+  assert.deepEqual(result.nap, (await nap(w.ctx)).nap);
 });
 
-test('autoSync 关闭后切换 memoryDir：不返回旧目录的卡片，自动本地重建新目录的索引', async t => {
-  const { ctx, repoDir, merge } = setup(t, { 'memory.autoSync': false });
-  const a = await remember(ctx, '盐度甲');
-  merge();
-  assert.deepEqual(ids(await service.recall(ctx, { query: '盐度' })), [a.id]);
+test('wake 发现缺摘要后若最后一块已补齐，重读同一快照即可返回', async t => {
+  const w = workspace(t);
+  seed(w, 2);
+  writeFileSync(w.config, 'WAKE_LINES=1\n');
+  seedLayer(w, 2, 0);
+  const layer = join(w.tree, '2');
+  afterLayerStat(t, layer, () => appendFileSync(layer, encodeTree('刚刚补齐')));
+  assert.deepEqual(await wake(w.ctx), { awake: true, total: 2, snapshot: 2, part: 1, parts: 1, text: '#0-1 刚刚补齐' });
+});
 
-  const moved = { ...ctx, settings: readSettings({ 'memory.autoSync': false, 'memory.memoryDir': 'notes' }) };
-  const b = await remember(moved, '盐度乙');
-  assert.equal(b.path, `notes/items/${b.id}.md`);
-  const head = merge();
-  for (const stage of ['含草稿', '不含草稿']) {
-    const recalled = await service.recall(moved, { query: '盐度', includeDrafts: stage === '含草稿' });
-    assert.deepEqual(ids(recalled), [b.id], stage);
-    assert.equal(recalled.indexedCommit, head, stage);
-    assert.deepEqual(ids(await service.search(moved, { includeDrafts: stage === '含草稿' })), [b.id], stage);
+test('64 条记忆的 63 个块按层提交，wake 指出最旧的缺块，之后渲染全部原文与摘要行', async t => {
+  const w = workspace(t);
+  seed(w, 64);
+  writeFileSync(w.config, 'WAKE_LINES=8\nENTRY_CHARS=80\n');
+  const blocked = await wake(w.ctx);
+  let state = await nap(w.ctx);
+  assert.deepEqual(blocked, { awake: false, blocked: { block: '0-31', pending: 63 }, nap: state.nap });
+
+  let steps = 0;
+  for (const size of [2, 4, 8, 16, 32, 64]) {
+    for (let lo = 0; lo < 64; lo += size) {
+      const block = label(lo, size);
+      const text = size <= 16 ? range(size, i => raw(lo + i)).join('\n')
+        : [label(lo, size / 2), label(lo + size / 2, size / 2)].map(summaryLine).join('\n');
+      assert.equal(state.done, false);
+      assert.deepEqual(state.nap, { block, limit: 80, source: size <= 16 ? 'raw' : 'summaries',
+        text, remaining: 62 - steps, instruction: state.nap.instruction });
+      for (const hint of ['一行', '80', '长期', '不要编造', 'memory_engine_nap']) assert.ok(state.nap.instruction.includes(hint));
+      state = await nap(w.ctx, { block, summary: summary(block) });
+      assert.equal(state.status, 'saved');
+      assert.equal(state.block, block);
+      steps++;
+    }
   }
-  const state = JSON.parse(readFileSync(join(projectDir(ctx.stateDir, PROJECT), 'sync-state.json'), 'utf8'));
-  assert.equal(state.memoryDir, 'notes');
-  assert.deepEqual(Object.keys(state.items), [b.id]);
-  assert.ok(repoDir);
+  assert.equal(steps, 63);
+  assert.deepEqual(state, { status: 'saved', block: '0-63', done: true });
+  assert.deepEqual(await nap(w.ctx), { done: true });
+  const lines = ['0-31', '32-47', '48-55', '56-59'].map(summaryLine).concat(range(4, i => raw(60 + i)));
+  assert.deepEqual(await wake(w.ctx), { awake: true, total: 64, snapshot: 64, part: 1, parts: 1, text: lines.join('\n') });
 });
 
-test('autoSync 关闭后切换向量配置：索引配置不一致时本地重建', async t => {
-  const { ctx, merge } = setup(t, { 'memory.autoSync': false });
-  await remember(ctx, '盐度甲');
-  merge();
-  await service.recall(ctx, { query: '盐度' });
-  const calls = () => readFileSync(join(projectDir(ctx.stateDir, PROJECT), 'mnemon', 'calls.jsonl'), 'utf8').split('\n').filter(line => line.includes('"command":"import"')).length;
-  const before = calls();
-  await service.recall(ctx, { query: '盐度' });
-  assert.equal(calls(), before);
-  const embedding = { 'memory.embeddingProvider': 'ollama', 'memory.embeddingBaseUrl': 'http://127.0.0.1:11434', 'memory.embeddingModel': 'm' };
-  const switched = { ...ctx, settings: readSettings({ 'memory.autoSync': false, ...embedding }), engine: new MnemonEngine({ bin: ctx.engine.bin, dataDir: ctx.engine.dataDir, env: process.env, embedding: readSettings(embedding) }) };
-  await service.recall(switched, { query: '盐度' });
-  assert.equal(calls(), before + 1);
-});
-
-test('recall 先过滤再截断：前几条命中被草稿覆盖或被取代时，动态扩大候选仍返回有效卡', async t => {
-  const { ctx, repoDir, merge } = setup(t);
-  const a = await remember(ctx, '盐度甲');
-  const b = await remember(ctx, '盐度乙');
-  const c = await remember(ctx, '盐度丙');
-  merge();
-  await remember(ctx, '氯度新结论', { supersedes: [b.id] });
-  merge();
-  // a 在工作树里被改写成不含关键词的草稿：引擎照样把它排在前面，但它不再有效。
-  const file = join(repoDir, a.path);
-  writeFileSync(file, readFileSync(file, 'utf8').replace('盐度甲', '氯度甲'));
-
-  await service.search(ctx, { query: '盐度' });
-  const calls = () => readFileSync(join(projectDir(ctx.stateDir, PROJECT), 'mnemon', 'calls.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(call => call.command === 'recall');
-  const before = calls().length;
-  const recalled = await service.recall(ctx, { query: '盐度', limit: 1 });
-  assert.deepEqual(ids(recalled), [c.id]);
-  assert.deepEqual(calls().slice(before).map(call => call.args[call.args.indexOf('--limit') + 1]), ['2', '4']);
-  assert.deepEqual(ids(await service.recall(ctx, { query: '盐度', limit: 1, includeSuperseded: true })), [b.id]);
-});
-
-test('草稿改写了主分支的卡片：只按草稿内容匹配，不再按主分支旧内容命中', async t => {
-  const { ctx, repoDir, merge } = setup(t);
-  const a = await remember(ctx, '盐度甲');
-  merge();
-  assert.deepEqual(ids(await service.recall(ctx, { query: '盐度' })), [a.id]);
-  const file = join(repoDir, a.path);
-  writeFileSync(file, readFileSync(file, 'utf8').replace('盐度甲', '氯度乙'));
-
-  assert.deepEqual((await service.recall(ctx, { query: '盐度' })).items, []);
-  assert.deepEqual((await service.search(ctx, { query: '盐度' })).items, []);
-  const recalled = await service.recall(ctx, { query: '氯度' });
-  assert.deepEqual(recalled.items.map(item => [item.id, item.draft, item.content]), [[a.id, true, '氯度乙']]);
-  assert.deepEqual((await service.search(ctx, { query: '氯度' })).items.map(item => [item.id, item.draft]), [[a.id, true]]);
-});
-
-test('search 先过滤再截断：引擎命中很多时符合过滤条件的卡片也不会漏', async t => {
-  const { ctx, merge } = setup(t);
-  for (let i = 0; i < 5; i++) await remember(ctx, `盐度观察 ${i}`, { kind: 'observation', tags: ['x'] });
-  const fact = await remember(ctx, '盐度事实', { kind: 'fact', tags: ['y'] });
-  merge();
-  assert.deepEqual(ids(await service.search(ctx, { query: '盐度', kind: 'fact', limit: 1 })), [fact.id]);
-  assert.deepEqual(ids(await service.search(ctx, { query: '盐度', tag: 'y', limit: 1 })), [fact.id]);
-  assert.equal((await service.search(ctx, { query: '盐度', limit: 2 })).items.length, 2);
-});
-
-test('读取与同步在同一把锁里：夹在中间失败的重建不会让未完成的状态被当成主分支卡片返回', async t => {
-  const { ctx, repoDir, merge } = setup(t);
-  await remember(ctx, '盐度甲');
-  merge();
-  await service.recall(ctx, { query: '盐度' });
-  await remember(ctx, '盐度乙');
-  const head = merge();
-  const failing = { indexConfigKey: dir => ctx.engine.indexConfigKey(dir), storeExists: () => ctx.engine.storeExists(), resetStore: async () => { throw new Error('boom'); } };
-
-  const read = service.recall(ctx, { query: '盐度' });
-  const broken = assert.rejects(syncProject({ ...ctx, memoryDir: '.memory', engine: failing, forceRebuild: true }), /boom/);
-  const result = await read;
-  await broken;
-  assert.equal(result.indexedCommit, head);
-  assert.equal(result.items.length, 2);
-  assert.ok(repoDir);
-});
-
-test('mnemon.db 损坏：读取在同一把锁里全量重建并重试，结果照常返回', async t => {
-  const { ctx, repoDir, merge } = setup(t);
-  const a = await remember(ctx, '盐度实验的结论甲');
-  const commit = merge();
-  assert.deepEqual(ids(await service.recall(ctx, { query: '盐度' })), [a.id]);
-  const dbFile = join(projectDir(ctx.stateDir, PROJECT), 'mnemon', 'data', 'default', 'mnemon.db');
-  const state = () => JSON.parse(readFileSync(join(projectDir(ctx.stateDir, PROJECT), 'sync-state.json'), 'utf8'));
-  const calls = () => readFileSync(join(projectDir(ctx.stateDir, PROJECT), 'mnemon', 'calls.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line).command);
-
-  // 截断：mnemon 报 file is not a database。
-  writeFileSync(dbFile, readFileSync(dbFile, 'utf8').slice(0, 10));
-  const before = calls().length;
-  const hit = await service.recall(ctx, { query: '盐度' });
-  assert.deepEqual([ids(hit), hit.indexedCommit], [[a.id], commit]);
-  assert.deepEqual(calls().slice(before).filter(command => command === 'import'), ['import']);
-  assert.deepEqual(ids(await service.search(ctx, { query: '盐度' })), [a.id]);
-  assert.equal(state().indexedCommit, commit);
-
-  // 重试仍失败就抛出，只重建这一次。
-  const engineFailing = message => new MnemonEngine({ bin: fakeBin(repoDir), dataDir: join(projectDir(ctx.stateDir, PROJECT), 'mnemon'), env: { ...process.env, FAKE_MNEMON_FAIL: 'recall', FAKE_MNEMON_FAIL_MESSAGE: message } });
-  const imports = () => calls().filter(command => command === 'import').length;
-  const beforeImports = imports();
-  await assert.rejects(service.recall({ ...ctx, engine: engineFailing('database disk image is malformed') }, { query: '盐度' }), { code: 'index_corrupt' });
-  assert.equal(imports(), beforeImports + 1);
-});
-
-test('只有可重建的数据库损坏才触发重建：权限类错误和别的失败原样上抛', async t => {
-  const { ctx, merge } = setup(t);
-  await remember(ctx, '盐度实验的结论甲');
-  merge();
-  await service.recall(ctx, { query: '盐度' });
-  const dir = join(projectDir(ctx.stateDir, PROJECT), 'mnemon');
-  const imports = () => readFileSync(join(dir, 'calls.jsonl'), 'utf8').split('\n').filter(line => line.includes('"command":"import"')).length;
-  const before = imports();
-  for (const message of ['unable to open database file: permission denied', 'EACCES: corrupt cache dir', 'out of memory']) {
-    const engine = new MnemonEngine({ bin: fakeBin(ctx.repoDir), dataDir: dir, env: { ...process.env, FAKE_MNEMON_FAIL: 'recall', FAKE_MNEMON_FAIL_MESSAGE: message } });
-    await assert.rejects(service.recall({ ...ctx, engine }, { query: '盐度' }), error => error.code === undefined && error.message.includes(message), message);
+test('nap 对比块后才校验摘要，重复提交可重放，错误给出正确块', async t => {
+  const w = workspace(t);
+  seed(w, 2);
+  const before = snapshot(w.ctx.repoDir);
+  for (const input of [{ block: '0-1' }, { summary: '单给摘要' }, { block: '1-2', summary: '未对齐' }, { block: '0-1', summary: '' }]) {
+    await assert.rejects(nap(w.ctx, input), invalid);
   }
-  assert.equal(imports(), before);
+  await assert.rejects(nap(w.ctx, { block: '2-3', summary: '' }), { code: 'wrong_block', message: /0-1/ });
+  assert.deepEqual(snapshot(w.ctx.repoDir), before);
+  const input = { block: '0-1', summary: '正确的摘要' };
+  const [first, duplicate] = await Promise.all([nap(w.ctx, input), nap(w.ctx, { ...input, summary: '另一个答案' })]);
+  assert.deepEqual(first, { status: 'saved', done: true, block: '0-1' });
+  assert.deepEqual(duplicate, { status: 'already_settled', done: true, block: '0-1' });
+  assert.equal((await zoom(w.ctx, { block: '0-3' })).text, '#0-1 正确的摘要');
+  await assert.rejects(nap(w.ctx, { block: '0-3', summary: '超前' }), { code: 'wrong_block', message: /没有待压缩/ });
 });
 
-test('sync-state.json 损坏或结构无效：读取时重建，不抛', async t => {
-  const { ctx, merge } = setup(t);
-  const a = await remember(ctx, '盐度实验的结论甲');
-  const commit = merge();
-  await service.recall(ctx, { query: '盐度' });
-  const file = join(projectDir(ctx.stateDir, PROJECT), 'sync-state.json');
-  for (const text of ['{"version":1,"items":', JSON.stringify({ version: 1, memoryDir: '.memory', indexedCommit: commit, items: { X: {} } })]) {
-    writeFileSync(file, text);
-    const hit = await service.recall(ctx, { query: '盐度' });
-    assert.deepEqual([ids(hit), hit.indexedCommit], [[a.id], commit]);
+test('nap 比对后另一写方补上同块，返回 raced 和最新提示，保留对方的摘要', async t => {
+  const w = workspace(t);
+  seed(w, 4);
+  seedLayer(w, 2, 1);
+  const layer = join(w.tree, '2');
+  afterLayerStat(t, layer, () => appendFileSync(layer, encodeTree('另一写方的摘要')));
+  const result = await nap(w.ctx, { block: '2-3', summary: '本次提交' });
+  assert.deepEqual(result, { status: 'raced', block: '2-3', done: false, nap: result.nap });
+  assert.equal(result.nap.block, '0-3');
+  assert.equal(result.nap.remaining, 0);
+  assert.equal((await zoom(w.ctx, { block: '0-3' })).text, '#0-1 摘要 0-1\n#2-3 另一写方的摘要');
+});
+
+test('大块提示读取时缺少半边，给出 summary_corrupt、具体块和修复工具', async t => {
+  const w = workspace(t);
+  seed(w, 32);
+  for (const size of [2, 4, 8, 16]) seedLayer(w, size, 32 / size);
+  const path = join(w.tree, '16');
+  afterLayerStat(t, path, () => truncateSync(path, TREE_REC));
+  await assert.rejects(nap(w.ctx), { code: 'summary_corrupt', message: /16-31.*memory_engine_forget/ });
+});
+
+test('note 的参数在追加前校验，追加成功后遇到坏摘要则回报已写编号，原文仍可读', async t => {
+  const w = workspace(t);
+  seed(w, 32);
+  writeFileSync(w.config, 'ENTRY_CHARS=12\n');
+  const before = snapshot(w.ctx.repoDir);
+  for (const text of [undefined, '', '分\n行', '五个中文字']) await assert.rejects(note(w.ctx, { text }), invalid);
+  assert.deepEqual(snapshot(w.ctx.repoDir), before);
+  for (const size of [2, 4, 8]) seedLayer(w, size, 32 / size);
+  const bad = Buffer.alloc(TREE_REC, 0x20);
+  bad[TREE_REC - 1] = 0x0a;
+  writeFileSync(join(w.tree, '16'), Buffer.concat([encodeTree('左半摘要'), bad]));
+  await assert.rejects(note(w.ctx, { text: '最后一条' }), { code: 'summary_corrupt', message: /^已记为 #32，不要重记.*16-31.*memory_engine_forget/ });
+  assert.equal(statSync(w.log).size, 33 * LOG_REC);
+  assert.equal((await zoom(w.ctx, { block: '32-33' })).text, raw(32, '最后一条'));
+  const repair = await forget(w.ctx, { block: '16-31' });
+  assert.equal(repair.nap.block, '16-31');
+});
+
+test('组装提示遇到坏日志时保留 store_corrupt，并说明已生效的追加、保存和丢弃', async t => {
+  const w = workspace(t);
+  seed(w, 4);
+  const bytes = readFileSync(w.log);
+  // 破坏前两块的原文，最后一条仍可通过追加协议的校验。
+  for (const id of [0, 2]) bytes[id * LOG_REC] = 0x20;
+  writeFileSync(w.log, bytes);
+  await assert.rejects(note(w.ctx, { text: '已提交' }), { code: 'store_corrupt', message: /^已记为 #4，不要重记.*#0/ });
+  assert.equal(statSync(w.log).size, 5 * LOG_REC);
+  await assert.rejects(nap(w.ctx, { block: '0-1', summary: '已压缩' }), { code: 'store_corrupt', message: /^摘要 0-1 已写入，不要重提.*#2/ });
+  assert.equal(statSync(join(w.tree, '2')).size, TREE_REC);
+  await assert.rejects(forget(w.ctx, { block: '0-1' }), { code: 'store_corrupt', message: /^已从 0-1 丢弃 1 条摘要.*#0/ });
+  assert.equal(statSync(join(w.tree, '2')).size, 0);
+});
+
+test('note 完整写入后 fsync 失败，返回已写编号和不要重记的提示', async t => {
+  const w = workspace(t);
+  seed(w, 0);
+  await failSync(t, w.log, 1);
+  await assert.rejects(note(w.ctx, { text: '已写原文' }), {
+    code: 'EIO', written: { id: 0 }, message: /^已记为 #0，不要重记.*文件同步失败/,
+  });
+  assert.deepEqual(readFileSync(w.log), encodeLog(0, date, '已写原文'));
+});
+
+test('nap 完整写入后 fsync 失败，返回已写块和不要重提的提示', async t => {
+  const w = workspace(t);
+  seed(w, 2);
+  await failSync(t, w.log, 1);
+  await assert.rejects(nap(w.ctx, { block: '0-1', summary: '已写摘要' }), {
+    code: 'EIO', written: { block: '0-1' }, message: /^摘要 0-1 已写入，不要重提.*文件同步失败/,
+  });
+  assert.deepEqual(readFileSync(join(w.tree, '2')), encodeTree('已写摘要'));
+  assert.deepEqual(await nap(w.ctx), { done: true });
+});
+
+test('六个操作校验额外字段，非法输入不改研究仓', async t => {
+  const w = workspace(t), before = snapshot(w.ctx.repoDir);
+  for (const [operation, input] of [[wake, {}], [note, { text: '测试' }], [nap, {}],
+    [recall, { pattern: '.' }], [zoom, { block: '0-1' }], [forget, { block: '0-1' }]]) {
+    await assert.rejects(operation(w.ctx, { ...input, target: '别处' }), invalid);
+    await assert.rejects(operation(w.ctx, []), invalid);
   }
+  assert.deepEqual(snapshot(w.ctx.repoDir), before);
+});
+
+test('note 已经落盘但释放项目锁失败时，仍回报已记编号并保留原错误码', async t => {
+  const w = workspace(t);
+  const remove = fsp.rm;
+  const patch = t.mock.method(fsp, 'rm', async (path, ...args) => {
+    if (path === join(w.ctx.stateDir, 'projects', w.ctx.projectId, '.lock')) {
+      throw Object.assign(new Error('清理项目锁失败'), { code: 'EIO' });
+    }
+    return remove(path, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(note(w.ctx, { text: '已追加' }), { code: 'EIO', message: /^已记为 #0，不要重记/ });
+    assert.equal((await wake(w.ctx)).text, raw(0, '已追加'));
+  } finally { patch.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test('recall 在 5000 条多字节记录中搜索整行，跨读块匹配并只返回最新 200 条', async t => {
+  const w = workspace(t);
+  const ids = [0, 255, 256, 4096, 4999];
+  const textAt = id => ids.includes(id) ? `缓存 LrU ${id}𠮷` : memoryText(id);
+  seed(w, 5000, textAt);
+  const lines = indexes => indexes.map(id => raw(id, textAt(id))).join('\n');
+  assert.deepEqual(await recall(w.ctx, { pattern: '缓存 lru' }), { matches: 5, shown: 5, truncated: false, text: lines(ids) });
+  assert.deepEqual(await recall(w.ctx, { pattern: '^#(255|256) 2026-' }), { matches: 2, shown: 2, truncated: false, text: lines([255, 256]) });
+  assert.deepEqual(await recall(w.ctx, { pattern: '𠮷', limit: 2 }), { matches: 5, shown: 2, truncated: true, text: lines(ids.slice(-2)) });
+  assert.deepEqual(await recall(w.ctx, { pattern: '^#' }), { matches: 5000, shown: 200, truncated: true, text: lines(range(200, i => 4800 + i)) });
+  assert.deepEqual(await recall(w.ctx, { pattern: '𠮷'.repeat(512) }), { matches: 0, shown: 0, truncated: false, text: '' });
+  for (const pattern of [undefined, '', 1, '(', '𠮷'.repeat(513)]) await assert.rejects(recall(w.ctx, { pattern }), invalid);
+  for (const limit of [null, 0, 1.5, 201, '3']) await assert.rejects(recall(w.ctx, { pattern: '.', limit }), invalid);
+});
+
+test('recall 分别受行数及 UTF-8 字节预算（含换行）约束，最新一行也放不下时返回空串', async t => {
+  const w = workspace(t);
+  seed(w, 8);
+  writeFileSync(w.config, 'PART_LINES=3\n');
+  assert.deepEqual(await recall(w.ctx, { pattern: '.', limit: 5 }), { matches: 8, shown: 3, truncated: true, text: [raw(5), raw(6), raw(7)].join('\n') });
+  const two = Buffer.byteLength(raw(6)) + Buffer.byteLength(raw(7)) + 2;
+  for (const [bytes, ids] of [[two, [6, 7]], [two - 1, [7]], [1, []]]) {
+    writeFileSync(w.config, `PART_LINES=4\nPART_CHARS=${bytes}\n`);
+    assert.deepEqual(await recall(w.ctx, { pattern: '.', limit: 3 }), { matches: 8, shown: ids.length, truncated: true, text: ids.map(id => raw(id)).join('\n') });
+  }
+});
+
+test('zoom 给出原文、现有摘要、尚未压缩的半边，跳过未来半边并拒绝整块越界', async t => {
+  const w = workspace(t);
+  seed(w, 5);
+  seedLayer(w, 2, 1);
+  assert.deepEqual(await zoom(w.ctx, { block: '0-1' }), { block: '0-1', text: [raw(0), raw(1)].join('\n') });
+  assert.deepEqual(await zoom(w.ctx, { block: '0-3' }), { block: '0-3', text: '#0-1 摘要 0-1\n#2-3 尚未压缩' });
+  await nap(w.ctx, { block: '2-3', summary: '第二块' });
+  assert.equal((await zoom(w.ctx, { block: '0-3' })).text, '#0-1 摘要 0-1\n#2-3 第二块');
+  assert.deepEqual(await zoom(w.ctx, { block: '4-5' }), { block: '4-5', text: raw(4) });
+  assert.deepEqual(await zoom(w.ctx, { block: '4-7' }), { block: '4-7', text: '#4-5 尚未压缩' });
+  await assert.rejects(zoom(w.ctx, { block: '8-15' }), { code: 'out_of_range' });
+  await assert.rejects(zoom(w.ctx, { block: '1-4' }), invalid);
+});
+
+test('三项预算超限时，2000 条中文记忆的 wake 各片、recall、zoom 和 note 均小于 1 MiB', async t => {
+  const w = workspace(t), count = 2000, cap = 1024 * 1024;
+  const body = '研'.repeat(186) + '"\\';
+  seed(w, count, () => body);
+  writeFileSync(w.config, 'WAKE_LINES=1001\nPART_CHARS=200001\nPART_LINES=2001');
+  for (const size of [2, 4, 8]) seedLayer(w, size, count / size, () => body);
+  let lines = 0, page = await wake(w.ctx);
+  assert.ok(page.parts > 1);
+  for (;;) {
+    assert.ok(Buffer.byteLength(JSON.stringify(page)) < cap);
+    lines += page.text.split('\n').length;
+    if (page.awake) break;
+    page = await wake(w.ctx, page.next);
+  }
+  assert.equal(lines, 1000);
+  assert.equal(page.nap.text.split('\n').length, 16);
+  const found = await recall(w.ctx, { pattern: '研' });
+  assert.equal(found.matches, count);
+  assert.equal(found.shown, 200);
+  assert.ok(Buffer.byteLength(JSON.stringify(found)) < cap);
+  const expanded = await zoom(w.ctx, { block: '0-1' });
+  assert.equal(expanded.text, [raw(0, body), raw(1, body)].join('\n'));
+  assert.ok(Buffer.byteLength(JSON.stringify(expanded)) < cap);
+  const added = await note(w.ctx, { text: body });
+  assert.equal(added.id, count);
+  assert.equal(added.total, count + 1);
+  assert.ok(Buffer.byteLength(JSON.stringify(added)) < cap);
+});
+
+test('已有日志中的 JSON 转义和 zoom 回显的长块号也计入 1 MiB', async t => {
+  const w = workspace(t), count = 340, cap = 1024 * 1024;
+  seed(w, count);
+  const records = range(count, id => {
+    const record = encodeLog(id, date, 'x'.repeat(560));
+    const start = Buffer.byteLength(`#${id} ${date} `);
+    return record.fill(1, start, start + 560); // 符合 I3 的已有记录，每个 U+0001 序列化需 6 字节。
+  });
+  writeFileSync(w.log, Buffer.concat(records));
+  writeFileSync(w.config, 'WAKE_LINES=1000\nPART_CHARS=200000\nPART_LINES=2000');
+  let lines = 0, page = await wake(w.ctx);
+  for (;;) {
+    assert.ok(Buffer.byteLength(JSON.stringify(page)) < cap);
+    lines += page.text.split('\n').length;
+    if (page.awake) break;
+    page = await wake(w.ctx, page.next);
+  }
+  assert.equal(lines, count);
+  assert.ok(page.nap);
+  assert.ok(Buffer.byteLength(JSON.stringify(await recall(w.ctx, { pattern: '^#' }))) < cap);
+  const expanded = await zoom(w.ctx, { block: '0'.repeat(cap) + '-1' });
+  assert.ok(Buffer.byteLength(JSON.stringify(expanded)) < cap);
+  assert.equal(expanded.text, [raw(0, '\x01'.repeat(560)), raw(1, '\x01'.repeat(560))].join('\n'));
+});
+
+test('forget 截断同层后续兄弟和上层摘要，可按提示完整重建，原始日志哈希不变', async t => {
+  const w = workspace(t);
+  seed(w, 42);
+  for (const size of [2, 4, 8, 16, 32]) seedLayer(w, size, Math.floor(42 / size));
+  const before = fileHash(w.log);
+  const dropped = await forget(w.ctx, { block: '16-23' });
+  assert.deepEqual(dropped, { forgotten: 5, from: '16-23', nap: dropped.nap });
+  assert.deepEqual([2, 4, 8, 16, 32].map(size => statSync(join(w.tree, String(size))).size / TREE_REC), [21, 10, 2, 1, 0]);
+  assert.equal(fileHash(w.log), before);
+  const cut = snapshot(w.ctx.repoDir);
+  await assert.rejects(forget(w.ctx, { block: '16-23' }), { code: 'not_found' });
+  assert.deepEqual(snapshot(w.ctx.repoDir), cut);
+  let result = dropped;
+  for (const block of ['16-23', '24-31', '32-39', '16-31', '0-31']) {
+    assert.equal(result.nap.block, block);
+    result = await nap(w.ctx, { block, summary: '重建 ' + block });
+  }
+  assert.deepEqual(result, { status: 'saved', block: '0-31', done: true });
+  assert.equal((await zoom(w.ctx, { block: '0-31' })).text, '#0-15 摘要 0-15\n#16-31 重建 16-31');
+  assert.equal(fileHash(w.log), before);
+});
+
+test('forget 0-1 可丢弃去掉行尾空格的 2-3 和父摘要，按 nap 重建至 done，日志哈希不变', async t => {
+  const w = workspace(t);
+  seed(w, 4);
+  seedLayer(w, 4, 1);
+  const layer = join(w.tree, '2');
+  writeFileSync(layer, Buffer.concat([encodeTree(summary('0-1')), Buffer.from(summary('2-3') + '\n')]));
+  writeFileSync(w.config, 'WAKE_LINES=1');
+  const before = fileHash(w.log);
+  await assert.rejects(wake(w.ctx), { code: 'summary_corrupt' });
+  let result = await forget(w.ctx, { block: '0-1' });
+  assert.equal(result.from, '0-1');
+  assert.equal(result.forgotten, 3);
+  assert.equal(statSync(layer).size, 0);
+  assert.equal(statSync(join(w.tree, '4')).size, 0);
+  for (const block of ['0-1', '2-3', '0-3']) {
+    assert.equal(result.nap.block, block);
+    result = await nap(w.ctx, { block, summary: '重建 ' + block });
+    assert.equal(result.status, 'saved');
+  }
+  assert.equal(result.done, true);
+  assert.equal((await wake(w.ctx)).text, '#0-3 重建 0-3');
+  assert.equal(fileHash(w.log), before);
+});
+
+test('级联丢弃的第二次 fsync 失败，随后按 nap 重建，wake 不再读到旧父摘要', async t => {
+  const w = workspace(t);
+  seed(w, 16);
+  writeFileSync(w.config, 'WAKE_LINES=1');
+  const sizes = [2, 4, 8, 16];
+  for (const size of sizes) seedLayer(w, size, 16 / size);
+  assert.equal((await wake(w.ctx)).text, summaryLine('0-15'));
+  await failSync(t, w.log, 2);
+  await assert.rejects(forget(w.ctx, { block: '0-1' }), { code: 'EIO' });
+  const counts = sizes.map(size => statSync(join(w.tree, String(size))).size / TREE_REC);
+  let state = await nap(w.ctx);
+  while (!state.done) {
+    const block = state.nap.block;
+    state = await nap(w.ctx, { block, summary: '重建 ' + block });
+  }
+  assert.equal((await wake(w.ctx)).text, '#0-15 重建 0-15');
+  assert.deepEqual(counts, [8, 4, 0, 0]);
+});
+
+test('wake、recall、zoom 和无参 nap 对空仓、已有树及残尾保持整个目录快照', async t => {
+  const w = workspace(t);
+  writeFileSync(join(w.ctx.repoDir, '研究资料'), '无关内容');
+  for (const populated of [false, true]) {
+    if (populated) {
+      seed(w, 4);
+      seedLayer(w, 2, 1);
+      appendFileSync(w.log, '残尾');
+      appendFileSync(join(w.tree, '2'), '残尾');
+    }
+    const before = snapshot(w.root);
+    for (const read of [() => wake(w.ctx), () => recall(w.ctx, { pattern: '记忆' }), () => nap(w.ctx),
+      () => populated ? zoom(w.ctx, { block: '0-3' }) : assert.rejects(zoom(w.ctx, { block: '0-3' }), { code: 'out_of_range' })]) {
+      await read();
+      assert.deepEqual(snapshot(w.root), before);
+    }
+    assert.equal(existsSync(w.ctx.stateDir), false);
+  }
+});
+
+test('50 个并发 note 和四个子进程各写 25 条，每个返回编号都与真实记录一致', async t => {
+  const w = workspace(t);
+  const subprocesses = range(4, async i => {
+    const { stdout } = await run(process.execPath, [child, w.ctx.repoDir, w.ctx.stateDir, w.ctx.projectId, String(i)]);
+    const entries = JSON.parse(stdout);
+    assert.equal(entries.length, 25);
+    return entries;
+  });
+  const local = range(50, async i => {
+    const text = `本进程记录 ${i}`;
+    const { id, date } = await note(w.ctx, { text });
+    return { id, date, text };
+  });
+  const batches = await Promise.all([Promise.all(local), ...subprocesses]);
+  for (const entries of batches) {
+    for (let i = 1; i < entries.length; i++) assert.ok(entries[i - 1].id < entries[i].id);
+  }
+  const all = batches.flat().sort((a, b) => a.id - b.id);
+  assert.deepEqual(all.map(entry => entry.id), range(150, i => i));
+  const bytes = readFileSync(w.log);
+  assert.equal(bytes.length, 150 * LOG_REC);
+  for (const [id, entry] of all.entries()) assert.deepEqual(decodeLog(bytes.subarray(id * LOG_REC, (id + 1) * LOG_REC), id), entry);
 });

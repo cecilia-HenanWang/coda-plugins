@@ -1,3 +1,4 @@
+// 开场指令（scripts/instructions.mjs）与 Skill（skills/research-memory/SKILL.md）的契约测试。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -5,13 +6,16 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { OPERATIONS } from '../../../plugins/memory/lib/definitions.mjs';
 import { readSettings } from '../../../plugins/memory/lib/settings.mjs';
+import { openStore } from '../../../plugins/memory/lib/store.mjs';
 import { formatInstructions, settingsFromEnv } from '../../../plugins/memory/scripts/instructions.mjs';
 
 const PLUGIN = fileURLToPath(new URL('../../../plugins/memory/', import.meta.url));
 const SCRIPT = join(PLUGIN, 'scripts/instructions.mjs');
 const ON = { 'memory.enabled': true };
 const manifest = JSON.parse(readFileSync(join(PLUGIN, 'package.json'), 'utf8'));
+const lines = text => text.split('\n').filter(Boolean);
 // 子进程的环境显式给定：不继承父进程的 CODA_PLUGIN_SETTINGS，settings 为 undefined 就是没设置。
 const run = (settings, stateDir) => {
   const { CODA_PLUGIN_SETTINGS: _settings, CODA_PLUGIN_STATE: _state, ...env } = process.env;
@@ -19,100 +23,178 @@ const run = (settings, stateDir) => {
   if (stateDir !== undefined) env.CODA_PLUGIN_STATE = stateDir;
   return spawnSync(process.execPath, [SCRIPT], { encoding: 'utf8', env });
 };
+const tempState = t => {
+  const dir = mkdtempSync(join(tmpdir(), 'memory-instructions-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+};
 
-test('默认设置：卡片目录是 .memory/items/，提到省略 target、先查与 refs、Skill 名', () => {
-  const text = formatInstructions(readSettings(ON));
-  assert.match(text, /\.memory\/items\//);
-  assert.match(text, /memory_engine_\*/);
-  assert.match(text, /省略 target/);
-  assert.match(text, /refs/);
-  assert.match(text, /research-memory/);
-  assert.ok(text.split('\n').length >= 3 && text.split('\n').length <= 5);
-});
-
-test('自定义 memoryDir 与关闭自动同步', () => {
-  const text = formatInstructions(readSettings({ ...ON, 'memory.memoryDir': 'notes/memory/', 'memory.autoSync': false }));
-  assert.match(text, /notes\/memory\/items\//);
-  assert.doesNotMatch(text, /\.memory/);
-  assert.match(text, /定时同步（目录设置 memory\.autoSync）已关闭，读取前的惰性同步（本机插件设置 memory\.autoSync）已关闭/);
-  assert.match(text, /合并后同步由合并卡的挂点控制/);
-  // 两层各报各的：目录层管定时同步，本机插件层管读前惰性同步。
-  assert.match(formatInstructions(readSettings({ ...ON, 'memory.autoSync': true }), { lazySync: false }), /定时同步（[^）]*）已开启，读取前的惰性同步（[^）]*）已关闭/);
-  assert.match(formatInstructions(readSettings(ON), { lazySync: true }), /定时同步（[^）]*）已关闭，读取前的惰性同步（[^）]*）已开启/);
-});
-
-test('非法 memoryDir：提示配置错误，不公布会被工具拒绝的路径', () => {
-  for (const dir of ['/', '/abs/dir', '../outside', '..', '.', 'a\\b']) {
-    const text = formatInstructions(readSettings({ ...ON, 'memory.memoryDir': dir }));
-    assert.match(text, /记忆目录设置有误/, dir);
-    assert.doesNotMatch(text, /items\//, dir);
+test('未启用：输出空串，退出码 0', () => {
+  for (const settings of [readSettings(), readSettings({ 'memory.enabled': false }), readSettings({ 'memory.enabled': 'true' }), readSettings({ 'memory.enabled': 1 })]) {
+    assert.equal(formatInstructions(settings), '');
   }
-});
-
-test('默认没启用研究记忆：不输出任何开场指令，脚本输出为空并以 0 退出', () => {
-  for (const settings of [readSettings(), readSettings({ 'memory.enabled': false }), readSettings({ 'memory.enabled': 'true' })]) assert.equal(formatInstructions(settings), '');
-  for (const raw of [undefined, '{}', '{"memory.enabled":false}', '{坏的']) {
+  for (const raw of [undefined, '', '{}', '{"memory.enabled":false}', '{"memory.enabled":"true"}', '{坏的', 'null']) {
     const child = run(raw);
     assert.equal(child.status, 0, String(raw));
     assert.equal(child.stdout, '', String(raw));
   }
 });
 
-test('settingsFromEnv：非法 JSON 与非对象回退默认', () => {
+test('启用：含 memory_engine_wake、记忆目录、省略 target、子 Agent 红线、Skill 名，行数不超过 5', () => {
+  const text = formatInstructions(readSettings(ON));
+  assert.match(text, /memory_engine_wake/);
+  assert.match(text, /awake/);
+  assert.match(text, /\.memory\//);
+  assert.match(text, /memory_engine_nap/);
+  assert.match(text, /nap/);
+  assert.match(text, /省略 target/);
+  assert.match(text, /子 Agent 不得写记忆（不调 note、nap、forget）/);
+  assert.match(text, /research-memory/);
+  assert.ok(lines(text).length >= 1 && lines(text).length <= 5, text);
+  // 先 wake，最后才是红线与 Skill。
+  assert.ok(text.indexOf('memory_engine_wake') < text.indexOf('子 Agent'));
+  assert.ok(text.indexOf('子 Agent') < text.indexOf('research-memory'));
+  // 不留旧引擎的说法。
+  assert.doesNotMatch(text, /items\/|refs|mnemon|memory_engine_(?:search|get|remember|link|archive)/);
+});
+
+test('启用：自定义记忆目录写进指令，仍不超过 5 行', () => {
+  const text = formatInstructions(readSettings({ ...ON, 'memory.memoryDir': 'notes/memory' }));
+  assert.match(text, /notes\/memory\//);
+  assert.doesNotMatch(text, /\.memory/);
+  assert.ok(lines(text).length <= 5);
+  const child = run('{"memory.enabled":true,"memory.memoryDir":"research/mem"}');
+  assert.equal(child.status, 0);
+  assert.match(child.stdout, /research\/mem\//);
+  assert.ok(lines(child.stdout).length <= 5);
+});
+
+test('开场指令和 openStore 归一安全相对目录，均拒绝越界和跨平台非法写法', async t => {
+  const repo = tempState(t);
+  for (const dir of ['cache/../.memory', 'C:/memory', 'd:memory', '//server/share', '\\\\server\\share',
+    'a\\b', 'a\0b', '/abs', '../outside', './C:/memory', ' ./d:memory ', '  /abs ', '', '.', './']) {
+    const settings = readSettings({ ...ON, 'memory.memoryDir': dir });
+    const text = formatInstructions(settings);
+    assert.match(text, /记忆目录设置有误/, JSON.stringify(dir));
+    assert.doesNotMatch(text, /memory_engine_wake/);
+    await assert.rejects(openStore(repo, dir, settings), { code: 'memory_dir_invalid' }, JSON.stringify(dir));
+  }
+  for (const [dir, expected] of [['notes/memory/', 'notes/memory'], ['./x', 'x'], ['a//./b//', 'a/b'],
+    ['  memory ', 'memory'], ['研究/..记录', '研究/..记录']]) {
+    const settings = readSettings({ ...ON, 'memory.memoryDir': dir });
+    const store = await openStore(repo, settings.memoryDir, settings);
+    assert.equal(store.rel, expected);
+    assert.equal(store.dir, join(repo, expected));
+    assert.ok(formatInstructions(settings).includes(' ' + store.rel + '/，'), dir);
+  }
+});
+
+test('非法记忆目录：只输出一行配置有误的提示，退出码 0，不公布会被工具拒绝的路径', () => {
+  for (const dir of ['/', '/abs/dir', '../outside', '..', '.', 'a\\b']) {
+    const text = formatInstructions(readSettings({ ...ON, 'memory.memoryDir': dir }));
+    assert.match(text, /记忆目录设置有误/, dir);
+    assert.equal(lines(text).length, 1, dir);
+    assert.doesNotMatch(text, /memory_engine_wake/, dir);
+    const child = run(JSON.stringify({ 'memory.enabled': true, 'memory.memoryDir': dir }));
+    assert.equal(child.status, 0, dir);
+    assert.match(child.stdout, /记忆目录设置有误/, dir);
+    assert.equal(lines(child.stdout).length, 1, dir);
+  }
+  // 没启用时，非法目录也不输出任何东西。
+  assert.equal(run('{"memory.memoryDir":"../outside"}').stdout, '');
+});
+
+test('settingsFromEnv：非法 JSON 与非对象回退默认，目录层的 enabled 照常生效', () => {
   for (const raw of ['{坏的', 'null', '[1]', '"x"', '']) assert.deepEqual(settingsFromEnv(raw), readSettings(), String(raw));
+  assert.equal(settingsFromEnv('{"memory.enabled":true}').enabled, true);
   assert.equal(settingsFromEnv('{"memory.memoryDir":"m"}').memoryDir, 'm');
 });
 
-test('直接执行脚本：自定义目录、非法设置各自输出并以 0 退出', () => {
-  const custom = run('{"memory.enabled":true,"memory.memoryDir":"research/mem"}');
-  assert.equal(custom.status, 0);
-  assert.match(custom.stdout, /research\/mem\/items\//);
-  const invalid = run('{"memory.enabled":true,"memory.memoryDir":"../outside"}');
-  assert.equal(invalid.status, 0);
-  assert.match(invalid.stdout, /记忆目录设置有误/);
-});
-
-test('直接执行脚本：定时同步取目录层 autoSync，读前惰性同步取机器层 machine-settings.json', t => {
-  const stateDir = mkdtempSync(join(tmpdir(), 'memory-instructions-'));
-  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
-  writeFileSync(join(stateDir, 'machine-settings.json'), JSON.stringify({ memoryDir: 'machine-mem', autoSync: true }));
-  assert.match(run('{"memory.enabled":true,"memory.autoSync":false}', stateDir).stdout, /machine-mem\/items\/.*定时同步（[^）]*）已关闭，读取前的惰性同步（[^）]*）已开启/);
-  assert.match(run('{"memory.enabled":true,"memory.autoSync":true}', stateDir).stdout, /定时同步（[^）]*）已开启，读取前的惰性同步（[^）]*）已开启/);
+test('机器层 memoryDir 优先于目录层覆盖；机器层缺失或损坏时退回目录层', t => {
+  const stateDir = tempState(t);
+  writeFileSync(join(stateDir, 'machine-settings.json'), JSON.stringify({ memoryDir: 'machine-mem' }));
+  const overridden = run('{"memory.enabled":true,"memory.memoryDir":"directory-mem"}', stateDir);
+  assert.equal(overridden.status, 0);
+  assert.match(overridden.stdout, /machine-mem\//);
+  assert.doesNotMatch(overridden.stdout, /directory-mem/);
+  assert.equal(settingsFromEnv('{"memory.memoryDir":"directory-mem"}', stateDir).memoryDir, 'machine-mem');
+  // 机器层的 enabled 不存在：开关仍按目录层。
+  assert.equal(run('{"memory.enabled":false}', stateDir).stdout, '');
+  // 机器层的值非法：提示配置有误，而不是悄悄改用目录层的值。
+  writeFileSync(join(stateDir, 'machine-settings.json'), JSON.stringify({ memoryDir: '../outside' }));
+  assert.match(run('{"memory.enabled":true,"memory.memoryDir":"directory-mem"}', stateDir).stdout, /记忆目录设置有误/);
+  // 文件损坏：退回目录层。
   writeFileSync(join(stateDir, 'machine-settings.json'), '{坏的');
-  assert.match(run('{"memory.enabled":true,"memory.autoSync":true}', stateDir).stdout, /定时同步（[^）]*）已开启，读取前的惰性同步（[^）]*）已关闭/);
+  assert.match(run('{"memory.enabled":true,"memory.memoryDir":"directory-mem"}', stateDir).stdout, /directory-mem\//);
+  // 状态目录里没有这份文件：同样退回目录层。
+  assert.match(run('{"memory.enabled":true,"memory.memoryDir":"directory-mem"}', tempState(t)).stdout, /directory-mem\//);
 });
 
-test('SKILL.md 的 frontmatter 完整，正文覆盖 6 个工具', () => {
-  const text = readFileSync(join(PLUGIN, 'skills/research-memory/SKILL.md'), 'utf8');
-  const match = /^---\n([\s\S]*?)\n---\n/.exec(text);
-  assert.ok(match, '缺少 frontmatter');
-  assert.match(match[1], /^name: research-memory$/m);
-  assert.match(match[1], /^description: \S.{10,}$/m);
-  for (const tool of ['recall', 'search', 'get', 'remember', 'link', 'archive']) assert.ok(text.includes(`memory_engine_${tool}`), tool);
-  assert.match(text, /已启用研究记忆的研究仓/);
-  assert.match(text, /绝不擅自创建 `\.memory\/` 目录/);
-  for (const word of ['appendToId', 'supersedes', 'contradicts', 'contested', '不要在新卡上写 `supersedes`', 'remove: true']) assert.ok(text.includes(word), word);
-});
-
-test('package.json 的 skills、instructions、files 指向真实存在的文件', () => {
+test('清单：skills、instructions、files 指向真实存在的文件', () => {
   const { skills, instructions } = manifest.contributes;
   assert.deepEqual(skills, ['skills/research-memory']);
   for (const skill of skills) assert.ok(existsSync(join(PLUGIN, skill, 'SKILL.md')), skill);
   assert.equal(instructions.command, '"$CODA_NODE" "$CODA_PLUGIN_PATH/scripts/instructions.mjs"');
   assert.ok(existsSync(SCRIPT));
-  assert.deepEqual(manifest.files, ['main.mjs', 'lib', 'scripts', 'skills', '.coda', 'README.md']);
   for (const file of manifest.files) assert.ok(existsSync(join(PLUGIN, file)), file);
-  assert.equal(manifest.version, '0.1.0');
 });
 
-test('默认静默：memory.enabled 与 memory.autoSync 默认关，设置项 order 依次排开，定时流程只在 autoSync 开时登记且 enabled 没开就跳过、合并卡默认不勾选', () => {
-  const properties = manifest.contributes.configuration.properties;
-  assert.equal(properties['memory.enabled'].default, false);
-  assert.equal(properties['memory.enabled'].title, '启用研究记忆');
-  assert.equal(properties['memory.autoSync'].default, false);
-  assert.deepEqual(Object.values(properties).map(property => property.order), [...Object.keys(properties).keys()]);
-  const workflows = join(PLUGIN, '.coda/workflows');
-  assert.match(readFileSync(join(workflows, 'memory-sync.bpmn'), 'utf8'), /coda:autoRun="=vars\.memory\.autoSync"/);
-  assert.match(readFileSync(join(workflows, 'memory-sync.bpmn'), 'utf8'), /name="MEMORY_REQUIRE_ENABLED" value="true"[\s\S]*name="MEMORY_ENABLED" value="=vars\.memory\.enabled"/);
-  assert.match(readFileSync(join(workflows, 'memory-sync-merged.bpmn'), 'utf8'), /<coda:join hook="merged"[^>]* default="false"/);
+test('SKILL.md：frontmatter 完整，name 与目录一致，description 讲 OptMem 用法', () => {
+  const text = readFileSync(join(PLUGIN, 'skills/research-memory/SKILL.md'), 'utf8');
+  const match = /^---\n([\s\S]*?)\n---\n/.exec(text);
+  assert.ok(match, '缺少 frontmatter');
+  assert.match(match[1], /^name: research-memory$/m);
+  const description = /^description: (\S.*)$/m.exec(match[1])?.[1];
+  assert.ok(description && description.length >= 20, 'description 太短');
+  assert.match(description, /OptMem/);
+  assert.match(description, /wake/);
+  assert.match(description, /nap/);
+});
+
+test('SKILL.md 正文契约：6 个工具名、wake 至 awake、收到 nap 立刻压缩、出处写法', () => {
+  const text = readFileSync(join(PLUGIN, 'skills/research-memory/SKILL.md'), 'utf8');
+  assert.deepEqual(OPERATIONS, ['wake', 'note', 'nap', 'recall', 'zoom', 'forget']);
+  for (const name of OPERATIONS) assert.ok(text.includes(`memory_engine_${name}`), name);
+  assert.match(text, /省略 `target`/);
+  // wake：分页直到 awake，阻塞时先 nap。
+  assert.match(text, /`part`/);
+  assert.match(text, /`snapshot`/);
+  assert.match(text, /直到 `awake` 为 `true`/);
+  assert.match(text, /`blocked`[^\n]*先按[^\n]*`nap`/);
+  // note：单行、560 字节、仓内出处。
+  assert.match(text, /560 字节/);
+  assert.match(text, /\[docs\/[^\]]+\]/);
+  assert.match(text, /仓内出处/);
+  // nap：立刻压缩，size ≤ 16 读原文、> 16 读两半摘要，limit。
+  assert.match(text, /立刻[^\n]*`memory_engine_nap`/);
+  assert.match(text, /`size ≤ 16`/);
+  assert.match(text, /`size > 16`/);
+  assert.match(text, /`limit`/);
+  // recall / zoom / forget。
+  assert.match(text, /`memory_engine_recall`[^\n]*正则/);
+  assert.match(text, /`memory_engine_zoom`[^\n]*下钻/);
+  assert.match(text, /`memory_engine_forget`[\s\S]*`memory_engine_nap`[\s\S]*重建/);
+  // LOG.txt 与 TREE 不能手工编辑。
+  assert.match(text, /`LOG\.txt`/);
+  assert.match(text, /`TREE\/`/);
+  assert.match(text, /不能手工编辑/);
+  assert.match(text, /行尾空格/);
+});
+
+test('SKILL.md 红线：子 Agent 不写记忆，只在已启用研究记忆的研究仓用', () => {
+  const text = readFileSync(join(PLUGIN, 'skills/research-memory/SKILL.md'), 'utf8');
+  assert.match(text, /子 Agent 红线/);
+  assert.match(text, /不得写记忆/);
+  for (const tool of ['note', 'nap', 'forget']) assert.match(text, new RegExp(`子 Agent[^\\n]*memory_engine_${tool}`), tool);
+  assert.match(text, /代码仓红线/);
+  assert.match(text, /已启用研究记忆的研究仓/);
+  assert.match(text, /绝不擅自创建 `\.memory\/` 目录/);
+});
+
+test('SKILL.md 与开场指令不含旧引擎的残留字样', () => {
+  const forbidden = /mnemon|embedding|sqlite|autoSync|syncSchedule|lazySync|pull_request|appendToId|supersedes|memory_engine_(?:search|get|remember|link|archive)(?![\w])/i;
+  const skill = readFileSync(join(PLUGIN, 'skills/research-memory/SKILL.md'), 'utf8');
+  assert.doesNotMatch(skill, forbidden);
+  assert.doesNotMatch(readFileSync(SCRIPT, 'utf8'), forbidden);
+  assert.doesNotMatch(formatInstructions(readSettings(ON)), forbidden);
 });

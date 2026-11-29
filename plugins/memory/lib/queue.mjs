@@ -1,9 +1,11 @@
 // 按项目串行：进程内严格 FIFO 的 Promise 队列，加进程间的目录锁。
-// 插件主进程与定时同步脚本因此不会同时碰同一个 mnemon.db（避免 SQLITE_BUSY）。
+// 同一台机器上的多个会话、多个插件进程因此不会同时改同一个研究仓的记忆文件：日志的编号在锁内分配，不撞号、不错位。
+// 锁目录在插件状态目录里（<stateDir>/projects/<项目>/.lock），不在研究仓里；这个文件只碰锁目录。
 import { randomBytes } from 'node:crypto';
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fail } from './definitions.mjs';
 
 // 项目 id 编码成单层目录名：字母、数字、下划线、连字符原样保留，其余字符转 %XX（%XX 的 % 不在保留集里，所以不会撞名）；
 // 「.」也被转码，路径穿越进不来。
@@ -17,7 +19,7 @@ export function safeProjectId(projectId) {
   return safe;
 }
 
-// 项目的状态目录：锁、同步状态都在这里。
+// 项目的状态目录：锁在这里。
 export const projectDir = (stateDir, projectId) => join(stateDir, 'projects', safeProjectId(projectId));
 
 const alive = pid => {
@@ -27,7 +29,7 @@ async function readOwner(lockDir) {
   try { return JSON.parse(await readFile(join(lockDir, 'owner.json'), 'utf8')); } catch { return null; }
 }
 
-// 只在持有者进程确已退出（ESRCH）时才算过期：长耗时的全量重建不能被中途抢锁。
+// 只在持有者进程确已退出（ESRCH）时才算过期：持有者还活着就一直等，绝不中途抢锁。
 // 没有可用 pid 的锁（持有者刚 mkdir 还没写完，或 owner.json 坏了）才按目录的年龄判断。
 async function isStale(lockDir, staleMs) {
   const owner = await readOwner(lockDir);
@@ -60,7 +62,7 @@ async function acquire(dir, { staleMs, timeoutMs }) {
       if (error.code !== 'EEXIST') throw error;
     }
     await reap(lockDir, staleMs);
-    if (Date.now() > deadline) throw Object.assign(new Error(`等待项目锁超时：${lockDir}`), { code: 'lock_timeout' });
+    if (Date.now() > deadline) throw fail('lock_timeout', `等待项目锁超时：${lockDir}`);
     await delay(wait);
   }
 }
@@ -72,12 +74,31 @@ async function release({ lockDir, token }) {
 
 const tails = new Map();
 
-// 同一项目的 fn 一个接一个跑（FIFO，成功或抛错都放行下一个），并持有跨进程的目录锁。
+/**
+ * 锁凭证：证明调用方此刻持有这个项目的锁。held 只读，持锁期间为 true，回调结束（成功或抛错）后、目录锁释放之前变成 false。
+ * 存储层的三个写函数第一行断言 lock?.held（不变式 I7），所以写路径只能从 withProjectLock 的回调里走。
+ * 凭证只在回调运行期间有效：不要存起来留到回调之后用，也不要自己造一个。
+ * @typedef {{readonly held: boolean}} ProjectLock
+ */
+
+/**
+ * 同一项目的 fn 一个接一个跑（FIFO，成功或抛错都放行下一个），并持有跨进程的目录锁；fn 收到锁凭证。
+ * 返回 fn 的结果；fn 抛什么这里就抛什么。等锁超过 timeoutMs 抛 lock_timeout（fn 没有运行）。
+ * @template R
+ * @param {string} stateDir   插件状态目录
+ * @param {string} projectId  项目 ID
+ * @param {(lock: ProjectLock) => R | Promise<R>} fn
+ * @param {{staleMs?: number, timeoutMs?: number}} [options]  staleMs：没有可用 pid 的锁多久算过期；timeoutMs：最多等多久
+ * @returns {Promise<R>}
+ */
 export async function withProjectLock(stateDir, projectId, fn, { staleMs = 10_000, timeoutMs = 10 * 60_000 } = {}) {
   const dir = projectDir(stateDir, projectId), key = resolve(dir);
   const run = (tails.get(key) ?? Promise.resolve()).then(async () => {
-    const lock = await acquire(dir, { staleMs, timeoutMs });
-    try { return await fn(); } finally { await release(lock); }
+    const owned = await acquire(dir, { staleMs, timeoutMs });
+    let held = true;
+    const lock = Object.freeze({ get held() { return held; } });
+    // 先作废凭证再放锁：任何时刻都不存在「锁已放开而凭证仍有效」。
+    try { return await fn(lock); } finally { held = false; await release(owned); }
   });
   const tail = run.catch(() => {});
   tails.set(key, tail);

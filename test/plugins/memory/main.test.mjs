@@ -1,464 +1,367 @@
-import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import fsp from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { serializeCard } from '../../../plugins/memory/lib/card.mjs';
-import { projectDir } from '../../../plugins/memory/lib/queue.mjs';
 import { activate, deactivate } from '../../../plugins/memory/main.mjs';
-import { runSyncScript } from '../../../plugins/memory/scripts/sync-project.mjs';
-import { fakeBin } from './helpers.mjs';
+import manifest from '../../../plugins/memory/package.json' with { type: 'json' };
+import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
+import { recordId } from '../records.mjs';
+import { snapshot, temporary } from './helpers.mjs';
 
-const SCRIPT = fileURLToPath(new URL('../../../plugins/memory/scripts/sync-project.mjs', import.meta.url));
-const INSTRUCTIONS = fileURLToPath(new URL('../../../plugins/memory/scripts/instructions.mjs', import.meta.url));
-const git = (dir, ...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim();
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-async function waitFor(check, what) {
-  for (let i = 0; i < 1000; i++) {
-    const value = await check();
-    if (value) return value;
-    await sleep(10);
-  }
-  throw new Error(`等不到：${what}`);
-}
+const ENGINE = 'memory/engine@1', MACHINE = 'coda/machine@1', THREAD = 'coda/thread@1';
+const engine = { kind: ENGINE, id: recordId('memory', ENGINE, 'local') };
+const caller = { machine: '本机', parent: { kind: THREAD, id: '会话' } };
+const ready = (path, id = '项目') => ({ path, project: { id }, state: 'ready' });
+const expectedRecord = (name, projects) => [{ key: 'local', spec: { name, status: '就绪', projects }, status: { ready: true } }];
+const inputs = { wake: {}, note: { text: '一条记忆' }, nap: { block: '0-1', summary: '两条摘要' },
+  recall: { pattern: '记忆' }, zoom: { block: '0-1' }, forget: { block: '0-1' } };
+const instructions = fileURLToPath(new URL('../../../plugins/memory/scripts/instructions.mjs', import.meta.url));
 
-const tmp = t => {
-  const dir = mkdtempSync(join(tmpdir(), 'memory-main-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  return dir;
-};
-const initRepo = dir => {
-  mkdirSync(dir, { recursive: true });
-  git(dir, 'init', '-q', '-b', 'main');
-  for (const [key, value] of [['user.name', 'tester'], ['user.email', 'tester@example.com'], ['commit.gpgsign', 'false']]) git(dir, 'config', key, value);
-  writeFileSync(join(dir, 'README.md'), 'x\n');
-  git(dir, 'add', '-A');
-  git(dir, 'commit', '-q', '-m', 'init');
-  return dir;
-};
-const card = id => ({ id, kind: 'fact', refs: ['r'], created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z', body: `盐度 ${id}` });
-const putCard = (repoDir, c) => {
-  mkdirSync(join(repoDir, '.memory', 'items'), { recursive: true });
-  writeFileSync(join(repoDir, '.memory', 'items', `${c.id}.md`), serializeCard(c));
-};
-const commitAll = dir => { git(dir, 'add', '-A'); git(dir, 'commit', '-q', '-m', 'c'); return git(dir, 'rev-parse', 'HEAD'); };
-const syncState = (stateDir, projectId) => {
-  try { return JSON.parse(readFileSync(join(projectDir(stateDir, projectId), 'sync-state.json'), 'utf8')); } catch { return null; }
-};
-
-// 假宿主：只做插件用到的那部分。records 是 replace 的每次全量发布；handlers、listeners 是登记的处理函数。
-function fakeHost(t, { settings = {}, workspaces = {}, onForbidden = false, machines = [{ id: 'm-1', local: true, spec: { name: '测试机' } }] } = {}) {
-  const root = tmp(t), stateDir = join(root, 'state');
-  const bin = fakeBin(root);
-  const host = {
-    root, stateDir, records: [], handlers: new Map(), listeners: new Map(), disposed: 0, settingsListeners: [], watchers: [],
-    current: { 'memory.mnemonPath': bin, ...settings },
-    coda: {
-      plugin: { id: 'memory', state: stateDir },
-      error: (code, message, { effects } = {}) => Object.assign(new Error(message), { code, effects }),
-      replace: async (kind, items) => { host.records.push({ kind, items: structuredClone(items) }); },
-      handle: (kind, operation, fn) => { host.handlers.set(`${kind}#${operation}`, fn); return { dispose() { host.disposed++; } }; },
-      on: (name, fn) => {
-        if (onForbidden) throw Object.assign(new Error('没有声明可用的事件'), { code: 'forbidden' });
-        host.listeners.set(name, fn);
-        return { dispose() { host.disposed++; } };
-      },
-      watch: async (kind, fn, options) => {
-        host.watchers.push({ kind, options });
-        for (const entry of machines) fn({ type: 'ADDED', entry });
-        return { dispose() { host.disposed++; } };
-      },
-      list: async () => machines,
-      query: async (ref, operation) => {
-        assert.equal(operation, 'workspace');
-        const workspace = workspaces[ref.id];
-        if (!workspace) throw Object.assign(new Error('没有这个会话'), { code: 'not_found' });
-        return workspace;
-      },
-      settings: {
-        get: async () => host.current,
-        onChange: fn => { host.settingsListeners.push(fn); return { dispose() { host.disposed++; } }; },
-      },
-    },
-    call: (operation, input, caller) => host.handlers.get(`memory/engine@1#${operation}`)(input, { caller }),
-    last: () => host.records.at(-1).items,
+// 复用仓库的假宿主校验清单中的记录、输入与结果。只补本插件所用的调用方上下文及工作区查询。
+function fixture(t, settings = {}) {
+  const root = temporary(t), repo = join(root, '仓库'), state = join(root, 'state');
+  mkdirSync(repo);
+  const host = createMockCoda({
+    plugin: { id: 'memory', state, protocols: manifest.contributes.protocols }, settings,
+    records: [
+      { kind: MACHINE, owner: TEST_OWNER, id: caller.machine, spec: { name: '测试机' } },
+      { kind: MACHINE, owner: 'other', id: '异机', spec: { name: '另一台机器' } },
+    ],
+  });
+  const { coda } = host, contexts = new AsyncLocalStorage();
+  const register = coda.handle;
+  coda.handle = t.mock.fn((kind, op, fn) => register(kind, op, (input, ctx) => fn(input, { ...ctx, ...contexts.getStore() })));
+  const workspaces = new Map([[caller.parent.id, ready(repo)]]);
+  coda.query = t.mock.fn(async (ref, op) => {
+    assert.equal(ref.kind, THREAD);
+    assert.equal(op, 'workspace');
+    if (!workspaces.has(ref.id)) throw coda.error('not_found', '会话已删除');
+    return workspaces.get(ref.id);
+  });
+  coda.on = t.mock.fn();
+  t.mock.method(coda, 'replace');
+  t.mock.method(coda, 'watch');
+  t.mock.method(coda.settings, 'onChange');
+  t.after(async () => { await deactivate(); host.close(); assert.equal(coda.on.mock.callCount(), 0); });
+  return {
+    coda, repo, root, state, workspaces,
+    start: options => activate(coda, options),
+    call: (op, input = {}, ctx = { caller }) => contexts.run(ctx, () => host.call(engine, op, input)),
+    change: raw => coda.settings.onChange.mock.calls[0].arguments[0](raw),
+    renameMachine: name => coda.watch.mock.calls[0].arguments[1]({
+      type: 'MODIFIED', entry: { id: caller.machine, local: true, spec: { name } },
+    }),
   };
-  return host;
-}
-const caller = { machine: 'm-1', parent: { kind: 'coda/thread@1', id: 't-1' } };
-const ready = (repoDir, extra = {}) => ({ path: repoDir, project: { id: 'proj-1', name: 'demo' }, state: 'ready', ...extra });
-
-async function start(t, options = {}, activateOptions) {
-  const host = fakeHost(t, options);
-  await activate(host.coda, activateOptions);
-  t.after(() => deactivate());
-  return host;
 }
 
-test('本机恰好发布 1 条引擎记录，用机器名与 mnemon 就绪状态', async t => {
-  const host = await start(t);
-  assert.equal(host.records.length, 1);
-  assert.equal(host.records[0].kind, 'memory/engine@1');
-  assert.deepEqual(host.last(), [{ key: 'local', spec: { name: '测试机', status: '就绪', projects: 0 }, status: { ready: true } }]);
-  assert.deepEqual(host.watchers, [{ kind: 'coda/machine@1', options: { scope: 'local' } }]);
-  assert.deepEqual([...host.handlers.keys()].map(key => key.split('#')[1]).sort(), ['archive', 'get', 'link', 'recall', 'remember', 'search']);
-  assert.ok(host.listeners.has('pull_request.closed'));
+test('发布一条就绪的本机记录，登记清单中的六个处理函数', async t => {
+  const h = fixture(t);
+  await h.start();
+  assert.deepEqual(h.coda.replace.mock.calls.map(call => call.arguments), [[ENGINE, expectedRecord('测试机', 0)]]);
+  const [record] = await h.coda.list(ENGINE);
+  assert.equal(record.id, engine.id);
+  assert.equal(record.local, true);
+  assert.deepEqual(h.coda.handle.mock.calls.map(call => call.arguments.slice(0, 2)), Object.keys(inputs).map(op => [ENGINE, op]));
+  const [kind, , filter] = h.coda.watch.mock.calls[0].arguments;
+  assert.equal(kind, MACHINE);
+  assert.deepEqual(filter, { scope: 'local' });
+  await h.call('wake');
+  await h.call('wake');
+  assert.deepEqual(h.coda.replace.mock.calls.map(call => call.arguments[1]), [expectedRecord('测试机', 0), expectedRecord('测试机', 1)]);
+  assert.equal((await h.coda.list(ENGINE)).length, 1);
 });
 
-test('找不到 mnemon 时记录标成未就绪；设置变化后重新发布', async t => {
-  const host = await start(t, { settings: { 'memory.mnemonPath': join(tmp(t), 'none') } }, { env: { PATH: '' } });
-  assert.equal(host.last()[0].status.ready, false);
-  assert.equal(host.last()[0].spec.status, '缺少 mnemon');
-  host.settingsListeners[0]({ 'memory.mnemonPath': fakeBin(tmp(t)) });
-  await waitFor(() => host.records.length === 2, '设置变化后重新发布');
-  assert.equal(host.last()[0].status.ready, true);
-  assert.equal(host.records.length, 2);
-});
-
-test('跨机调用被 forbidden 拒绝；本机号未知时向 coda.list 取', async t => {
-  const repoDir = initRepo(join(tmp(t), 'repo'));
-  const host = await start(t, { workspaces: { 't-1': ready(repoDir) } });
-  await assert.rejects(host.call('recall', { query: '盐度' }, { ...caller, machine: 'm-2' }), { code: 'forbidden', message: /本机/ });
-  assert.deepEqual((await host.call('recall', { query: '盐度' }, caller)).items, []);
-
-  const unwatched = await start(t, { machines: [], workspaces: { 't-1': ready(repoDir) } });
-  await assert.rejects(unwatched.call('recall', { query: '盐度' }, caller), { code: 'forbidden' });
-});
-
-test('调用方的机器号缺失（undefined、null、空串、没有 caller）：6 个操作都 forbidden，不查工作区、不写文件', async t => {
-  const repoDir = initRepo(join(tmp(t), 'repo'));
-  const host = fakeHost(t, { workspaces: { 't-1': ready(repoDir) } });
-  let queries = 0;
-  const query = host.coda.query;
-  host.coda.query = (...args) => { queries++; return query(...args); };
-  await activate(host.coda);
-  t.after(() => deactivate());
-  const inputs = { recall: { query: '盐度' }, search: {}, get: { id: 'x' }, remember: { content: '盐度', refs: ['r'] }, link: { from: 'a', to: 'b', relation: 'related' }, archive: { id: 'x' } };
-  for (const caller_ of [{ parent: caller.parent }, { ...caller, machine: undefined }, { ...caller, machine: null }, { ...caller, machine: '' }, undefined]) {
-    for (const [operation, input] of Object.entries(inputs)) {
-      await assert.rejects(host.call(operation, input, caller_), { code: 'forbidden', message: /本机/ }, `${operation} ${JSON.stringify(caller_)}`);
+test('跨机、缺少 caller 或机器号的六种操作全部 forbidden，不查询工作区也不改文件', async t => {
+  const h = fixture(t);
+  await h.start();
+  writeFileSync(join(h.repo, '研究笔记'), '原有资料');
+  const before = snapshot(h.root);
+  const contexts = [{}, { caller: null }, { caller: { parent: caller.parent } },
+    ...['异机', undefined, null, ''].map(machine => ({ caller: { ...caller, machine } }))];
+  for (const ctx of contexts) {
+    for (const [op, input] of [...Object.entries(inputs), ['nap', {}]]) {
+      await assert.rejects(h.call(op, input, ctx), { code: 'forbidden', effects: 'none' });
     }
   }
-  assert.equal(queries, 0);
-  assert.equal(existsSync(join(repoDir, '.memory')), false);
-  assert.deepEqual(readdirSync(host.stateDir), ['machine-settings.json']);
+  assert.equal(h.coda.query.mock.callCount(), 0);
+  assert.equal(h.coda.replace.mock.callCount(), 1);
+  assert.deepEqual(snapshot(h.root), before);
 });
 
-test('会话工作区未就绪或调用方不是会话时报错', async t => {
-  const repoDir = initRepo(join(tmp(t), 'repo'));
-  const host = await start(t, { workspaces: { 't-1': ready(repoDir, { state: 'preparing' }), 't-2': ready('', {}), 't-3': ready(repoDir) } });
-  await assert.rejects(host.call('recall', { query: '盐度' }, caller), { code: 'workspace_unavailable', message: /preparing/ });
-  await assert.rejects(host.call('recall', { query: '盐度' }, { ...caller, parent: { kind: 'coda/thread@1', id: 't-2' } }), { code: 'workspace_unavailable' });
-  await assert.rejects(host.call('recall', { query: '盐度' }, { machine: 'm-1' }), { code: 'no_session' });
-  await assert.rejects(host.call('recall', { query: '盐度' }, { machine: 'm-1', parent: { kind: 'coda/workflow@1', id: 'w' } }), { code: 'no_session' });
-  assert.equal(host.records.length, 1);
+test('机器监听还未给出 ID 时只查询本机记录，无法确认本机号就拒绝', async t => {
+  const h = fixture(t);
+  h.coda.watch.mock.mockImplementationOnce(async () => ({ dispose() {} }));
+  const list = t.mock.method(h.coda, 'list');
+  await h.start();
+  assert.equal((await h.call('wake')).total, 0);
+  assert.deepEqual(list.mock.calls[0].arguments, [MACHINE, { scope: 'local' }]);
+  await assert.rejects(h.call('wake', {}, { caller: { ...caller, machine: '异机' } }), { code: 'forbidden' });
+  list.mock.mockImplementationOnce(async () => []);
+  await assert.rejects(h.call('wake'), { code: 'forbidden' });
+  list.mock.mockImplementationOnce(async () => { throw new Error('宿主读取失败'); });
+  await assert.rejects(h.call('wake'), { code: 'forbidden' });
+  assert.equal(h.coda.query.mock.callCount(), 1);
 });
 
-test('工具路由：按会话工作区解析研究仓，登记项目并重新发布，错误码透传', async t => {
-  const repoDir = initRepo(join(tmp(t), 'repo'));
-  const host = await start(t, { workspaces: { 't-1': ready(repoDir) } });
-  const saved = await host.call('remember', { content: '盐度实验结论', refs: ['exp-1'] }, caller);
-  assert.equal(saved.created, true);
-  assert.ok(existsSync(join(repoDir, saved.path)));
-  await waitFor(() => host.records.length === 2, '项目数变化后重新发布');
-  assert.equal(host.last()[0].spec.projects, 1);
-  assert.equal(host.records.length, 2);
-
-  const recalled = await host.call('recall', { query: '盐度' }, caller);
-  assert.deepEqual(recalled.items.map(item => [item.id, item.draft]), [[saved.id, true]]);
-  assert.equal((await host.call('get', { id: saved.id }, caller)).card.content, '盐度实验结论');
-  assert.equal((await host.call('search', { query: '盐度' }, caller)).items.length, 1);
-  const other = await host.call('remember', { content: '盐度另一条', refs: ['exp-2'] }, caller);
-  assert.deepEqual((await host.call('link', { from: saved.id, to: other.id, relation: 'related' }, caller)).changed.length, 2);
-  assert.equal((await host.call('archive', { id: other.id }, caller)).status, 'archived');
-  await assert.rejects(host.call('get', { id: 'missing' }, caller), { code: 'not_found' });
-  assert.equal(host.records.length, 2);
+test('缺失或已删除的会话报 no_session，查询失败与检出目录未就绪报 workspace_unavailable', async t => {
+  const h = fixture(t);
+  await h.start();
+  const before = snapshot(h.root);
+  for (const parent of [undefined, {}, { kind: THREAD, id: '' }, { kind: 'coda/workflow@1', id: '流程' }]) {
+    await assert.rejects(h.call('note', inputs.note, { caller: { ...caller, parent } }), { code: 'no_session', effects: 'none' });
+  }
+  assert.equal(h.coda.query.mock.callCount(), 0);
+  await assert.rejects(h.call('note', inputs.note, { caller: { ...caller, parent: { kind: THREAD, id: '已删除' } } }), { code: 'no_session' });
+  for (const workspace of [null, {}, { ...ready(h.repo), state: 'preparing' }, ready(''), ready('相对路径'), ready(h.repo, ''), { state: 'ready', path: h.repo }]) {
+    h.workspaces.set(caller.parent.id, workspace);
+    await assert.rejects(h.call('note', inputs.note), { code: 'workspace_unavailable', effects: 'none' });
+  }
+  h.coda.query.mock.mockImplementationOnce(async () => { throw new Error('读取超时'); });
+  await assert.rejects(h.call('wake'), { code: 'workspace_unavailable', message: /读取超时/ });
+  assert.equal(h.coda.replace.mock.callCount(), 1);
+  assert.deepEqual(snapshot(h.root), before);
 });
 
-test('没有 mnemon 时 remember、link、archive 照常写工作树卡片，读取才报 mnemon_missing', async t => {
-  const repoDir = initRepo(join(tmp(t), 'repo'));
-  const host = await start(t, { settings: { 'memory.mnemonPath': join(tmp(t), 'none') }, workspaces: { 't-1': ready(repoDir) } }, { env: { PATH: '' } });
-  // 注入空 PATH：宿主 PATH 上装了 mnemon 也不影响这个用例。
-  const a = await host.call('remember', { content: '盐度甲', refs: ['r'] }, caller);
-  const b = await host.call('remember', { content: '盐度乙', refs: ['r'] }, caller);
-  assert.ok(existsSync(join(repoDir, a.path)));
-  assert.equal((await host.call('link', { from: a.id, to: b.id, relation: 'related' }, caller)).changed.length, 2);
-  assert.equal((await host.call('archive', { id: b.id }, caller)).status, 'archived');
-  for (const [operation, input] of [['recall', { query: '盐度' }], ['search', {}], ['get', { id: a.id }]]) {
-    await assert.rejects(host.call(operation, input, caller), { code: 'mnemon_missing' });
+test('真实 Git worktree 内走通六工具并校验严格结果，回到主检出后独立读写，项目只计一次', async t => {
+  const h = fixture(t), worktree = join(h.root, '工作树');
+  execFileSync('git', ['init', '-q', '-b', 'main', h.repo]);
+  execFileSync('git', ['-C', h.repo, 'worktree', 'add', '--orphan', '-q', '-b', 'research', worktree]);
+  h.workspaces.set(caller.parent.id, { ...ready(worktree), project: { id: '项目', path: h.repo } });
+  await h.start();
+  assert.equal((await h.call('wake')).total, 0);
+  const first = await h.call('note', { text: '缓存选 LRU [docs/a.md]' });
+  const second = await h.call('note', { text: '只读缓存 [docs/b.md]' });
+  assert.equal(first.id, 0);
+  assert.equal(second.id, 1);
+  assert.deepEqual(await h.call('nap'), { done: false, nap: second.nap });
+  assert.deepEqual(await h.call('nap', { block: second.nap.block, summary: '缓存采用 LRU' }),
+    { status: 'saved', done: true, block: '0-1' });
+  assert.equal((await h.call('zoom', { block: '0-1' })).text, second.nap.text);
+  assert.deepEqual(await h.call('recall', { pattern: 'lru' }), { matches: 1, shown: 1, truncated: false, text: `#0 ${first.date} 缓存选 LRU [docs/a.md]` });
+  assert.equal((await h.call('wake')).text, second.nap.text);
+  const forgotten = await h.call('forget', { block: '0-1' });
+  assert.deepEqual(forgotten, { forgotten: 1, from: '0-1', nap: second.nap });
+  assert.equal(existsSync(join(worktree, '.memory', 'LOG.txt')), true);
+  assert.equal(existsSync(join(h.repo, '.memory')), false);
+
+  for (const [op, input, code] of [
+    ['recall', { pattern: '(' }, 'invalid_argument'], ['zoom', { block: '8-9' }, 'out_of_range'],
+    ['nap', { block: '0-3', summary: '超前' }, 'wrong_block'], ['forget', { block: '0-1' }, 'not_found'],
+  ]) await assert.rejects(h.call(op, input), { code });
+  writeFileSync(join(worktree, '.memory', 'config'), 'ENTRY_CHARS=561');
+  await assert.rejects(h.call('wake'), { code: 'config_invalid', message: /config/ });
+  h.workspaces.set(caller.parent.id, ready(h.repo));
+  assert.equal((await h.call('wake')).total, 0);
+  assert.equal((await h.call('note', { text: '只在主检出' })).id, 0);
+  assert.equal(h.coda.replace.mock.callCount(), 2);
+  assert.deepEqual(h.coda.replace.mock.calls.at(-1).arguments[1], expectedRecord('测试机', 1));
+  assert.ok(h.coda.query.mock.calls.every(call => call.arguments[0].id === caller.parent.id && call.arguments[1] === 'workspace'));
+});
+
+test('发布在途时合并机器名与项目数的变化，仅重发最终状态', async t => {
+  const h = fixture(t);
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  h.coda.replace.mock.mockImplementationOnce(async () => { entered.resolve(); await resume.promise; });
+  const starting = h.start();
+  await entered.promise;
+  try {
+    h.renameMachine('过渡名');
+    await h.call('wake');
+    h.renameMachine('最终名');
+    assert.equal(h.coda.replace.mock.callCount(), 1);
+  } finally { resume.resolve(); }
+  await starting;
+  const records = h.coda.replace.mock.calls.map(call => call.arguments[1]);
+  assert.deepEqual(records, [expectedRecord('测试机', 0), expectedRecord('最终名', 1)]);
+});
+
+test('宿主按 wake 清单的必填字段传回完整 next 即可读到末页', async t => {
+  const h = fixture(t);
+  await h.start();
+  await h.call('note', { text: '第一页' });
+  await h.call('note', { text: '第二页' });
+  writeFileSync(join(h.repo, '.memory', 'config'), 'PART_LINES=1');
+  const first = await h.call('wake');
+  assert.match(first.next.digest, /^[0-9a-f]{16}$/);
+  const operation = manifest.contributes.protocols[0].operations.wake;
+  const nextSchema = operation.result.properties.next;
+  const continuation = Object.fromEntries(nextSchema.required.map(key => [key, first.next[key]]));
+  const last = await h.call('wake', continuation);
+  assert.deepEqual(continuation, first.next);
+  assert.match(last.text, /^#1 .* 第二页$/);
+  assert.equal(last.awake, true);
+  assert.match(operation.description, /next 对象原样传回/);
+  assert.match(operation.description, /digest/);
+  assert.ok(!operation.input.required.includes('digest'));
+  for (const schema of [operation.input, nextSchema]) {
+    assert.equal(schema.properties.digest.type, 'string');
+    assert.equal(schema.properties.digest.pattern, '^[0-9a-f]{16}$');
   }
 });
 
-test('合并的 pull_request.closed 触发已登记项目的异步同步，其余事件忽略', async t => {
-  const repoDir = initRepo(join(tmp(t), 'repo'));
-  const host = await start(t, { workspaces: { 't-1': ready(repoDir) } });
-  await host.call('recall', { query: '盐度' }, caller);
-  await waitFor(() => syncState(host.stateDir, 'proj-1')?.indexedCommit, '读取时的首次同步');
-  const first = syncState(host.stateDir, 'proj-1').indexedCommit;
+test('登记失败按上限退避，恢复后重置间隔；deactivate 取消重试并释放所有登记', async t => {
+  const h = fixture(t), timers = [], errors = t.mock.method(console, 'error', () => {});
+  const schedule = (fire, ms) => { const timer = { fire, ms }; timers.push(timer); return timer; };
+  const cancel = t.mock.fn();
+  const busy = async () => { throw new Error('宿主忙'); };
+  const replace = h.coda.replace.mock;
+  for (let i = 0; i < 8; i++) replace.mockImplementationOnce(busy, i);
+  await h.start({ schedule, cancel });
+  h.renameMachine('更新名');
+  await h.call('wake');
+  for (const [i, ms] of [5000, 10000, 20000, 40000, 80000, 160000, 300000, 300000].entries()) {
+    assert.equal(timers.length, i + 1);
+    assert.equal(timers[i].ms, ms);
+    await timers[i].fire();
+  }
+  assert.equal(errors.mock.callCount(), 8);
+  assert.deepEqual(replace.calls.at(-1).arguments[1], expectedRecord('更新名', 1));
+  assert.equal((await h.coda.list(ENGINE)).length, 1);
 
-  putCard(repoDir, card('A1'));
-  const merged = commitAll(repoDir);
-  const fire = host.listeners.get('pull_request.closed');
-  fire({ project: 'proj-1', data: { pull_request: { merged: false } } });
-  fire({ project: 'unknown', data: { pull_request: { merged: true } } });
-  fire({ project: 'proj-1', data: {} });
-  await sleep(300);
-  assert.equal(syncState(host.stateDir, 'proj-1').indexedCommit, first);
-
-  assert.equal(fire({ project: 'proj-1', data: { pull_request: { merged: true } } }), undefined);
-  await waitFor(() => syncState(host.stateDir, 'proj-1').indexedCommit === merged, '合并事件触发的同步');
-  assert.deepEqual(Object.keys(syncState(host.stateDir, 'proj-1').items), ['A1']);
+  replace.mockImplementationOnce(busy);
+  h.renameMachine('停止前');
+  await nextTurn();
+  const waiting = timers.at(-1);
+  assert.equal(waiting.ms, 5000);
+  const registrations = [await h.coda.watch.mock.calls[0].result, h.coda.settings.onChange.mock.calls[0].result,
+    ...h.coda.handle.mock.calls.map(call => call.result)];
+  const disposals = registrations.map(registration => t.mock.method(registration, 'dispose'));
+  await deactivate();
+  assert.deepEqual(cancel.mock.calls.map(call => call.arguments), [[waiting]]);
+  assert.ok(disposals.every(dispose => dispose.mock.callCount() === 1));
+  const before = h.coda.replace.mock.callCount();
+  await waiting.fire();
+  assert.equal(h.coda.replace.mock.callCount(), before);
+  await assert.rejects(h.call('wake'), { code: 'not_found' });
 });
 
-test('合并后同步失败只记日志，不抛给宿主', async t => {
-  const repoDir = initRepo(join(tmp(t), 'repo'));
-  const host = await start(t, { workspaces: { 't-1': ready(repoDir) } });
-  await host.call('recall', { query: '盐度' }, caller);
-  const published = host.records.length;
-  host.settingsListeners[0]({ 'memory.mnemonPath': '', 'memory.memoryDir': '/绝对路径' });
-  await waitFor(() => host.records.length > published, '设置生效');
-  const logs = [], original = console.error;
-  console.error = (...args) => logs.push(args.join(' '));
-  try {
-    assert.doesNotThrow(() => host.listeners.get('pull_request.closed')({ project: 'proj-1', data: { pull_request: { merged: true } } }));
-    await waitFor(() => logs.some(line => line.includes('合并后同步失败')), '失败日志');
-  } finally { console.error = original; }
-});
+test('机器设置原子换名后才生效，失败保留文件与工具旧值，恢复后可继续保存', async t => {
+  const h = fixture(t, { 'memory.memoryDir': '旧目录', 'memory.enabled': true, 'memory.wakeLines': 8 });
+  await h.start();
+  const file = join(h.state, 'machine-settings.json');
+  const disk = () => JSON.parse(readFileSync(file, 'utf8'));
+  assert.deepEqual(disk(), { memoryDir: '旧目录' });
 
-test('缺 GitHub 插件时订阅事件被 forbidden，静默降级，工具照常可用', async t => {
-  const repoDir = initRepo(join(tmp(t), 'repo'));
-  const host = await start(t, { onForbidden: true, workspaces: { 't-1': ready(repoDir) } });
-  assert.equal(host.listeners.size, 0);
-  assert.equal(host.records.length, 1);
-  assert.deepEqual((await host.call('recall', { query: '盐度' }, caller)).items, []);
-});
-
-test('deactivate 清理全部登记，之后设置变化也不再发布', async t => {
-  const host = fakeHost(t);
-  await activate(host.coda);
-  // 六个处理函数、事件订阅、设置订阅、机器监听。
-  deactivate();
-  assert.equal(host.disposed, 9);
-  const before = host.records.length;
-  host.settingsListeners[0]({ 'memory.memoryDir': 'x' });
-  await sleep(50);
-  assert.equal(host.records.length, before);
-});
-
-test('发布失败按退避加倍重试，deactivate 取消等待中的重试', async t => {
-  const host = fakeHost(t), timers = [], logs = [], log = console.error;
-  host.coda.replace = async () => { throw new Error('宿主忙'); };
-  console.error = (...args) => logs.push(args.join(' '));
-  try {
-    await activate(host.coda, { schedule: (fn, ms) => { const timer = { fn, ms, cleared: false }; timers.push(timer); return timer; }, cancel: timer => { if (timer) timer.cleared = true; } });
-    assert.deepEqual(timers.map(timer => timer.ms), [5000]);
-    timers[0].fn();
-    await waitFor(() => timers.length === 2, '第二次重试');
-    assert.deepEqual(timers.map(timer => timer.ms), [5000, 10000]);
-    deactivate();
-    assert.equal(timers[1].cleared, true);
-  } finally { console.error = log; deactivate(); }
-  assert.equal(logs.filter(line => line.includes('登记记录失败')).length, 2);
-});
-
-// ---- 机器层设置 machine-settings.json ----
-
-test('机器层设置原子写入状态目录，不含密钥，设置变化后更新', async t => {
-  const host = await start(t, { settings: { 'memory.memoryDir': 'machine-mem', 'memory.embeddingProvider': 'openai-compatible', 'memory.embeddingApiKeyEnv': 'MY_KEY', 'memory.autoSync': false, 'memory.enabled': true } });
-  const file = join(host.stateDir, 'machine-settings.json');
-  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), {
-    memoryDir: 'machine-mem', autoSync: false, lazySyncSeconds: 60, mnemonPath: host.current['memory.mnemonPath'],
-    embeddingProvider: 'openai-compatible', embeddingBaseUrl: '', embeddingModel: '', embeddingApiKeyEnv: 'MY_KEY',
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  const rename = fsp.rename;
+  let failSave = false;
+  const patch = t.mock.method(fsp, 'rename', async (from, to, ...args) => {
+    if (to === file) {
+      if (failSave) throw Object.assign(new Error('无法替换设置文件'), { code: 'EACCES' });
+      entered.resolve(from);
+      await resume.promise;
+    }
+    return rename(from, to, ...args);
   });
-  host.settingsListeners[0]({ ...host.current, 'memory.memoryDir': 'changed' });
-  await waitFor(() => JSON.parse(readFileSync(file, 'utf8')).memoryDir === 'changed', '设置变化后更新');
-  assert.deepEqual(readdirSync(host.stateDir), ['machine-settings.json']);
-});
-
-test('机器层设置落盘失败：沿用上一份内存设置并记日志，不重新发布；恢复后再次设置生效', async t => {
-  const repoDir = initRepo(join(tmp(t), 'repo'));
-  const host = await start(t, { settings: { 'memory.memoryDir': 'old-mem' }, workspaces: { 't-1': ready(repoDir) } });
-  const file = join(host.stateDir, 'machine-settings.json');
-  const before = readFileSync(file, 'utf8'), published = host.records.length;
-  // 目标位置换成目录：rename 覆盖不了，写入必然失败。
-  rmSync(file);
-  mkdirSync(file);
-  const logs = [], original = console.error;
-  console.error = (...args) => logs.push(args.join(' '));
+  syncBuiltinESMExports();
+  t.after(() => { patch.mock.restore(); syncBuiltinESMExports(); });
+  const saved = h.change({ 'memory.memoryDir': '新目录', 'memory.enabled': false, 'memory.wakeLines': 128 });
   try {
-    host.settingsListeners[0]({ ...host.current, 'memory.memoryDir': 'new-mem' });
-    await waitFor(() => logs.some(line => line.includes('保存机器层设置失败')), '落盘失败的日志');
-  } finally { console.error = original; }
-  await sleep(50);
-  assert.equal(host.records.length, published);
-  assert.deepEqual(readdirSync(host.stateDir), ['machine-settings.json']);
-  assert.equal((await host.call('remember', { content: '盐度', refs: ['r'] }, caller)).path.startsWith('old-mem/items/'), true);
+    const temp = await entered.promise;
+    assert.equal(dirname(temp), h.state);
+    assert.notEqual(temp, file);
+    assert.deepEqual(JSON.parse(readFileSync(temp, 'utf8')), { memoryDir: '新目录' });
+    assert.deepEqual(disk(), { memoryDir: '旧目录' });
+    assert.match((await h.call('wake')).text, /旧目录\//);
+  } finally { resume.resolve(); }
+  await saved;
+  assert.deepEqual(disk(), { memoryDir: '新目录' });
+  assert.match((await h.call('wake')).text, /新目录\//);
 
-  rmSync(file, { recursive: true });
-  host.settingsListeners[0]({ ...host.current, 'memory.memoryDir': 'new-mem' });
-  await waitFor(() => existsSync(file) && JSON.parse(readFileSync(file, 'utf8')).memoryDir === 'new-mem', '恢复后落盘');
-  await waitFor(async () => (await host.call('remember', { content: '盐度二', refs: ['r'] }, caller)).path.startsWith('new-mem/items/'), '内存设置随落盘更新');
-  assert.notEqual(before, readFileSync(file, 'utf8'));
+  const errors = t.mock.method(console, 'error', () => {});
+  failSave = true;
+  await h.change({ 'memory.memoryDir': '失败目录' });
+  assert.deepEqual(readdirSync(h.state), ['machine-settings.json']);
+  assert.deepEqual(disk(), { memoryDir: '新目录' });
+  assert.match(errors.mock.calls[0].arguments[0], /保存机器层设置失败/);
+  assert.match((await h.call('wake')).text, /新目录\//);
+  failSave = false;
+  await Promise.all([h.change({ 'memory.memoryDir': '过渡目录' }), h.change({ 'memory.memoryDir': '最后目录' })]);
+  assert.deepEqual(disk(), { memoryDir: '最后目录' });
+  assert.match((await h.call('wake')).text, /最后目录\//);
+  assert.equal(h.coda.replace.mock.callCount(), 2);
 });
 
-test('项目目录覆盖了 memory.memoryDir：会话工具、同步脚本、开场说明都用机器层的目录，目录级的 enabled、autoSync 照常生效', async t => {
-  const repoDir = initRepo(join(tmp(t), 'repo'));
-  const host = await start(t, { settings: { 'memory.memoryDir': 'machine-mem' }, workspaces: { 't-1': ready(repoDir) } });
-  const saved = await host.call('remember', { content: '盐度实验结论', refs: ['exp'] }, caller);
-  assert.equal(saved.path, `machine-mem/items/${saved.id}.md`);
-  assert.ok(existsSync(join(repoDir, saved.path)));
-  const commit = commitAll(repoDir);
+test('启动保存失败沿用上次落盘的目录，设置通知早于初始快照时采用通知', async t => {
+  const h = fixture(t, { 'memory.memoryDir': '未落盘' });
+  mkdirSync(h.state);
+  const file = join(h.state, 'machine-settings.json');
+  writeFileSync(file, '{"memoryDir":"上次生效"}');
+  t.mock.method(console, 'error', () => {});
+  const rename = t.mock.method(fsp, 'rename', async () => { throw new Error('替换失败'); });
+  syncBuiltinESMExports();
+  try { await h.start(); } finally { rename.mock.restore(); syncBuiltinESMExports(); }
+  assert.match((await h.call('wake')).text, /上次生效\//);
+  assert.deepEqual(JSON.parse(readFileSync(file)), { memoryDir: '上次生效' });
+  await deactivate();
 
-  const directory = { 'memory.enabled': true, 'memory.autoSync': false, 'memory.memoryDir': 'dir-mem' };
-  const env = {
-    MEMORY_PROJECT_ID: 'proj-1', MEMORY_PROJECTS_JSON: JSON.stringify([{ id: 'proj-1', name: 'demo', path: repoDir }]),
-    CODA_PLUGIN_STATE: host.stateDir, CODA_PLUGIN_SETTINGS: JSON.stringify(directory),
-    MEMORY_MNEMON_PATH: host.current['memory.mnemonPath'], MEMORY_DIR: 'dir-mem',
-  };
-  const done = await runSyncScript(env, { argv: ['--no-fetch'] });
-  assert.equal(done.result.action, 'rebuild');
-  assert.equal(syncState(host.stateDir, 'proj-1').memoryDir, 'machine-mem');
-  assert.equal(syncState(host.stateDir, 'proj-1').indexedCommit, commit);
-  assert.deepEqual(Object.keys(syncState(host.stateDir, 'proj-1').items), [saved.id]);
-  // 会话工具读到的是同一份索引，不会再因目录不一致重建。
-  assert.deepEqual((await host.call('recall', { query: '盐度' }, caller)).items.map(item => item.id), [saved.id]);
-  assert.equal((await runSyncScript(env, { argv: ['--no-fetch'] })).result.action, 'noop');
+  const snapshot = Promise.withResolvers();
+  t.mock.method(h.coda.settings, 'get', () => snapshot.promise);
+  const starting = h.start();
+  const notified = h.coda.settings.onChange.mock.calls.at(-1).arguments[0];
+  await notified({ 'memory.memoryDir': '通知值' });
+  snapshot.resolve({ 'memory.memoryDir': '迟到的快照' });
+  await starting;
+  assert.deepEqual(JSON.parse(readFileSync(file)), { memoryDir: '通知值' });
+  assert.match((await h.call('wake')).text, /通知值\//);
+});
 
-  const instructions = settings => spawnSync(process.execPath, [INSTRUCTIONS], {
-    encoding: 'utf8', env: { ...process.env, CODA_PLUGIN_STATE: host.stateDir, CODA_PLUGIN_SETTINGS: JSON.stringify(settings) },
+test('机器目录改写为 notes/memory/ 后，wake 读回已有记忆，开场指令显示同一目录', async t => {
+  const h = fixture(t, { 'memory.enabled': false, 'memory.memoryDir': 'notes/memory' });
+  await h.start();
+  await h.call('note', { text: '仓内出处 [a.md]' });
+  assert.equal(existsSync(join(h.repo, 'notes/memory', 'LOG.txt')), true);
+  const original = await h.call('wake');
+  assert.match(original.text, /^#0 .* 仓内出处 \[a\.md\]$/);
+  await h.change({ 'memory.enabled': false, 'memory.memoryDir': 'notes/memory/' });
+  assert.deepEqual(await h.call('wake'), original);
+  const directory = { 'memory.enabled': true, 'memory.memoryDir': '目录覆盖' };
+  const intro = execFileSync(process.execPath, [instructions], { cwd: h.repo, encoding: 'utf8',
+    env: { ...process.env, CODA_PLUGIN_STATE: h.state, CODA_PLUGIN_SETTINGS: JSON.stringify(directory) } });
+  assert.match(intro, / notes\/memory\/，/);
+  assert.doesNotMatch(intro, /目录覆盖/);
+  assert.equal(existsSync(join(h.repo, '目录覆盖')), false);
+});
+
+test('deactivate 等待在途设置换名和记录发布完成', async t => {
+  const h = fixture(t, { 'memory.memoryDir': '原目录' });
+  await h.start();
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  const publishing = Promise.withResolvers(), published = Promise.withResolvers();
+  h.coda.replace.mock.mockImplementationOnce(async () => { publishing.resolve(); await published.promise; });
+  h.renameMachine('停用前的名字');
+  const rename = fsp.rename;
+  const patch = t.mock.method(fsp, 'rename', async (...args) => {
+    entered.resolve();
+    await resume.promise;
+    return rename(...args);
   });
-  const on = instructions(directory);
-  assert.equal(on.status, 0);
-  assert.match(on.stdout, /machine-mem\/items\//);
-  assert.doesNotMatch(on.stdout, /dir-mem/);
-  // 目录层 autoSync 管定时同步；读前惰性同步跟本机插件层（这里也是关）。
-  assert.match(on.stdout, /定时同步（目录设置 memory\.autoSync）已关闭，读取前的惰性同步（本机插件设置 memory\.autoSync）已关闭/);
-  assert.match(instructions({ ...directory, 'memory.autoSync': true }).stdout, /定时同步（[^）]*）已开启，读取前的惰性同步（[^）]*）已关闭/);
-  const off = instructions({ ...directory, 'memory.enabled': false });
-  assert.equal(off.status, 0);
-  assert.equal(off.stdout, '');
-});
-
-test('机器层设置文件损坏或不是对象：同步脚本与开场说明回退到各自拿到的设置', async t => {
-  const repoDir = initRepo(join(tmp(t), 'repo'));
-  mkdirSync(join(repoDir, 'notes', 'items'), { recursive: true });
-  writeFileSync(join(repoDir, 'notes', 'items', 'N1.md'), serializeCard(card('N1')));
-  commitAll(repoDir);
-  for (const text of ['{坏的', 'null', '[1]', '"x"']) {
-    const { env, stateDir } = syncEnv(t, { projectPath: repoDir, extra: { MEMORY_DIR: 'notes' } });
-    mkdirSync(stateDir, { recursive: true });
-    writeFileSync(join(stateDir, 'machine-settings.json'), text);
-    assert.equal((await runSyncScript(env, { argv: ['--no-fetch'] })).result.action, 'rebuild', text);
-    assert.equal(syncState(stateDir, 'proj-1').memoryDir, 'notes', text);
-    const child = spawnSync(process.execPath, [INSTRUCTIONS], { encoding: 'utf8', env: { ...process.env, CODA_PLUGIN_STATE: stateDir, CODA_PLUGIN_SETTINGS: '{"memory.enabled":true,"memory.memoryDir":"fallback"}' } });
-    assert.match(child.stdout, /fallback\/items\//, text);
+  syncBuiltinESMExports();
+  const saving = h.change({ 'memory.memoryDir': '停用前的目录' });
+  let stopped = false;
+  try {
+    await Promise.all([entered.promise, publishing.promise]);
+    const stopping = Promise.resolve(deactivate()).then(() => { stopped = true; });
+    await nextTurn();
+    assert.equal(stopped, false);
+    resume.resolve();
+    await saving;
+    await nextTurn();
+    assert.equal(stopped, false);
+    published.resolve();
+    await stopping;
+    assert.deepEqual(JSON.parse(readFileSync(join(h.state, 'machine-settings.json'))), { memoryDir: '停用前的目录' });
+  } finally {
+    resume.resolve();
+    published.resolve();
+    await saving;
+    patch.mock.restore();
+    syncBuiltinESMExports();
   }
-});
-
-// ---- sync-project.mjs ----
-
-const clone = (origin, dir) => { execFileSync('git', ['clone', '-q', origin, dir]); return dir; };
-
-function syncEnv(t, { projectPath, extra = {} } = {}) {
-  const root = tmp(t), stateDir = join(root, 'state');
-  const env = {
-    MEMORY_PROJECT_ID: 'proj-1',
-    MEMORY_PROJECTS_JSON: JSON.stringify([{ id: 'proj-1', name: 'demo', path: projectPath, origin: '' }]),
-    CODA_PLUGIN_STATE: stateDir,
-    MEMORY_MNEMON_PATH: fakeBin(root),
-    ...extra,
-  };
-  return { env, stateDir };
-}
-
-test('sync-project：没有这个项目、不是 Git 仓库、没有记忆卡片的项目都跳过，不建库', async t => {
-  const plain = tmp(t), repoDir = initRepo(join(tmp(t), 'repo'));
-  const { env, stateDir } = syncEnv(t, { projectPath: plain });
-  assert.match((await runSyncScript(env)).line, /不是 Git 仓库/);
-  assert.match((await runSyncScript({ ...env, MEMORY_PROJECT_ID: 'other' })).line, /没有这个项目/);
-  assert.match((await runSyncScript({ ...env, MEMORY_PROJECTS_JSON: '[]' })).line, /没有这个项目/);
-  const noMemory = syncEnv(t, { projectPath: repoDir });
-  assert.match((await runSyncScript(noMemory.env)).line, /没有研究记忆卡片/);
-  // 空项目不需要 mnemon：缺 mnemon 时引擎工厂根本不会被调用。
-  const noBin = () => { throw Object.assign(new Error('找不到 mnemon'), { code: 'mnemon_missing' }); };
-  assert.match((await runSyncScript(noMemory.env, { makeEngine: noBin })).line, /没有研究记忆卡片/);
-  assert.equal(existsSync(join(stateDir, 'projects', 'proj-1', 'sync-state.json')), false);
-  assert.equal(existsSync(join(noMemory.stateDir, 'projects', 'proj-1', 'sync-state.json')), false);
-});
-
-test('sync-project：定时流程要求启用研究记忆，没启用的项目一行跳过且不建库；合并后同步不受影响', async t => {
-  const repoDir = initRepo(join(tmp(t), 'repo'));
-  putCard(repoDir, card('A1'));
-  commitAll(repoDir);
-  const { env, stateDir } = syncEnv(t, { projectPath: repoDir });
-  for (const enabled of [undefined, '', 'false']) {
-    const skipped = await runSyncScript({ ...env, MEMORY_REQUIRE_ENABLED: 'true', ...(enabled !== undefined && { MEMORY_ENABLED: enabled }) }, { argv: ['--no-fetch'] });
-    assert.match(skipped.line, /没有启用研究记忆/);
-  }
-  assert.equal(existsSync(join(stateDir, 'projects', 'proj-1', 'sync-state.json')), false);
-  assert.equal((await runSyncScript({ ...env, MEMORY_REQUIRE_ENABLED: 'true', MEMORY_ENABLED: 'true' }, { argv: ['--no-fetch'] })).result.action, 'rebuild');
-  assert.equal((await runSyncScript(env, { argv: ['--no-fetch'] })).result.action, 'noop');
-});
-
-test('sync-project：有记忆卡片的项目同步到默认分支，--no-fetch 不拉远端；只有工作树里的卡片也同步', async t => {
-  const repoDir = initRepo(join(tmp(t), 'repo'));
-  putCard(repoDir, card('A1'));
-  const commit = commitAll(repoDir);
-  const { env, stateDir } = syncEnv(t, { projectPath: repoDir });
-  const done = await runSyncScript(env);
-  assert.equal(done.result.action, 'rebuild');
-  assert.match(done.line, /rebuild.*已索引 1 张.*没拉到远端/);
-  assert.equal(syncState(stateDir, 'proj-1').indexedCommit, commit);
-  const again = await runSyncScript(env, { argv: ['--no-fetch'] });
-  assert.equal(again.result.action, 'noop');
-  assert.equal(again.result.fetchError, undefined);
-
-  // 只有工作树里有卡片（还没提交）也算启用了记忆。
-  const draftRepo = initRepo(join(tmp(t), 'draft'));
-  putCard(draftRepo, card('D1'));
-  const draft = syncEnv(t, { projectPath: draftRepo });
-  assert.match((await runSyncScript(draft.env)).line, /同步研究记忆/);
-});
-
-test('sync-project：MEMORY_* 覆盖 CODA_PLUGIN_SETTINGS 里的记忆目录；命令行写 GITHUB_OUTPUT 并以 0 退出', async t => {
-  const repoDir = initRepo(join(tmp(t), 'repo'));
-  mkdirSync(join(repoDir, 'notes', 'items'), { recursive: true });
-  writeFileSync(join(repoDir, 'notes', 'items', 'N1.md'), serializeCard(card('N1')));
-  commitAll(repoDir);
-  const out = join(tmp(t), 'output.txt');
-  writeFileSync(out, '');
-  const { env, stateDir } = syncEnv(t, { projectPath: repoDir, extra: { CODA_PLUGIN_SETTINGS: JSON.stringify({ 'memory.memoryDir': '.memory' }), MEMORY_DIR: 'notes', GITHUB_OUTPUT: out } });
-  const child = spawnSync(process.execPath, [SCRIPT, '--no-fetch'], { env: { ...process.env, ...env }, encoding: 'utf8' });
-  assert.equal(child.status, 0, child.stderr);
-  assert.match(readFileSync(out, 'utf8'), /^line=同步研究记忆：rebuild，已索引 1 张\n$/);
-  assert.equal(syncState(stateDir, 'proj-1').memoryDir, 'notes');
-
-  const skipped = spawnSync(process.execPath, [SCRIPT], { env: { ...process.env, ...env, MEMORY_PROJECT_ID: 'nope', GITHUB_OUTPUT: '' }, encoding: 'utf8' });
-  assert.equal(skipped.status, 0);
-  assert.match(skipped.stdout, /跳过/);
-  const broken = spawnSync(process.execPath, [SCRIPT], { env: { ...process.env, ...env, CODA_PLUGIN_STATE: '' }, encoding: 'utf8' });
-  assert.equal(broken.status, 1);
-  assert.match(broken.stderr, /CODA_PLUGIN_STATE/);
-});
-
-test('sync-project：别的机器首次推上来记忆卡片，本机先拉远端再判断，能感知并建库；没有卡片的仓库照旧跳过', async t => {
-  const root = tmp(t), origin = join(root, 'origin.git'), a = initRepo(join(root, 'a'));
-  git(root, 'init', '-q', '--bare', '-b', 'main', origin);
-  git(a, 'remote', 'add', 'origin', origin);
-  git(a, 'push', '-q', 'origin', 'main');
-  const b = clone(origin, join(root, 'b'));
-  git(b, 'remote', 'set-head', 'origin', '-a');
-  const { env, stateDir } = syncEnv(t, { projectPath: b });
-  assert.match((await runSyncScript(env)).line, /没有研究记忆卡片/);
-  assert.equal(existsSync(join(stateDir, 'projects', 'proj-1', 'sync-state.json')), false);
-
-  putCard(a, card('A1'));
-  const commit = commitAll(a);
-  git(a, 'push', '-q', 'origin', 'main');
-  const done = await runSyncScript(env);
-  assert.equal(done.result.action, 'rebuild');
-  assert.match(done.line, /已索引 1 张/);
-  assert.equal(syncState(stateDir, 'proj-1').indexedCommit, commit);
 });
