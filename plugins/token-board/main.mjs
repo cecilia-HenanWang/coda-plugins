@@ -7,11 +7,13 @@
 // - 来源 ID 优先用 coda/machine@1 里本机的稳定 ID，读不到就沿用上次的，不会因为一时读不到换成新的随机 UUID；
 // - 关掉分享或手动撤回，就按本机 sourceId 筛出自己的记录，逐条（带 id）经网关撤回，好友不再看得到；绝不按 kind 批量撤回，免得误撤同作者其他设备的记录；
 // - 页面（view `board`）是目录聚合视图，只读目录里本模块写的记录（协议 token-board/usage@1）：本机用量（月块日归档与 48 小时曲线）、这台的状态、
-//   镜像来的好友与自己别的设备的签名记录；模块不回页面消息，只在 `set-share` 操作里开关分享。每种记录都是一份全集，用 `coda.replace` 整份交出。
+//   镜像来的好友与自己别的设备的签名记录、这台的价格记录；模块不回页面消息，只在 `set-share` 操作里开关分享。每种记录都是一份全集，用 `coda.replace` 整份交出；
+// - 价格：每天从 LiteLLM 的公开价目表拉一次（失败留着上一份，没有缓存用内置快照），价格记录只放榜单上出现过的型号；金额由读的一方算，发给好友的记录不带费用。
 // `activate` 里不读任何记录：初始化的读取放在延迟的定时器里，并且全都 try/catch。
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { PRICE_URL, buildPriceRecord, officialTable, usedModels } from './lib/prices.mjs';
 import {
   DAY_ARCHIVE_KIND, DAY_MS, TODAY_CURVE_KIND, USAGE_RECORD_KIND, buildArchiveBodies, buildTodayBody,
   fetchUsageBuckets, isWithdrawn, markSame, needsSame, ownBuckets, ownedBySource,
@@ -26,6 +28,8 @@ export const SYNC_INTERVAL_MS = 10 * 60_000;
 export const FIRST_SYNC_DELAY_MS = 5_000;
 export const CURVE_INTERVAL_MS = 60_000;
 export const MIRROR_DEBOUNCE_MS = 800;
+export const PRICE_REFRESH_MS = DAY_MS;
+export const PRICE_TIMEOUT_MS = 60_000;
 const CURVE_HOURS = 48;
 // 目录里一条记录不超过 64 KiB（含持有方、ID 等外壳）；replace 一条超限整份都写不进去，所以镜像来的记录按 spec 的序列化大小留足余量。
 const MAX_RECORD_BYTES = 62 * 1024;
@@ -59,9 +63,9 @@ function recordIdOf(key, author, kind) {
 
 let running = null;
 
-export function activate(coda) {
+export function activate(coda, { fetch = globalThis.fetch } = {}) {
   running?.stop();
-  const board = new Board(coda);
+  const board = new Board(coda, fetch);
   running = board;
   board.start();
 }
@@ -82,8 +86,9 @@ function writeJson(file, value) {
 }
 
 class Board {
-  constructor(coda) {
+  constructor(coda, fetch) {
     this.coda = coda;
+    this.fetch = fetch;
     this.dir = coda.plugin?.state ?? null;
     this.disposables = [];
     this.timers = new Set();
@@ -95,6 +100,7 @@ class Board {
     this.prefs = this.dir ? readJson(join(this.dir, 'prefs.json'), {}) : {};
     this.published = new Map(Object.entries(this.dir ? readJson(join(this.dir, 'published.json'), {}) : {}).filter(([key]) => key.includes(`:${DAY_ARCHIVE_KIND}:`) || key.includes(`:${TODAY_CURVE_KIND}:`) || oldKey(key)));
     this.source = this.loadSource();
+    this.prices = this.loadPrices();
     this.retired = new Set();
     this.gatewayAvailable = null; // 好友网关在不在：还没找过是 null
     this.gatewayUnready = false;  // 没找到网关是因为好友插件还没就绪（service_unavailable），不是没装：读不到，不当作它没有
@@ -131,6 +137,26 @@ class Board {
     const legacy = id === this.source.sourceId ? this.source.legacy : [...new Set([...this.source.legacy, this.source.sourceId])];
     this.source = { source: 'machine', sourceId: id, legacy };
     this.save('source.json', this.source);
+  }
+  // 价格表：上次拉到的缓存 `prices.json`（`{ fetchedAt, table }`），没有就用内置快照。
+  loadPrices() {
+    const saved = this.dir ? readJson(join(this.dir, 'prices.json'), null) : null;
+    if (Number.isFinite(saved?.fetchedAt) && saved.table && typeof saved.table === 'object') return { source: 'litellm', fetchedAt: saved.fetchedAt, table: saved.table };
+    return { source: 'builtin', fetchedAt: null, table: readJson(new URL('./lib/prices-builtin.json', import.meta.url), {}) };
+  }
+  // 缓存超过一天或还没有（用的是内置快照）才拉；拉不到不报错，留着上一份，下一轮定时再试。
+  async refreshPrices() {
+    if (this.stopped || (this.prices.source === 'litellm' && Date.now() - this.prices.fetchedAt < PRICE_REFRESH_MS)) return;
+    let table;
+    try {
+      const response = await this.fetch(PRICE_URL, { signal: AbortSignal.timeout(PRICE_TIMEOUT_MS) });
+      if (!response.ok) return;
+      table = officialTable(await response.json());
+    } catch { return; }
+    if (this.stopped || !Object.keys(table).length) return;
+    this.prices = { source: 'litellm', fetchedAt: Date.now(), table };
+    this.save('prices.json', { fetchedAt: this.prices.fetchedAt, table });
+    await this.project();
   }
   save(name, value) {
     if (!this.dir) return;
@@ -215,14 +241,15 @@ class Board {
       }
     } catch (e) { console.error('Token 消耗榜读不到已有的记录：', message(e)); }
   }
-  // 三种记录各是一份全集，合起来整份交给 `coda.replace`：内容没变的记录宿主不重写。
-  // 这台的状态；本机用量（月块日归档与曲线，只含当前作者与无身份的行）；镜像来的签名记录（好友与自己别的设备）。
+  // 四种记录各是一份全集，合起来整份交给 `coda.replace`：内容没变的记录宿主不重写。
+  // 这台的状态；本机用量（月块日归档与曲线，只含当前作者与无身份的行）；镜像来的签名记录（好友与自己别的设备）；这台的价格记录（榜单上出现过的型号，型号名集合变了随之重算）。
   items() {
     const state = { record: 'state', share: this.share, syncState: this.syncStateFor(this.currentAuthor), lastSyncAt: this.lastSyncAt,
       error: this.share ? this.lastError : null, withdrawal: this.share ? null : this.withdrawal, author: this.currentAuthor, friends: this.friends };
     return [{ key: 'state', spec: state },
       ...[...this.local.values()].map(spec => ({ key: `usage/${spec.kind}/${spec.id}`, spec })),
-      ...[...this.mirror.values()].flat().map(spec => ({ key: `mirror/${createHash('sha256').update(JSON.stringify([spec.author, spec.kind, spec.id])).digest('hex')}`, spec }))];
+      ...[...this.mirror.values()].flat().map(spec => ({ key: `mirror/${createHash('sha256').update(JSON.stringify([spec.author, spec.kind, spec.id])).digest('hex')}`, spec })),
+      { key: 'prices', spec: buildPriceRecord({ used: usedModels([...this.local.values(), ...[...this.mirror.values()].flat()]), ...this.prices }) }];
   }
   project() {
     if (!this.ready || this.stopped) return Promise.resolve();
@@ -349,6 +376,7 @@ class Board {
     // 关着分享、索引里还有发布过的记录：上次没撤完，再撤一次（排了队的等续签之后能确认）。
     if (!this.share && this.published.size) await this.withdraw();
     await this.sync();
+    this.refreshPrices();   // 不等：拉取最长 60 秒，不能拖住后面的订阅；它自己不抛错
   }
   // 开关变了：开就同步一次，关就撤回；做完把状态写进目录。
   async reconcile() {

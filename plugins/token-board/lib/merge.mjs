@@ -10,6 +10,7 @@
 // 已知边界：好友撤回记录后，还没同步到的那台会让旧数多显示一会儿，不处理。
 
 import { identityTitles } from 'coda-view://lib/v1/accord.js';
+import { costOf } from './prices.mjs';
 import { aggregateLeaderboard, DAY_ARCHIVE_KIND, FIELDS, isWithdrawn, sourceOf, Tally, TODAY_CURVE_KIND, USAGE_RECORD_KIND } from './usage.mjs';
 
 const ALL = 'all';   // 「我」的合计不分作者：聚合时把各台本机用量当同一个作者
@@ -18,6 +19,18 @@ const keyOf = (...parts) => JSON.stringify(parts);
 const asRecord = (spec, author, version) => ({ author, kind: spec.kind, id: spec.id, version, body: spec.body });
 // 撤回留下的空记录体：好友撤回了就是没分享。
 const withdrawn = spec => !Object.keys(spec.body).length || isWithdrawn(spec.kind, spec.body);
+
+// 金额：价格表 `prices`（mergePrices 的结果）按型号名查价；查不到价的型号金额记 0，它的 Token 记在 unpricedTokens 上，合计只加查得到价的部分。
+// 每个型号行连同名下的请求来源、Agent、设备各行都带 `cost`（美元）与 `unpricedTokens`；一个人（或「我」）的合计是各型号行之和。
+function withCost(model, prices) {
+  const price = Object.hasOwn(prices, model.model) ? prices[model.model] : null;
+  const row = one => ({ ...one, cost: price ? costOf(one, price) : 0, unpricedTokens: price ? 0 : one.totalTokens });
+  return { ...row(model), items: model.items.map(row), agents: model.agents.map(row), ...(model.machines && { machines: model.machines.map(row) }) };
+}
+function withTotals(entry, prices) {
+  const models = entry.models.map(model => withCost(model, prices));
+  return { ...entry, models, cost: models.reduce((sum, model) => sum + model.cost, 0), unpricedTokens: models.reduce((sum, model) => sum + model.unpricedTokens, 0) };
+}
 
 function aggregate(records, authors, from, to) {
   return aggregateLeaderboard({
@@ -32,11 +45,13 @@ function aggregate(records, authors, from, to) {
  * 返回：
  * - `mine`：各台本机用量的合计与分模型（Tally 的结果），`machines` 是有本机用量记录的机器名（条目的 `location`）；
  *   每个型号另带 `machines`：按机器拆开的用量 `{ machine, ...计数, totalTokens }`，每台机器自己的记录单独走一遍聚合（日归档与曲线不双计），只列有用量或回合的机器；
+ * - 金额：「我」的合计、榜单每一行、每个型号行，以及型号行名下的 `items`、`agents`、`machines` 各行，都带 `cost`（按 `prices` 折算的美元）与 `unpricedTokens`（查不到价的那部分 Token）；
+ *   `prices` 是 `{ 型号名: [input, output, cacheRead, cacheWrite] }`（每百万 Token 美元，见 prices.mjs 的 mergePrices），没有价格时 cost 为 0、所有 Token 都算未计价；排名仍按 Token；
  * - `board`：好友榜 `{ friends, entries, unshared }`：`friends` 是好友（不含自己）的人数；`entries` 是分享了的人（含「我」），已按总 Token 排名，
  *   每项带 `author`、`displayId`（`昵称 #4位尾号`，同昵称且尾号相撞时向左加位）、`self`、`rank`、合计与分模型；`unshared` 是没分享的好友个数；
  * - `states`：各台的状态记录 `{ id, owner, machine, ...spec }`，页面拿它画分享开关与页脚。
  */
-export function summarize(entries, { from, to }) {
+export function summarize(entries, { from, to, prices = {} }) {
   const states = [], usage = [], mirrors = [];
   for (const entry of entries) {
     const record = entry.spec?.record;
@@ -69,7 +84,7 @@ export function summarize(entries, { from, to }) {
   }
   const totals = tally.result();
   const byUse = (a, b) => b.totalTokens - a.totalTokens || b.turns - a.turns || (a.machine < b.machine ? -1 : a.machine > b.machine ? 1 : 0);
-  const mine = { machines: machines.map(({ machine }) => machine), ...totals, models: totals.models.map(model => ({ ...model, machines: (perModel.get(model.model) ?? []).sort(byUse) })) };
+  const mine = withTotals({ machines: machines.map(({ machine }) => machine), ...totals, models: totals.models.map(model => ({ ...model, machines: (perModel.get(model.model) ?? []).sort(byUse) })) }, prices);
 
   const selves = new Set(states.map(({ spec }) => spec.author).filter(Boolean));
   const authors = [...new Set([...selves, ...states.flatMap(({ spec }) => spec.friends)])];
@@ -90,7 +105,7 @@ export function summarize(entries, { from, to }) {
   // 展示名按这次榜单里的全部作者一起算：同昵称、末 4 位尾号相同的才向左加位。
   const titles = identityTitles(authors);
   const people = aggregate(records, authors, from, to).entries
-    .map(person => ({ ...person, self: selves.has(person.author), shared: selves.has(person.author) || person.shared, displayId: titles.get(person.author) ?? '未知' }));
+    .map(person => ({ ...withTotals(person, prices), self: selves.has(person.author), shared: selves.has(person.author) || person.shared, displayId: titles.get(person.author) ?? '未知' }));
   const ranked = people.filter(person => person.shared).map((person, index) => ({ ...person, rank: index + 1 }));
   const board = { friends: people.filter(person => !person.self).length, entries: ranked, unshared: people.filter(person => !person.shared).length };
 

@@ -12,7 +12,13 @@ import { pointProblem } from '@coda-console/protocol/validate';
 import { buildArchiveBodies, buildTodayBody, readTodayRecord } from '../../../plugins/token-board/lib/usage.mjs';
 import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
-import { CURVE_INTERVAL_MS, FIRST_SYNC_DELAY_MS, MIRROR_DEBOUNCE_MS, SYNC_INTERVAL_MS, activate, deactivate } from '../../../plugins/token-board/main.mjs';
+import { CURVE_INTERVAL_MS, FIRST_SYNC_DELAY_MS, MIRROR_DEBOUNCE_MS, PRICE_TIMEOUT_MS, SYNC_INTERVAL_MS, activate as start, deactivate } from '../../../plugins/token-board/main.mjs';
+import { PRICE_URL, officialTable, resolvePrice } from '../../../plugins/token-board/lib/prices.mjs';
+import { LITELLM } from './litellm.mjs';
+
+// 价目表的 fetch 由测试注入（绝不访问真实网络）：每个假宿主一个，默认是离线。
+const fetchers = new WeakMap();
+const activate = (coda, options) => start(coda, { fetch: fetchers.get(coda), ...options });
 
 const PROTOCOL = JSON.parse(readFileSync(new URL('../../../plugins/token-board/package.json', import.meta.url), 'utf8')).contributes.protocols[0];
 const USAGE_PROTOCOL = PROTOCOL.name;
@@ -74,6 +80,8 @@ function fake({ settings = {}, usage = [], records = [], friends, state, previou
     author: AUTHOR,            // 网关当前的作者；null 就是没有身份
     certState: 'active',       // 有身份时的证书状态
     pausedKinds: [],
+    fetches: [],               // 拉价目表的调用 { url, options }
+    litellm: new Error('offline'),   // 价目表的响应体（仿 LiteLLM 的 JSON）；Error 是拉取抛它，{ status } 是 HTTP 失败
     coda: {
       plugin: { id: 'token-board', path: '/plugin', state },
       views: { register: (id, provider) => { views.set(id, provider); return { dispose() { views.delete(id); } }; } },
@@ -217,6 +225,12 @@ function fake({ settings = {}, usage = [], records = [], friends, state, previou
     async change(next) { current = { ...current, ...next }; for (const fn of [...listeners]) await fn(structuredClone(current)); },
     settle: () => new Promise(r => setTimeout(r, 40)),
   };
+  fetchers.set(host.coda, async (url, options) => {
+    host.fetches.push({ url, options });
+    if (host.litellm instanceof Error) throw host.litellm;
+    const status = host.litellm.status ?? 200;
+    return { ok: status === 200, status, json: async () => structuredClone(host.litellm) };
+  });
   return host;
 }
 const indexOf = state => JSON.parse(readFileSync(join(state, 'published.json'), 'utf8'));
@@ -822,7 +836,7 @@ test('目录里的记录：状态、本机用量（月块日归档与 48 小时�
   await host.boot();
   const sourceId = sourceIdOf(state);
   assert.equal(host.replaces >= 1, true);
-  assert.deepEqual(host.written.map(item => item.key).filter(key => !key.startsWith('mirror/')).sort(), ['state', `usage/${dayKind}/${sourceId}/2026-02`, `usage/${dayKind}/${sourceId}/2026-03`, `usage/${todayKind}/${sourceId}`].sort());
+  assert.deepEqual(host.written.map(item => item.key).filter(key => !key.startsWith('mirror/')).sort(), ['prices', 'state', `usage/${dayKind}/${sourceId}/2026-02`, `usage/${dayKind}/${sourceId}/2026-03`, `usage/${todayKind}/${sourceId}`].sort());
   assert.deepEqual(host.state(), { record: 'state', share: true, syncState: 'synced', lastSyncAt: now, error: null, withdrawal: null, author: AUTHOR, friends: [FRIEND] });
   const [archive] = host.usageRecords().filter(spec => spec.id === `${sourceId}/${monthOf(at)}`);
   assert.deepEqual(archive, { record: 'usage', kind: dayKind, id: `${sourceId}/${monthOf(at)}`, author: AUTHOR, sourceId, legacy: [], body: buildArchiveBodies([bucket(at)])[monthOf(at)] });
@@ -1545,4 +1559,107 @@ test('重启后好友插件还没就绪（service_unavailable）：旧镜像和�
     await host.sync();
     assert.equal(host.mirrored().length, 1, '回来后重新读到');
   }
+});
+
+// ——— 价目表与价格记录（fetch 由 fake 注入，不访问真实网络） ———
+
+const pricesOf = host => host.written.find(item => item.key === 'prices')?.spec;
+const BUILTIN = JSON.parse(readFileSync(new URL('../../../plugins/token-board/lib/prices-builtin.json', import.meta.url), 'utf8'));
+const cacheAt = (state, fetchedAt, table) => writeFileSync(join(state, 'prices.json'), JSON.stringify({ fetchedAt, table }));
+const named = (at, model) => bucket(at, { model });
+
+test('价目表：启动后拉一次（带 60 秒超时），只留官方厂商，缓存进状态目录；价格记录只含榜单上出现过且查得到价的型号', async t => {
+  freeze(t);
+  const timeout = mock.method(AbortSignal, 'timeout');
+  t.after(() => timeout.mock.restore());
+  const state = mkdir(t), at = startOfBucket(now);
+  const friend = [{ author: FRIEND, kind: todayKind, id: 'phone', version: 4, local: false, body: buildTodayBody([named(at, 'gpt-6.2-sol-20261015'), named(at, 'xai/grok-4.7'), named(at, 'unknown-x')], { now }) }];
+  const host = fake({ state, records: friend, usage: [named(at, 'claude-opus-5-5'), named(at, 'group/ds-flash'), named(at, 'deepseek-v4.1-flash')] });
+  host.litellm = LITELLM;
+  activate(host.coda);
+  assert.equal(host.fetches.length, 0, 'activate 里不联网');
+  await host.boot();
+  assert.equal(host.fetches.length, 1);
+  assert.equal(host.fetches[0].url, PRICE_URL);
+  assert.ok(host.fetches[0].options.signal instanceof AbortSignal);
+  assert.deepEqual(timeout.mock.calls.map(call => call.arguments[0]), [PRICE_TIMEOUT_MS]);
+  assert.equal(PRICE_TIMEOUT_MS, 60_000);
+  assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { fetchedAt: now, table: officialTable(LITELLM) });
+  // 键是榜单上的型号名（带日期后缀、前缀的照原样）；查不到价的（转售商独有的、组名、没见过的）不放；每条合协议（fake 的 replace 校验）。
+  assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now,
+    models: { 'claude-opus-5-5': [4, 20, 0.2, 5], 'gpt-6.2-sol-20261015': [2, 10, 0.1, 2.5], 'xai/grok-4.7': [2, 6, 0.5, 0] } });
+  assert.equal(resolvePrice('xai/grok-4.7', officialTable(LITELLM)).join('/'), '2/6/0.5/0');
+});
+
+test('价目表：重启先用状态目录里的缓存，不到 24 小时不重拉；超过 24 小时才重拉', async t => {
+  freeze(t);
+  const at = startOfBucket(now);
+  for (const [age, fetched, price, fetchedAt] of [[23 * 3_600_000, 0, [1, 2, 3, 4], now - 23 * 3_600_000], [25 * 3_600_000, 1, [4, 20, 0.2, 5], now]]) {
+    const state = mkdir(t);
+    cacheAt(state, now - age, { 'claude-opus-5-5': [1, 2, 3, 4] });
+    const host = fake({ state, usage: [named(at, 'claude-opus-5-5')] });
+    host.litellm = LITELLM;
+    activate(host.coda);
+    await host.boot();
+    assert.equal(host.fetches.length, fetched, `缓存 ${age / 3_600_000} 小时`);
+    assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt, models: { 'claude-opus-5-5': price } });
+    deactivate();
+  }
+});
+
+test('价目表：拉取失败（断网、HTTP 错误、没有可用条目）不报错、沿用上一份缓存，下一轮定时再试', async t => {
+  freeze(t);
+  const at = startOfBucket(now), old = now - 30 * 3_600_000;
+  for (const failure of [new Error('offline'), { status: 503 }, {}]) {
+    const state = mkdir(t);
+    cacheAt(state, old, { 'claude-opus-5-5': [1, 2, 3, 4] });
+    const host = fake({ state, usage: [named(at, 'claude-opus-5-5')] });
+    host.litellm = failure;
+    activate(host.coda);
+    await host.boot();
+    assert.equal(host.fetches.length, 1);
+    assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: old, models: { 'claude-opus-5-5': [1, 2, 3, 4] } });
+    assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')).fetchedAt, old, '缓存原样留着');
+    host.litellm = LITELLM;
+    await host.sync();
+    assert.equal(host.fetches.length, 2, '下一轮同步再试');
+    assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now, models: { 'claude-opus-5-5': [4, 20, 0.2, 5] } });
+    deactivate();
+  }
+});
+
+test('价目表：拉不到、本地也没有缓存（含没有状态目录）时用内置快照，来源 builtin、没有拉取时刻；之后拉到了换成 litellm', async t => {
+  freeze(t);
+  const at = startOfBucket(now);
+  for (const state of [mkdir(t), undefined]) {
+    const host = fake({ state, usage: [named(at, 'claude-haiku-4-5'), named(at, 'group/ds-flash')] });
+    activate(host.coda);
+    await host.boot();
+    assert.equal(host.fetches.length, 1);
+    assert.deepEqual(pricesOf(host), { record: 'prices', source: 'builtin', fetchedAt: null, models: { 'claude-haiku-4-5': BUILTIN['claude-haiku-4-5'] } });
+    if (state) assert.equal(existsSync(join(state, 'prices.json')), false);
+    host.litellm = { 'claude-haiku-4-5': { litellm_provider: 'anthropic', input_cost_per_token: 2e-6, output_cost_per_token: 3e-6 } };
+    await host.sync();
+    assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now, models: { 'claude-haiku-4-5': [2, 3, 0, 0] } });
+    deactivate();
+  }
+});
+
+test('价格记录：型号名集合变了立刻重算（不等第二天、不重拉），内容没变就和上次一样', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now);
+  const host = fake({ state, usage: [named(at, 'claude-opus-5-5')] });
+  host.litellm = LITELLM;
+  activate(host.coda);
+  await host.boot();
+  const before = structuredClone(pricesOf(host));
+  assert.deepEqual(Object.keys(before.models), ['claude-opus-5-5']);
+  await host.curve();
+  await host.sync();
+  assert.deepEqual(pricesOf(host), before, '内容没变');
+  host.usage = [named(at, 'claude-opus-5-5'), named(at, 'xai/grok-4.7')];   // 开始用新型号
+  await host.curve();
+  assert.deepEqual(Object.keys(pricesOf(host).models), ['claude-opus-5-5', 'xai/grok-4.7']);
+  assert.equal(host.fetches.length, 1, '没有重拉');
+  assert.equal(pricesOf(host).fetchedAt, before.fetchedAt);
 });

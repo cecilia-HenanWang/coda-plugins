@@ -12,6 +12,7 @@
 - `friends/social@1` `publish`（**可选**）：只在开启分享后，经网关发布本机的 `coda/token-day` 与 `coda/token-today` 记录，撤回时逐条（带记录 ID）撤回。
 - `token-board/usage@1` `read`、`share`（本插件自己的协议，页面用）：`read` 读各台机器的用量、分享状态与镜像的好友记录；`share` 对这台的状态记录调 `set-share`，开关分享。
 - `magpie/models@1` `read`（**可选**，写在 `optionalUses`）：读本机 Magpie 插件的同型号映射（只读的安全查询 `names`），见下面「型号与请求项」。没装 Magpie 插件、读不到或超时（10 秒）都当没有映射，行为与不映射完全相同。
+- **联网**：模块每天向一个公开地址拉一次 LiteLLM 的价目表 `https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json`（约 5 MB，超时 60 秒；只读、不带任何你的数据），用来折算金额，见「金额怎么算」。不联网也能用：用内置价格快照。
 
 没装或停用好友插件时，本机统计与 48 小时曲线照常运行、零报错，分享状态显示「未安装或未启用好友插件」（`no_gateway`）。
 
@@ -48,9 +49,21 @@
 
 后端的用量按人（`person`，这台后端的根身份）分开记，同桶不同身份的行不相加。只有 `person` 是当前身份（好友网关给出的本机作者）或空字符串（没有身份的行）的本机行，才算作当前作者的用量：页面概览、榜单、当天曲线和经网关发布的记录都是这样，别的身份的行不计入也不发布。读不到身份（没装好友插件）时没有作者可归属，本机统计不按身份切、照常显示；有网关但还没有身份时，交给网关排队的记录只含无身份的行。
 
+## 金额怎么算
+
+榜单在 Token 之外按 **API 价**折算金额。排名仍按 Token（平局按回合），金额放第二位；**金额只在显示时由读的一方算，发给好友的记录里仍然没有费用**。
+
+- **价目表**：LiteLLM 的公开价目表（上面「权限」里的那一个地址）。各台机器的模块每天拉一次：启动时本地缓存超过 24 小时或还没有缓存就拉，超时 60 秒，之后每次定时同步（10 分钟）再检查；拉不到不报错，留着上一份，下次定时再试。拉到后筛成每百万 Token 美元的小表，存进插件自己的状态目录（`prices.json`，和 `source.json` 同处），重启后先用它，不必立刻再拉。
+- **内置快照兜底**：拉不到、本地也没有缓存时用 `lib/prices-builtin.json`（同样格式的小表，只含官方厂商的主流对话型号，不到 100 KB）；用 `node plugins/token-board/scripts/update-prices.mjs` 从 LiteLLM 重新生成。
+- **只取官方厂商**：按条目的 `litellm_provider` 判断，白名单是 `anthropic`、`openai`、`gemini`、`xai`、`deepseek`、`moonshot`、`zai`、`dashscope`、`mistral`（集中写在 `lib/prices.mjs` 的 `OFFICIAL_PROVIDERS`）。azure、azure_ai、bedrock、vertex_ai、snowflake、perplexity、fireworks_ai、together_ai、openrouter、github_copilot、opencode_go 这类转售或代理一律不取，所以只有转售商报价的型号（如 `deepseek-v4.1-flash`）查不到价。`input` 或 `output` 缺价的条目丢掉；**缓存读、缓存写缺价按 0 算**。
+- **型号怎么匹配**：对榜单上的型号名（`modelName`）依次试，命中就停：① 精确匹配价目表的键；② 去掉前缀（取最后一个 `/` 之后的部分，如 `opencode-go/grok-4.7` → `grok-4.7`）再精确匹配；③ 对去掉前缀的名字依次加厂商前缀试：`gemini/`、`xai/`、`deepseek/`、`moonshot/`、`zai/`、`dashscope/`、`mistral/`；④ 去掉日期后缀（`-20261015`、`-2026-10-15`、`@20261015`）后重复 ①～③。都查不到就是**未计价**，不猜。
+- **公式与口径**：`(input×输入价 + output×输出价 + cacheRead×缓存读价 + cacheWrite×缓存写价) ÷ 1e6`。按**基础价**估算：超过 200K 上下文的阶梯价不算，因为手里只有十分钟汇总数，看不到每次请求的上下文长度；所以金额是估算，不是账单。
+- **未计价**：查不到价的型号金额记 0，它的 Token 记在 `unpricedTokens` 上；合计金额只加查得到价的部分。`summarize`（`lib/merge.mjs`）的「我」合计、每个作者的榜单行、每个型号行，以及型号展开里的按 Agent、按设备、请求来源各行都带 `cost`（美元）与 `unpricedTokens`；调用时把价格表传进去（`summarize(entries, { from, to, prices })`，`prices` 是 `mergePrices` 的结果），没有价格记录时 `cost` 为 0、所有 Token 都算未计价。
+- **价格记录**：各台模块往目录里写一条 `record: 'prices'`：`{ record, source: 'litellm' | 'builtin', fetchedAt, models: { "<型号名>": [input, output, cacheRead, cacheWrite] } }`（美元每百万 Token；内置快照的 `fetchedAt` 为 `null`）。`models` 只放这台榜单上出现过的型号名（本机用量记录和镜像记录里各行的 `modelName`），查不到价的不放；型号名集合变了（好友开始用新型号）就重算，不必等到第二天，内容没变不重写；超过 60 KiB 时按 Token 用量从小到大丢掉型号。页面用 `mergePrices` 把各台的价格记录合成一张表：同名型号 litellm 的优先于内置的，同来源取 `fetchedAt` 最新的。这条记录只在本机目录里，不发给好友。
+
 ## 数据怎么流：目录记录
 
-页面是**目录聚合视图**（清单 `contributes.directoryViews: ["board"]`，API Level 22），只读目录里本插件的协议 `token-board/usage@1` 的记录，不给模块发消息，也不逐台去读。各台的模块把数据写成记录，用 `coda.replace` 整份交出（内存里留着当前全集，每次只重算变了的那部分；启动时给一遍全集，记录是投影；内容没变宿主不重写）。一条记录的 `spec.record` 说它是哪一种：
+页面是**目录聚合视图**（清单 `contributes.directoryViews: ["board"]`，API Level 22），只读目录里本插件的协议 `token-board/usage@1` 的记录，不给模块发消息，也不逐台去读。各台的模块把数据写成记录，用 `coda.replace` 整份交出（内存里留着当前全集，每次只重算变了的那部分；启动时给一遍全集，记录是投影；内容没变宿主不重写）。一条记录的 `spec.record` 说它是哪一种（除了下面三种还有这台的价格记录 `prices`，见「金额怎么算」）：
 
 - **`usage` 本机用量**：月块日归档的每一块（`coda/token-day`）和 48 小时曲线（`coda/token-today`），记录体就是发给好友的那份 v3（见下「分享什么」），另带作者（写它时的好友身份，没有身份为 `null`）、`sourceId` 与弃用的旧来源 ID `legacy`。只含当前作者与无身份的行（没装好友插件时没有作者可归属，不按身份切）。曲线约每分钟重算一次，只查最近 48 小时的桶；日归档跟着 10 分钟一次的同步重算。
 - **`state` 这台的状态**：分享开没开、同步状态 `syncState`、上次同步成功的时刻、要人处理的同步错误（只在分享开着时写）、本机的好友身份，以及好友网关里的好友身份；关了分享后撤回没做完（网关不可用、撤回出错、排了队等代签证书续签）写在 `withdrawal` 里，分享关着也留着，定时同步会再撤一次，撤完才清。
