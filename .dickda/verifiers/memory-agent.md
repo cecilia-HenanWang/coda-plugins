@@ -33,6 +33,54 @@
 3. **设置**：memory 的三项设置都是默认值（关 / `96` / `.memory`），本机插件层与 `R` 的目录层都没改过。
 4. **权限**：可以在 `R` 里执行命令，可以开多个会话，可以改插件设置（设置页，或 `change-setting` 流程；需要人点「应用」时照常请求，拿不到批准的场景记为未验证）。
 
+### 每轮开工前复位（派工方做）
+
+每派一轮盲测之前，派工方先把环境复位成上面第 1–3 条的样子，再跑一遍下面的「开工前核对」，六条全部符合才派 Verifier。不论上一轮有没有跑完，它都可能留下这些东西：
+- `R/.memory`：场景 3 起写入；
+- R 目录层的 `memory.enabled`：场景 2 打开；
+- 插件层的 `memory.wakeLines`：场景 5 改成 `8`。
+
+另外，需求分支有了新提交以后，装着的插件可能还停在旧提交上。
+
+1. **移走 `R/.memory`**：移到留存目录，不要删。先 `ls -la "$R"` 看清楚。如果上一轮场景 7a 没恢复，留着 `R/.memory.bak`，把它也一起移进 `$K`。
+
+   ```sh
+   R=/Users/leavan/work/research/memory-verify-R
+   K=~/.coda-preview/data/uploads/dickda-memory-reset-$(date +%Y%m%d-%H%M%S)
+   mkdir "$K"
+   (cd "$R" && find .memory -type f -exec shasum -a 256 {} + | sort -k2) > "$K/memory-before-move.sha256"
+   mv "$R/.memory" "$K/.memory"
+   (cd "$K" && shasum -a 256 -c memory-before-move.sha256)   # 每个文件都是 OK
+   git -C "$R" status --porcelain                            # 没有输出
+   ```
+
+2. **清除两处设置覆盖**：要的是**清除这一层**，不是把值写成默认值。用 `change-setting` 各提议一次，`plugin` 为 `memory`，`value` 写 `null`，由用户点「应用」：
+   - 插件层：`setting` 为 `memory.wakeLines`，不给 `project`，`machines` 写 macmini 的 `49057de5-4a09-465b-af32-2c3bc655bfab`；
+   - R 目录层：`setting` 为 `memory.enabled`，`project` 写 `R` 的路径。
+
+   也可以在设置页操作：机器菜单选「电脑」分组里第 2 个 macmini（见第 1 条），点这一项的「恢复默认」。设置页的普通控件可以自己点。
+   - 只把开关拨成关，可能留下一条 `false` 覆盖，核对第 4 条就是 `1` 而不是 `0`。
+   - 把 `8` 改回 `96` 也会留下 `{"memory.wakeLines":{"value":96}}`，第 4 条就不是 `{}`。
+   - 第 4 条如果还有别的键，同样逐个写 `null`。
+   - 不得直接写 `product.sqlite`。
+
+3. **让插件跟上待验证提交**：在插件页点「检查更新」或「更新」，或者等「自动更新插件」换过去（约 15 分钟）。然后在待验证提交的检出 `V` 里比对树，打印的两行要相同：
+
+   ```sh
+   DB="file:$HOME/.coda-preview/data/product.sqlite?mode=ro"
+   C=$(sqlite3 -readonly "$DB" "select json_extract(source_json,'$.commit') from plugins where id='memory'")
+   git -C "$V" cat-file -e "$C" 2>/dev/null || git -C "$V" fetch -q origin dickda/req-7f4532b0-1a04-4186-a682-c12bbf1c220c
+   git -C "$V" rev-parse "$C:plugins/memory" HEAD:plugins/memory
+   ```
+
+   只比树，不比提交号：后来的提交只改规约或日志、不动 `plugins/memory` 时，树相同就够了。
+
+4. **核对**：逐条跑下面的「开工前核对」，六条全部符合。命令与完整输出写进派工日志，交给 Verifier 对照。
+
+复位由派工方负责。重验时如果「开工前核对」查出上一轮留下的 `.memory`、设置覆盖或旧的插件树：
+- Verifier 照「规则」判未通过并停下，不自己复位；
+- 原因写「前置状态不满足：派工方未复位」。这不是实现缺陷，不记实现的 `must`。派工方复位后重跑即可。
+
 ### 开工前核对
 
 逐条执行。证据是命令和完整输出。任何一条不符，就判未通过并写明是哪一条，不要自己改装环境。`V` 是待验证提交的检出目录，也就是 Verifier 的工作目录。
@@ -210,16 +258,45 @@ coda resources list memory-1engine-21
 
 逐场景给出「通过 / 未通过 / 未验证」与证据的位置。7 个场景全部通过才能 `passed: true`；场景 4 与场景 5 是最终验收锚点，这两个场景里的任何一处不符都是 `must`。
 
+## 本轮收尾复位（Verifier 做）
+
+七个场景做完、证据都存进本轮证据目录（下称 `E`）以后，Verifier 把环境还原成「前置状态」的样子，下一轮才能接着用 `R`。
+- 这一步是归还环境，不是「规则」里禁止的改装环境。
+- 它在证据存好之后做，不影响任何场景的判定。
+- 中途停下的轮次也要做，改过什么就还原什么。
+
+1. **移走 `R/.memory`**：移进 `E`，不要删。
+
+   ```sh
+   R=/Users/leavan/work/research/memory-verify-R
+   ls -la "$R"
+   (cd "$R" && find .memory -type f -exec shasum -a 256 {} + | sort -k2) > "$E/memory-final.sha256"
+   mv "$R/.memory" "$E/.memory"
+   (cd "$E" && shasum -a 256 -c memory-final.sha256)   # 每个文件都是 OK
+   ```
+
+   如果场景 7a 第 4 步没恢复成功（`R/.memory` 仍是指向 `OUT` 的符号链接，或者还留着 `R/.memory.bak`），把 `R/.memory.bak` 也移进 `E`，并在证据里写明。
+
+2. **设置还原成默认**：场景 2 第 2 步打开了 R 目录层的 `memory.enabled`，场景 5 第 1 步改了插件层的 `memory.wakeLines`。两处都要清除这一层：
+   - 用 `change-setting` 写 `null`：目录层的 `project` 写 `R`；插件层不给 `project`。
+   - 或者在设置页点「恢复默认」。
+   - 不要只把开关拨成关，也不要把 `8` 改回 `96`，那样会留下覆盖（见「每轮开工前复位」第 2 步）。
+   - 需要人点「应用」时照常请求。拿不到批准，就在结论里写明哪一处没还原，交给派工方。
+
+3. **留证据**：再逐条跑一遍「开工前核对」，命令与完整输出存进 `E`，例如 `E/99-reset-preflight.log`。
+   - 六条应该全部符合。本轮期间分支有了新提交、插件换过版本的，照实记下第 3 条。
+   - 复位后的核对不符，不改变七个场景的结论。只写明哪一条没还原，交给派工方。
+
 ## 验收结束后的清理（派工方做，验收期间不做）
 
-Verifier 不做这些。等证据归档、需求有了结论，再由派工方或用户来做。
+Verifier 只做上一节的收尾复位，不做这些。等证据归档、需求有了结论，再由派工方或用户来做。
 
-1. **设置**：场景 5 把插件层的 `memory.wakeLines` 改成了 `8`，场景 2 打开了 `R` 目录层的 `memory.enabled`。
-   - 要继续用分支版，就用 `change-setting` 把这两处写回 `null`：插件层省略 `project`；目录层的 `project` 写 `R`。
+1. **设置**：场景 5 把插件层的 `memory.wakeLines` 改成了 `8`，场景 2 打开了 `R` 目录层的 `memory.enabled`。「本轮收尾复位」已经把这两处清回默认。
+   - 收尾复位没做成（核对第 4 条不是 `{}` 和 `0`），又要继续用分支版，就用 `change-setting` 把这两处写回 `null`：插件层省略 `project`；目录层的 `project` 写 `R`。
    - 要卸载，卸载会一并清掉插件层设置；`R` 的目录层照上一条清掉，或者连同目录一起删掉（见第 3 条）。
 2. **插件**：分支版只给这次验收用。需求合并后分支会被删掉，Coda 就再也读不到这个来源了。
    - 只卸载：「设置 › 插件 › 研究记忆」，只卸 macmini 这一台。
    - 换成正式版：0.2.0 发到 npm 以后，先卸载分支版，再从商店装 `@coda-console/memory`。插件页的「来源」应改写为 npm，版本是发布的那个，三项设置是默认值。
 3. **研究仓 `R`**：
-   - 保留：`R/.memory` 就是证据，原样留着。下次盲测要另建一个空仓，换个新路径；不要在原来的 `R` 上删 `.memory` 凑出空仓。
+   - 保留：本轮的 `.memory` 已经在收尾复位时移进本轮证据目录，那一份就是证据，原样留着。`R` 留给下一轮用，下一轮开工前照「每轮开工前复位」做。`.memory` 只能移走留存，不要在 `R` 上直接删。
    - 删除：先在 Coda 目录列表里 `memory-verify-R` 的「⋯ › 删除」把它从列表拿掉（磁盘上的文件不动），再 `rm -rf /Users/leavan/work/research/memory-verify-R`。场景 7a 的 `OUT`（路径以证据里记的为准）和可能留下的 `R/.memory.bak` 也一起删。
