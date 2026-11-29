@@ -7,13 +7,13 @@
 // - 来源 ID 优先用 coda/machine@1 里本机的稳定 ID，读不到就沿用上次的，不会因为一时读不到换成新的随机 UUID；
 // - 关掉分享或手动撤回，就按本机 sourceId 筛出自己的记录，逐条（带 id）经网关撤回，好友不再看得到；绝不按 kind 批量撤回，免得误撤同作者其他设备的记录；
 // - 页面（view `board`）是目录聚合视图，只读目录里本模块写的记录（协议 token-board/usage@1）：本机用量（月块日归档与 48 小时曲线）、这台的状态、
-//   镜像来的好友与自己别的设备的签名记录、这台的价格记录；模块不回页面消息，只在 `set-share` 操作里开关分享。每种记录都是一份全集，用 `coda.replace` 整份交出；
+//   镜像来的好友与自己别的设备的签名记录、这台的价格记录；模块不回页面消息，协议也没有操作：分享只在插件设置里开关。每种记录都是一份全集，用 `coda.replace` 整份交出；
 // - 价格：每天从 LiteLLM 的公开价目表拉一次（失败留着上一份，没有缓存用内置快照），价格记录只放榜单上出现过的型号；金额由读的一方算，发给好友的记录不带费用。
 // `activate` 里不读任何记录：初始化的读取放在延迟的定时器里，并且全都 try/catch。
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { PRICE_URL, buildPriceRecord, officialTable, usedModels } from './lib/prices.mjs';
+import { PRICE_URL, buildPriceRecord, priceTable, usedModels } from './lib/prices.mjs';
 import {
   DAY_ARCHIVE_KIND, DAY_MS, TODAY_CURVE_KIND, USAGE_RECORD_KIND, buildArchiveBodies, buildTodayBody,
   fetchUsageBuckets, isWithdrawn, markSame, needsSame, ownBuckets, ownedBySource,
@@ -30,6 +30,8 @@ export const CURVE_INTERVAL_MS = 60_000;
 export const MIRROR_DEBOUNCE_MS = 800;
 export const PRICE_REFRESH_MS = DAY_MS;
 export const PRICE_TIMEOUT_MS = 60_000;
+// 缓存的价格表是按哪一版规则从价目表筛出来的；规则变了（2：加了转售商兜底价），旧缓存作废，启动就重拉。
+export const PRICE_RULES = 2;
 const CURVE_HOURS = 48;
 // 目录里一条记录不超过 64 KiB（含持有方、ID 等外壳）；replace 一条超限整份都写不进去，所以镜像来的记录按 spec 的序列化大小留足余量。
 const MAX_RECORD_BYTES = 62 * 1024;
@@ -138,11 +140,15 @@ class Board {
     this.source = { source: 'machine', sourceId: id, legacy };
     this.save('source.json', this.source);
   }
-  // 价格表：上次拉到的缓存和上次尝试的时刻都在 `prices.json`（`{ attemptedAt, fetchedAt, table }`），没有缓存就用内置快照。
+  // 价格表：上次拉到的缓存和上次尝试都在 `prices.json`（`{ attemptedAt, attemptedRules, rules, fetchedAt, table }`），没有缓存就用内置快照。
+  // 按旧规则筛的缓存（rules 不是 PRICE_RULES）照用、连同它的规则版本原样留着，直到按新规则拉成功才换掉；
+  // 还没按新规则尝试过（attemptedRules 不是 PRICE_RULES，即刚升级）就不认上次尝试的时刻，启动即拉；按新规则试过的照样一天最多一次。
   loadPrices() {
     const saved = this.dir ? readJson(join(this.dir, 'prices.json'), null) : null;
     const cached = Number.isFinite(saved?.fetchedAt) && saved.table && typeof saved.table === 'object';
-    this.priceAttemptAt = Number.isFinite(saved?.attemptedAt) ? saved.attemptedAt : cached ? saved.fetchedAt : null;
+    this.priceRules = cached ? saved.rules ?? null : null;
+    const upgrading = cached && this.priceRules !== PRICE_RULES && saved.attemptedRules !== PRICE_RULES;
+    this.priceAttemptAt = upgrading ? null : Number.isFinite(saved?.attemptedAt) ? saved.attemptedAt : cached ? saved.fetchedAt : null;
     if (cached) return { source: 'litellm', fetchedAt: saved.fetchedAt, table: saved.table };
     return { source: 'builtin', fetchedAt: null, table: readJson(new URL('./lib/prices-builtin.json', import.meta.url), {}) };
   }
@@ -153,12 +159,12 @@ class Board {
     let table = {};
     try {
       const response = await this.fetch(PRICE_URL, { signal: AbortSignal.timeout(PRICE_TIMEOUT_MS) });
-      if (response.ok) table = officialTable(await response.json());
+      if (response.ok) table = priceTable(await response.json());
     } catch {}
     if (this.stopped) return;
     const got = Object.keys(table).length > 0;
-    if (got) this.prices = { source: 'litellm', fetchedAt: Date.now(), table };
-    this.save('prices.json', { attemptedAt: this.priceAttemptAt, ...(this.prices.source === 'litellm' && { fetchedAt: this.prices.fetchedAt, table: this.prices.table }) });
+    if (got) { this.prices = { source: 'litellm', fetchedAt: Date.now(), table }; this.priceRules = PRICE_RULES; }
+    this.save('prices.json', { attemptedAt: this.priceAttemptAt, attemptedRules: PRICE_RULES, ...(this.prices.source === 'litellm' && { ...(this.priceRules !== null && { rules: this.priceRules }), fetchedAt: this.prices.fetchedAt, table: this.prices.table }) });
     if (got) await this.project();
   }
   save(name, value) {
@@ -169,16 +175,15 @@ class Board {
   start() {
     const { coda } = this;
     this.disposables.push(coda.views.register('board', { open: () => {} }));
-    this.disposables.push(coda.handle(KIND, 'set-share', async ({ on }) => {
-      this.setShare(on);
-      await this.reconcile();
-      return { share: this.share };
-    }));
     try {
       this.disposables.push(coda.settings.onChange(settings => {
         const before = this.share;
         this.applySettings(settings);
-        if (this.share !== before) this.reconcile().catch(() => {});
+        if (this.share === before) return;
+        // 开了就从头同步、清掉没撤完的记号；关了就撤回已发布的记录。
+        this.lastSync = null;
+        if (this.share) this.withdrawal = null;
+        this.reconcile().catch(() => {});
       }));
     } catch (e) { console.error('Token 消耗榜听不到设置变化：', message(e)); }
     // 设置在首跳里读，不阻塞 activate；首跳之后每 10 分钟同步一次、每分钟重算曲线。
@@ -212,7 +217,7 @@ class Board {
   }
   applySettings(settings) {
     const share = ((settings?.['token-board.share'] ?? settings?.share) ?? true) === true;
-    // 首次读取保留页面存下的选择。之后设置里的开关变化才覆盖页面选择。
+    // 分享只在插件设置里开关。0.11.0 之前页面开关存下的选择（prefs.json）在设置下次改动之前仍然算数，不让谁的分享在升级时悄悄变了。
     if (this.settings.share !== null && share !== this.settings.share && this.prefs.share !== undefined) { delete this.prefs.share; this.save('prefs.json', this.prefs); }
     this.settings = { share };
   }
@@ -224,12 +229,6 @@ class Board {
     if (this.gatewayAvailable === false) return 'no_gateway';
     if (!author) return 'no_identity';
     return this.lastSync?.author === author ? this.lastSync.state : 'pending';
-  }
-  setShare(on) {
-    this.lastSync = null;
-    this.prefs.share = on === true;
-    if (on === true) this.withdrawal = null;
-    this.save('prefs.json', this.prefs);
   }
 
   // ——— 目录里的记录 ———

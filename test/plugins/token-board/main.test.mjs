@@ -12,8 +12,8 @@ import { pointProblem } from '@coda-console/protocol/validate';
 import { buildArchiveBodies, buildTodayBody, readTodayRecord } from '../../../plugins/token-board/lib/usage.mjs';
 import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
-import { CURVE_INTERVAL_MS, FIRST_SYNC_DELAY_MS, MIRROR_DEBOUNCE_MS, PRICE_TIMEOUT_MS, SYNC_INTERVAL_MS, activate as start, deactivate } from '../../../plugins/token-board/main.mjs';
-import { PRICE_URL, officialTable, resolvePrice } from '../../../plugins/token-board/lib/prices.mjs';
+import { CURVE_INTERVAL_MS, FIRST_SYNC_DELAY_MS, MIRROR_DEBOUNCE_MS, PRICE_RULES, PRICE_TIMEOUT_MS, SYNC_INTERVAL_MS, activate as start, deactivate } from '../../../plugins/token-board/main.mjs';
+import { PRICE_URL, officialTable, priceTable, resolvePrice } from '../../../plugins/token-board/lib/prices.mjs';
 import { LITELLM } from './litellm.mjs';
 
 // 价目表的 fetch 由测试注入（绝不访问真实网络）：每个假宿主一个，默认是离线。
@@ -201,8 +201,8 @@ function fake({ settings = {}, usage = [], records = [], friends, state, previou
     async curve() { held[CURVE_INTERVAL_MS]?.(); await host.settle(); },
     async friendsChanged() { for (const fn of [...host.watches]) fn({ type: 'MODIFIED', id: 'local', entry: {} }); },
     async debounced() { held[MIRROR_DEBOUNCE_MS]?.(); await host.settle(); },
-    // 页面（资源页里的）对这台状态记录调 set-share。
-    async setShare(on) { const result = await handlers.get('set-share')({ on }, { record: { kind: USAGE_PROTOCOL, id: 'state' } }); await host.settle(); return result; },
+    // 分享只在插件设置里开关：改设置，再让模块跑一轮（还没启动就启动），等它做完。
+    async setShare(on) { await host.change({ 'token-board.share': on === true }); if (booted) await host.sync(); else await host.boot(); return { share: host.state()?.share }; },
     state: () => host.written.find(item => item.key === 'state')?.spec,
     usageRecords: () => host.written.filter(item => item.spec.record === 'usage').map(item => item.spec),
     mirrored: () => host.written.filter(item => item.spec.record === 'mirror').map(item => item.spec),
@@ -353,21 +353,34 @@ test('设置里把分享打开 / 关掉，模块跟着发布 / 撤回；别的�
   assert.equal(host.state().share, false);
 });
 
-test('页面上临时切的分享开关，被设置里的改动盖过', async t => {
+test('0.11.0 之前页面开关存下的选择（prefs.json）在设置下次改动之前仍然算数；设置一改就以设置为准，模块不再写这个选择', async t => {
   const state = mkdir(t);
+  writeFileSync(join(state, 'prefs.json'), JSON.stringify({ share: true }));
   const host = fake({ state, settings: { 'token-board.share': false }, usage: [bucket(startOfBucket(now))] });
   activate(host.coda);
-  const page = host.open();
-  page.tell({ type: 'hello' });
-  await page.waitFor('status');
-  page.tell({ type: 'set-share', on: true });
-  await host.settle();
-  assert.equal(page.last('status').share, true);
-  assert.equal(JSON.parse(readFileSync(join(state, 'prefs.json'), 'utf8')).share, true);
+  await host.boot();
+  assert.equal(host.state().share, true, '升级后照旧开着，不悄悄变');
   await host.change({ 'token-board.share': true });
   await host.settle();
-  assert.equal(page.last('status').share, true);
-  assert.equal(existsSync(join(state, 'prefs.json')) && 'share' in JSON.parse(readFileSync(join(state, 'prefs.json'), 'utf8')), false, '设置里改了，以设置为准，页面存的选择作废');
+  assert.equal(host.state().share, true);
+  assert.equal('share' in JSON.parse(readFileSync(join(state, 'prefs.json'), 'utf8')), false, '设置改了，旧的选择作废');
+  await host.change({ 'token-board.share': false });
+  await host.settle();
+  assert.equal(host.state().share, false);
+  assert.equal('share' in JSON.parse(readFileSync(join(state, 'prefs.json'), 'utf8')), false, '之后只听设置，不再写 prefs');
+});
+
+test('协议没有操作：页面不能开关分享，模块也不注册 set-share', async t => {
+  const manifest = JSON.parse(readFileSync(new URL('../../../plugins/token-board/package.json', import.meta.url), 'utf8'));
+  const protocol = manifest.contributes.protocols[0];
+  assert.deepEqual(protocol.operations, {});
+  assert.deepEqual(Object.keys(protocol.permissions), ['read']);
+  assert.deepEqual(manifest.uses['token-board/usage@1'], ['read']);
+  const host = fake({ state: mkdir(t) }), registered = [], handle = host.coda.handle;
+  host.coda.handle = (kind, operation, fn) => { registered.push(operation); return handle(kind, operation, fn); };
+  activate(host.coda);
+  await host.boot();
+  assert.deepEqual(registered, []);
 });
 
 test('默认开启后，重启仍尊重页面保存的关闭选择；别的设置变了不恢复分享', async t => {
@@ -984,7 +997,7 @@ test('本机曲线每分钟重算一次，只查最近 48 小时的桶；日归�
   assert.equal(host.usageRecords().find(spec => spec.kind === dayKind).body.days[new Date(at).toISOString().slice(0, 10)].claude.reduce((n, row) => n + row.n[0], 0), 50);
 });
 
-test('set-share：开就同步，关就撤回；写进这台的状态；设置里再改以设置为准', async t => {
+test('插件设置里开关分享：开就同步，关就撤回；写进这台的状态', async t => {
   freeze(t);
   const state = mkdir(t), at = startOfBucket(now);
   const host = fake({ state, settings: { 'token-board.share': false }, usage: [bucket(at)] });
@@ -1256,7 +1269,7 @@ test('零直接访问 coda/accord@1：整套发布、榜单、撤回流程只碰
   const dir = new URL('../../../plugins/token-board/', import.meta.url);
   for (const file of ['main.mjs', 'lib/usage.mjs', 'view/app.mjs', 'package.json']) assert.ok(!readFileSync(new URL(file, dir), 'utf8').includes('coda/accord@1'), file);
   const manifest = JSON.parse(readFileSync(new URL('package.json', dir), 'utf8'));
-  assert.deepEqual(manifest.uses, { 'coda/usage@1': ['read'], 'coda/machine@1': ['read'], [USAGE_PROTOCOL]: ['read', 'share'] });
+  assert.deepEqual(manifest.uses, { 'coda/usage@1': ['read'], 'coda/machine@1': ['read'], [USAGE_PROTOCOL]: ['read'] });
   assert.deepEqual(manifest.optionalUses, { [SOCIAL]: ['read', 'publish'], [SAME]: ['read'] });
   assert.equal(manifest.extensionDependencies, undefined);
 });
@@ -1565,10 +1578,10 @@ test('重启后好友插件还没就绪（service_unavailable）：旧镜像和�
 
 const pricesOf = host => host.written.find(item => item.key === 'prices')?.spec;
 const BUILTIN = JSON.parse(readFileSync(new URL('../../../plugins/token-board/lib/prices-builtin.json', import.meta.url), 'utf8'));
-const cacheAt = (state, fetchedAt, table) => writeFileSync(join(state, 'prices.json'), JSON.stringify({ fetchedAt, table }));
+const cacheAt = (state, fetchedAt, table, extra = { rules: PRICE_RULES }) => writeFileSync(join(state, 'prices.json'), JSON.stringify({ ...extra, fetchedAt, table }));
 const named = (at, model) => bucket(at, { model });
 
-test('价目表：启动后拉一次（带 60 秒超时），只留官方厂商，缓存进状态目录；价格记录只含榜单上出现过且查得到价的型号', async t => {
+test('价目表：启动后拉一次（带 60 秒超时），官方价加转售商兜底价缓存进状态目录；价格记录只含榜单上出现过且查得到价的型号', async t => {
   freeze(t);
   const timeout = mock.method(AbortSignal, 'timeout');
   t.after(() => timeout.mock.restore());
@@ -1584,10 +1597,10 @@ test('价目表：启动后拉一次（带 60 秒超时），只留官方厂商�
   assert.ok(host.fetches[0].options.signal instanceof AbortSignal);
   assert.deepEqual(timeout.mock.calls.map(call => call.arguments[0]), [PRICE_TIMEOUT_MS]);
   assert.equal(PRICE_TIMEOUT_MS, 60_000);
-  assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, fetchedAt: now, table: officialTable(LITELLM) });
-  // 键是榜单上的型号名（带日期后缀、前缀的照原样）；查不到价的（转售商独有的、组名、没见过的）不放；每条合协议（fake 的 replace 校验）。
+  assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, attemptedRules: PRICE_RULES, rules: PRICE_RULES, fetchedAt: now, table: priceTable(LITELLM) });
+  // 键是榜单上的型号名（带日期后缀、前缀的照原样）；只有转售商报价的取中位数兜底；查不到价的（组名、没见过的）不放；每条合协议（fake 的 replace 校验）。
   assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now,
-    models: { 'claude-opus-5-5': [4, 20, 0.2, 5], 'gpt-6.2-sol-20261015': [2, 10, 0.1, 2.5], 'xai/grok-4.7': [2, 6, 0.5, 0] } });
+    models: { 'claude-opus-5-5': [4, 20, 0.2, 5], 'deepseek-v4.1-flash': [0.1, 0.2, 0, 0], 'gpt-6.2-sol-20261015': [2, 10, 0.1, 2.5], 'xai/grok-4.7': [2, 6, 0.5, 0] } });
   assert.equal(resolvePrice('xai/grok-4.7', officialTable(LITELLM)).join('/'), '2/6/0.5/0');
 });
 
@@ -1621,7 +1634,7 @@ test('价目表：拉取失败（断网、HTTP 错误、没有可用条目）不
     await host.boot();
     assert.equal(host.fetches.length, 1);
     assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: old, models: { 'claude-opus-5-5': [1, 2, 3, 4] } });
-    assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, fetchedAt: old, table: { 'claude-opus-5-5': [1, 2, 3, 4] } }, '缓存原样留着，记下这次尝试');
+    assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, attemptedRules: PRICE_RULES, rules: PRICE_RULES, fetchedAt: old, table: { 'claude-opus-5-5': [1, 2, 3, 4] } }, '缓存原样留着，记下这次尝试');
     host.litellm = LITELLM;
     mock.timers.tick(23 * 3_600_000);
     await host.sync();
@@ -1632,6 +1645,47 @@ test('价目表：拉取失败（断网、HTTP 错误、没有可用条目）不
     assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now + 24 * 3_600_000, models: { 'claude-opus-5-5': [4, 20, 0.2, 5] } });
     deactivate();
   }
+});
+
+test('价目表：旧规则筛出的缓存（0.10.0 没有转售商兜底价、没写 rules）不到 24 小时也在启动时重拉；拉成功才换成新规则的表', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now), earlier = now - 2 * 3_600_000;
+  cacheAt(state, earlier, officialTable(LITELLM), { attemptedAt: earlier });
+  const host = fake({ state, usage: [named(at, 'deepseek-v4.1-flash')] });
+  host.litellm = LITELLM;
+  activate(host.coda);
+  await host.boot();
+  assert.equal(host.fetches.length, 1, '旧规则的缓存不认上次尝试，重拉');
+  assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now, models: { 'deepseek-v4.1-flash': [0.1, 0.2, 0, 0] } });
+  assert.equal(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')).rules, PRICE_RULES);
+  deactivate();
+});
+
+test('价目表：升级后首次重拉失败，旧规则的缓存照用、原样留着（连同它没有 rules）；按新规则试过之后重启也一天最多拉一次，到期再拉成功才换掉', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now), earlier = now - 2 * 3_600_000;
+  const old = { 'claude-opus-5-5': [1, 2, 3, 4] };
+  cacheAt(state, earlier, old, { attemptedAt: earlier });
+  const first = fake({ state, usage: [named(at, 'claude-opus-5-5'), named(at, 'deepseek-v4.1-flash')] });
+  first.litellm = new Error('offline');
+  activate(first.coda);
+  await first.boot();
+  assert.equal(first.fetches.length, 1, '刚升级：还没按新规则试过，启动即拉');
+  assert.deepEqual(pricesOf(first), { record: 'prices', source: 'litellm', fetchedAt: earlier, models: { 'claude-opus-5-5': [1, 2, 3, 4] } }, '旧表里有价的照样计价');
+  assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, attemptedRules: PRICE_RULES, fetchedAt: earlier, table: old }, '旧表和它的规则版本都没被覆盖，记下按新规则的这次尝试');
+  deactivate();
+  const second = fake({ state, usage: [named(at, 'claude-opus-5-5'), named(at, 'deepseek-v4.1-flash')] });
+  second.litellm = LITELLM;
+  activate(second.coda);
+  await second.boot();
+  assert.equal(second.fetches.length, 0, '按新规则试过，24 小时内重启不再请求');
+  assert.deepEqual(pricesOf(second).models, { 'claude-opus-5-5': [1, 2, 3, 4] });
+  mock.timers.tick(24 * 3_600_000);
+  await second.sync();
+  assert.equal(second.fetches.length, 1, '满 24 小时再拉');
+  assert.deepEqual(pricesOf(second), { record: 'prices', source: 'litellm', fetchedAt: now + 24 * 3_600_000, models: { 'claude-opus-5-5': [4, 20, 0.2, 5], 'deepseek-v4.1-flash': [0.1, 0.2, 0, 0] } });
+  assert.equal(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')).rules, PRICE_RULES);
+  deactivate();
 });
 
 test('价目表：重启后上次尝试的时刻还在：失败过的不到 24 小时不再请求', async t => {
@@ -1663,7 +1717,7 @@ test('价目表：拉不到、本地也没有缓存（含没有状态目录）�
     await host.boot();
     assert.equal(host.fetches.length, 1);
     assert.deepEqual(pricesOf(host), { record: 'prices', source: 'builtin', fetchedAt: null, models: { 'claude-haiku-4-5': BUILTIN['claude-haiku-4-5'] } });
-    if (state) assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now }, '只记下这次尝试，没有缓存');
+    if (state) assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, attemptedRules: PRICE_RULES }, '只记下这次尝试，没有缓存');
     mock.timers.tick(24 * 3_600_000);
     host.litellm = { 'claude-haiku-4-5': { litellm_provider: 'anthropic', input_cost_per_token: 2e-6, output_cost_per_token: 3e-6 } };
     await host.sync();
