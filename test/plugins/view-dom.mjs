@@ -11,6 +11,7 @@ export class FakeNode {
   focus() {}
   click() { this.fire('click'); }
   setPointerCapture() {}
+  getBoundingClientRect() { return { left: 0, top: 0, width: 360, height: 200 }; }
   getContext() { return (this.context ??= new Proxy({}, { get: (ctx, key) => ctx[key] ?? (() => {}) })); }
   toBlob(done, type, quality) { setImmediate(() => done(FakeNode.encode(type, quality))); }
   set innerHTML(_) { throw new Error('innerHTML is not allowed'); }

@@ -7,11 +7,12 @@
 // 移除好友后留在网络里的节点（status.networkRemovals）显示在分节里，用户点「重试」才读、才删，页面不会自己调用。
 // 昵称、头像都由 Accord 公钥推出（WebView 标准库 coda-view://lib/v1/accord.js、avatar.mjs），没有可编辑的名片；
 // 节点名等外来数据一律用 textContent / DOM API 渲染，从不拼 HTML 字符串。
-import { shortAuthor } from 'coda-view://lib/v1/accord.js';
+import { identityTitles, isAuthor, shortAuthor } from 'coda-view://lib/v1/accord.js';
 import { accordStatusSummary, resolveAvatar } from '../lib/avatar.mjs';
-import { checked, parseInvite } from '../lib/friends.mjs';
+import { encodeInvite, parseInvite } from '../lib/friends.mjs';
 import { applyEntry, applyOffline, friendSections, identities, listMembers, memberOf, memberTitles } from '../lib/view-members.mjs';
 import { fill, h, identiconSvg, svg } from './dom.mjs';
+import qrcode from './vendor/qrcode.mjs';
 
 const ACCORD = 'coda/accord@1', LOCAL = { kind: ACCORD, id: 'local' };
 const MACHINE_RECORD = 'friends/machine@1', MACHINE = 'coda/machine@1';
@@ -183,133 +184,165 @@ async function copyKey(author) {
 }
 
 // ---- 添加好友 ----
-const invite = {
-  paste: h('textarea', { placeholder: '粘贴邀请：JSON、coda-friend:// 链接，或多行 control=… / authKey=…', autocomplete: 'off', spellcheck: 'false', oninput: parsePaste }),
-  control: h('input', { type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: 'https://…', oninput: dropHidden }),
-  authKey: h('input', { type: 'password', autocomplete: 'off', spellcheck: 'false', placeholder: '入网码，提交后立即清空', oninput: dropHidden }),
-  linkId: h('input', { type: 'text', autocomplete: 'off', placeholder: '留空自动生成' }),
-  scope: h('input', { type: 'text', autocomplete: 'off', placeholder: '留空用本机空间' }),
-  peerNode: h('input', { type: 'text', autocomplete: 'off', placeholder: '可选', oninput: dropHidden }),
-  message: h('p', { class: 'hint' }),
-  button: h('button', { class: 'btn', type: 'button', onclick: submitInvite }, '接受邀请'),
-  hidden: {},
-};
-// 各字段只在识别出一份邀请之后展开给用户核对：口令只随粘贴的邀请来，空表单手填交不出去。
-const ASK_PASTE = '请粘贴对方给你的完整邀请';
-invite.fields = h('div', { class: 'fields' },
-  h('label', { class: 'field' }, h('span', { class: 'lbl' }, 'control（入网地址）'), invite.control),
-  h('label', { class: 'field' }, h('span', { class: 'lbl' }, 'authKey（入网码）'), invite.authKey),
-  h('label', { class: 'field' }, h('span', { class: 'lbl' }, 'linkId'), invite.linkId),
-  h('label', { class: 'field' }, h('span', { class: 'lbl' }, 'scope'), invite.scope),
-  h('label', { class: 'field' }, h('span', { class: 'lbl' }, 'peerNode'), invite.peerNode));
-invite.fields.hidden = true;
-invite.dialog = makeDialog({ title: '添加好友', close: '关闭', onClose: resetGenerated });
+// 弹层分「邀请对方」「接受邀请」两页，切换时各自的状态保留。邀请码是凭据：生成的只放在 generated.code 里显示，
+// 识别出的放在 accept.parsed 里，都不进 setState、存储或日志；生成的和识别出的都随弹层关闭、换目标电脑清掉，识别出的在交给 accept 时也清掉。
+const invite = { target: null, tab: 'invite', message: h('p', { class: 'hint' }) };
+invite.dialog = makeDialog({ title: '添加好友', close: '关闭', onClose: resetInvite });
+const TABS = [['invite', '邀请对方'], ['accept', '接受邀请']];
+const tabButtons = TABS.map(([id, label]) => h('button', { type: 'button', role: 'tab', onclick: () => showTab(id) }, label));
+const panes = { invite: h('section', { class: 'pane' }), accept: h('section', { class: 'pane' }) };
+function showTab(id) {
+  invite.tab = id;
+  TABS.forEach(([name], i) => {
+    tabButtons[i].className = name === id ? 'on' : '';
+    tabButtons[i].setAttribute('aria-selected', String(name === id));
+    panes[name].hidden = name !== id;
+  });
+}
 // 接受邀请和随后的互认都发给打开它的那一节的电脑。
 function openInvite(m) {
-  if (invite.target !== m) say(invite.message, '');
+  if (invite.target !== m) { say(invite.message, ''); resetInvite(); }
   invite.target = m;
   invite.dialog.heading.textContent = multi ? `添加好友 · ${m.name}` : '添加好友';
   showDialog(invite.dialog);
 }
-// 上半「邀请对方」：说明、主按钮、结果区各有固定的位置，状态变化只换内容；下半「接受对方的邀请」不受它影响。
-// 生成的邀请是凭据：只放在 generated.text 里显示这一次，不进 setState、存储或日志，关掉弹层就清掉。
-const generated = { state: 'idle', text: '', error: '', copied: false, copyError: '', token: 0, timer: 0 };
-const generate = {
-  button: h('button', { class: 'btn', type: 'button', onclick: generateInvite }, '生成邀请'),
-  result: h('div', { class: 'result', role: 'status', 'aria-live': 'polite' }),
-};
+const inviterTitle = author => memberTitles(members).get(author) ?? identityTitles([author]).get(author);
+// 头像加名字（几何纹头像由公钥推出；没有公钥的旧邀请写「对方」）。
+const personView = (author, name, ...more) => h('div', { class: 'person' }, avatar(resolveAvatar({ author, name }), 'lg'), h('div', { class: 'person-info' }, h('div', { class: 'nm' }, name), ...more));
+
+// 「邀请对方」：生成 coda.inviteFriend 的邀请，编成一行邀请码，配二维码。
+const generated = { state: 'idle', code: '', author: null, error: '', copied: false, copyError: '', token: 0, timer: 0 };
+const generate = { button: h('button', { class: 'btn', type: 'button', onclick: generateInvite }, '生成邀请码'), view: h('div', { class: 'stack', role: 'status', 'aria-live': 'polite' }) };
 const canInvite = () => typeof coda.inviteFriend === 'function';
+const VALID = '24 小时内有效，只能用一次';
+function qrSvg(text) {
+  const qr = qrcode(0, 'M');
+  qr.addData(text);
+  qr.make();
+  const count = qr.getModuleCount(), edge = count + 8;
+  let path = '';
+  for (let r = 0; r < count; r++) for (let c = 0; c < count; c++) if (qr.isDark(r, c)) path += `M${c} ${r}h1v1h-1z`;
+  return svg('svg', { viewBox: `-4 -4 ${edge} ${edge}`, 'shape-rendering': 'crispEdges', role: 'img', 'aria-label': '邀请二维码' },
+    svg('rect', { x: -4, y: -4, width: edge, height: edge, fill: '#fff' }), svg('path', { d: path, fill: '#000' }));
+}
 function drawGenerated() {
   const s = canInvite() ? generated.state : 'na';
   generate.button.disabled = s === 'busy' || s === 'na';
-  generate.button.textContent = s === 'done' ? '再生成一个' : s === 'fail' ? '重试' : '生成邀请';
+  generate.button.textContent = s === 'fail' ? '重试' : '生成邀请码';
   if (s === 'done') {
-    const copy = h('button', { class: 'btn quiet small', type: 'button', onclick: copyInvite }, generated.copied ? '已复制' : '复制');
-    return fill(generate.result, h('pre', { class: 'res-box code', 'aria-label': '好友邀请' }, generated.text),
-      h('div', { class: 'copyrow' }, copy, generated.copyError ? h('span', { class: 'error' }, generated.copyError) : h('span', { class: 'secondary' }, '24 小时内有效，只能用一次')));
+    const { code, author } = generated;
+    return fill(generate.view,
+      personView(author, author ? inviterTitle(author) : '我', h('div', { class: 'secondary' }, '邀请你成为好友')),
+      h('div', { class: 'qr', 'aria-hidden': 'false' }, qrSvg(code)),
+      h('div', { class: 'code-line mono selectable', 'aria-label': '好友邀请码' }, h('span', { class: 'truncate' }, code)),
+      h('div', { class: 'line' },
+        h('button', { class: 'btn', type: 'button', onclick: copyInvite }, generated.copied ? '已复制' : '复制邀请码'),
+        h('button', { class: 'btn quiet', type: 'button', onclick: generateInvite }, '换一个')),
+      generated.copyError ? h('p', { class: 'error' }, generated.copyError) : h('p', { class: 'hint center' }, VALID));
   }
-  const text = { busy: '正在生成…', fail: generated.error, na: '请在 Coda 客户端里打开好友页来生成邀请' }[s];
-  fill(generate.result, h('div', { class: s === 'fail' ? 'res-box err' : 'res-box' }, text));
+  const text = { idle: '生成一个邀请码，发给对方或让对方扫码', busy: '正在生成…', fail: generated.error, na: '请在 Coda 客户端里打开好友页来生成邀请' }[s];
+  fill(generate.view, h('p', { class: s === 'fail' ? 'error center' : 'hint center' }, text), generate.button, s === 'idle' ? h('p', { class: 'hint center' }, VALID) : null);
 }
 async function generateInvite() {
   if (generated.state === 'busy' || !canInvite()) return;
   const mine = ++generated.token, target = invite.target;
-  Object.assign(generated, { state: 'busy', text: '', error: '', copied: false, copyError: '' });
+  Object.assign(generated, { state: 'busy', code: '', author: null, error: '', copied: false, copyError: '' });
   drawGenerated();
   let outcome;
-  try { outcome = { state: 'done', text: (await coda.inviteFriend({ machine: target.id })).text }; }
+  try {
+    const { text, expires } = await coda.inviteFriend({ machine: target.id });
+    const { control, authKey, scope, peerNode, bindingToken } = JSON.parse(text);
+    outcome = { state: 'done', author: target.author, code: encodeInvite({ control, authKey, peerNode, bindingToken, scope, author: target.author ?? undefined, expires }) };
   // 在确认框里取消：回到空闲，不显示错误。
-  catch (e) { outcome = e?.code === 'canceled' ? { state: 'idle' } : { state: 'fail', error: e?.message ?? String(e) }; }
+  } catch (e) { outcome = e?.code === 'canceled' ? { state: 'idle' } : { state: 'fail', error: e?.message ?? String(e) }; }
   if (mine !== generated.token) return;
   Object.assign(generated, outcome);
   drawGenerated();
 }
 async function copyInvite() {
   clearTimeout(generated.timer);
-  try { await coda.copy(generated.text); Object.assign(generated, { copied: true, copyError: '' }); }
+  try { await coda.copy(generated.code); Object.assign(generated, { copied: true, copyError: '' }); }
   catch (e) { Object.assign(generated, { copied: false, copyError: `复制失败：${e.message}` }); }
   drawGenerated();
   generated.timer = setTimeout(() => { generated.copied = false; drawGenerated(); }, 1500);
 }
 function resetGenerated() {
   clearTimeout(generated.timer);
-  Object.assign(generated, { state: 'idle', text: '', error: '', copied: false, copyError: '', token: generated.token + 1 });
+  Object.assign(generated, { state: 'idle', code: '', author: null, error: '', copied: false, copyError: '', token: generated.token + 1 });
   drawGenerated();
 }
-drawGenerated();
-invite.dialog.body.append(
-  h('section', { class: 'blk' }, h('h4', { class: 'sec' }, '邀请对方'),
-    h('p', { class: 'hint' }, '生成一段邀请发给对方，对方在他的好友页粘贴'),
-    h('div', { class: 'line' }, generate.button), generate.result),
-  h('section', { class: 'blk' }, h('h4', { class: 'sec' }, '接受对方的邀请'), h('div', { class: 'stack' },
-    h('p', { class: 'hint' }, ASK_PASTE), invite.paste, invite.fields,
-    h('div', { class: 'line' }, invite.button), invite.message)));
-// hostname、peerPort、bindingToken（一次性口令）只随识别出的那份邀请，不进输入框：手改入网地址或入网码就是另一份邀请了，
-// 连粘贴区的原文一起丢掉，免得再从原文里解析出旧邀请；口令只交给邀请指定的那台，改 peerNode 同理；改 linkId、scope 不算。
-function dropHidden() { invite.hidden = {}; invite.paste.value = ''; }
-// 粘贴区没有识别出邀请（清空了或识别不了）：上次识别出的字段不再属于它，清掉并收起。
-function closeFields() {
-  for (const name of ['control', 'authKey', 'linkId', 'scope', 'peerNode']) invite[name].value = '';
-  invite.fields.hidden = true;
+
+// 生成侧和接受侧一起清。接受进行中（凭据已交出）不动，等它自己走完。
+function resetInvite() {
+  resetGenerated();
+  if (accept.state === 'busy') return;
+  accept.input.value = '';
+  Object.assign(accept, { state: 'empty', parsed: null, card: null });
+  drawAccept();
+}
+
+// 「接受邀请」：粘贴或扫码得到邀请码，识别后只给人看「谁邀请你、还有多久过期」，点「接受」才发请求。
+// state：empty 等邀请码，found 已识别，busy 正在接受，done 接受完成（互认没成时 card.kind 是 error）。
+const accept = { state: 'empty', parsed: null, card: null };
+accept.input = h('textarea', { placeholder: '粘贴对方发来的邀请码', autocomplete: 'off', spellcheck: 'false', oninput: parsePaste });
+const pickButtons = [h('button', { class: 'btn quiet', type: 'button', onclick: () => readCode(() => coda.paste()) }, '粘贴'),
+  typeof coda.scanCode === 'function' ? h('button', { class: 'btn quiet', type: 'button', onclick: () => readCode(() => coda.scanCode()) }, '扫码') : null].filter(Boolean);
+accept.pick = h('div', { class: 'line' }, ...pickButtons);
+accept.cardBox = h('div', { class: 'found' });
+accept.button = h('button', { class: 'btn', type: 'button', onclick: submitInvite }, '接受');
+accept.again = h('button', { class: 'link', type: 'button', onclick: resetAccept }, '换一个邀请码');
+const left = ms => (ms <= 3_600_000 ? `${Math.max(1, Math.ceil(ms / 60_000))} 分钟` : `${Math.ceil(ms / 3_600_000)} 小时`);
+const EXPIRED = '这个邀请码已经过期，请对方重新生成';
+function drawAccept() {
+  const { state, card } = accept, empty = state === 'empty';
+  accept.input.hidden = accept.pick.hidden = !empty;
+  accept.button.hidden = !(state === 'found' || state === 'busy');
+  // 接受进行中（点「接受」到互认结束）输入框、粘贴、扫码、接受都不能动。
+  for (const control of [accept.input, accept.button, ...pickButtons]) control.disabled = state === 'busy';
+  accept.again.hidden = empty || state === 'busy';
+  accept.again.textContent = state === 'done' ? '再加一位' : '换一个邀请码';
+  accept.cardBox.hidden = !card;
+  if (!card) return;
+  const line = card.kind ? h('div', { class: card.kind }, card.text)
+    : h('div', { class: 'secondary' }, `邀请你成为好友${card.expires ? ` · 还有 ${left(card.expires - Date.now())}过期` : ''}`);
+  fill(accept.cardBox, personView(card.inviter, card.inviter ? inviterTitle(card.inviter) : '对方', line));
+}
+// 读到的文字放进输入框并识别；在扫码页取消不算错误；接受进行中或弹层已关时回来的结果直接丢掉。
+async function readCode(read) {
+  const got = await Promise.resolve().then(read).then(text => ({ text }), error => ({ error }));
+  if (accept.state === 'busy' || openDialog !== invite.dialog) return;
+  if (got.error) { if (got.error?.code === 'canceled') return; return say(invite.message, `读取失败：${got.error?.message ?? got.error}`, 'error'); }
+  const { text } = got;
+  accept.input.value = typeof text === 'string' ? text : text?.text ?? '';
+  parsePaste();
 }
 function parsePaste() {
-  invite.hidden = {};
-  const text = invite.paste.value;
-  if (!text.trim()) { closeFields(); return say(invite.message, '', 'hint'); }
-  try {
-    const found = parseInvite(text);
-    for (const name of ['control', 'authKey', 'scope', 'peerNode']) if (found[name]) invite[name].value = found[name];
-    if (found.linkId && !/^f-[0-9a-f]{8}$/.test(found.linkId)) invite.linkId.value = found.linkId;
-    invite.hidden = { hostname: found.hostname ?? '', peerPort: found.peerPort, bindingToken: found.bindingToken };
-    invite.fields.hidden = false;
-    say(invite.message, '已识别邀请，核对后点「接受邀请」', 'ok');
-  } catch (e) {
-    // 提交时报的是这份的解析错误。
-    closeFields();
-    say(invite.message, e.message, 'error');
+  Object.assign(accept, { state: 'empty', parsed: null, card: null });
+  const text = accept.input.value;
+  say(invite.message, '');
+  if (text.trim()) {
+    try {
+      const { inviter, expires, ...input } = parseInvite(text);
+      if (expires <= Date.now()) throw new Error(EXPIRED);
+      Object.assign(accept, { state: 'found', parsed: input, card: { inviter: isAuthor(inviter) ? inviter : null, expires } });
+    } catch (e) { say(invite.message, e.message, 'error'); }
   }
+  drawAccept();
 }
-function clearInvite() {
-  invite.paste.value = '';
-  closeFields();
-  invite.hidden = {};
+function resetAccept() {
+  accept.input.value = '';
+  parsePaste();
 }
 async function submitInvite() {
-  let input;
-  try {
-    input = checked({ control: invite.control.value, authKey: invite.authKey.value, linkId: invite.linkId.value, scope: invite.scope.value,
-      peerNode: invite.peerNode.value, hostname: invite.hidden.hostname, peerPort: invite.hidden.peerPort, bindingToken: invite.hidden.bindingToken });
-  } catch (e) {
-    // 什么也没粘贴、字段也没展开：请对方的完整邀请。当前粘贴识别成功了（口令只在这时记着）、或没有粘贴，就以字段为准，校验不过只报错；
-    // 粘贴了却还没识别成功，才按粘贴原文再解析一次，成不了就报它的错。
-    if (invite.fields.hidden && !invite.paste.value.trim()) return say(invite.message, ASK_PASTE, 'error');
-    if (invite.hidden.bindingToken || !invite.paste.value.trim()) return say(invite.message, e.message, 'error');
-    try { input = parseInvite(invite.paste.value); } catch (pasted) { return say(invite.message, pasted.message, 'error'); }
-  }
-  // 入网码和一次性口令是凭据：取出后立刻清空所有输入框和记着的口令，不写进任何存储或日志。
-  clearInvite();
+  let input = accept.parsed;
+  if (!input) return;
+  // 入网码和一次性口令是凭据：取出后立刻清空输入框和记着的邀请，不写进任何存储或日志。
+  accept.parsed = null;
+  accept.input.value = '';
+  if (accept.card.expires <= Date.now()) { resetAccept(); return say(invite.message, EXPIRED, 'error'); }
   const target = invite.target, opts = via(target), show = (text, kind) => { if (invite.target === target) say(invite.message, text, kind); };
-  invite.button.disabled = true;
+  accept.state = 'busy';
+  drawAccept();
   show('正在接受邀请，加入对方的通道…', 'progress');
   const peerNode = input.peerNode;
   let node;
@@ -320,15 +353,49 @@ async function submitInvite() {
     ({ node } = await pending);
   } catch (e) {
     input = null;
-    invite.button.disabled = false;
+    Object.assign(accept, { state: 'empty', card: null });
+    drawAccept();
     return show(`接受邀请失败：${e.message}。入网码和口令已清空，请重新粘贴邀请再试`, 'error');
   }
   show('已加入通道，正在与对方互认…', 'progress');
   try {
-    await coda.call(LOCAL, 'handshake', { node, ...(peerNode ? { peerNode } : {}) }, opts);
-    show('好友已添加并完成互认', 'ok');
-  } catch (e) { show(`已加入通道，但互认暂未完成（${e.message}）。可稍后在好友详情里点「重新互认」重试`, 'error'); }
-  invite.button.disabled = false;
+    const { author } = await coda.call(LOCAL, 'handshake', { node, ...(peerNode ? { peerNode } : {}) }, opts) ?? {};
+    const { card } = accept, coded = card.inviter;
+    // 按互认出的真实身份显示；和邀请码里写的不是同一个人时写明，不说成码里那个人成了好友。
+    if (isAuthor(author)) card.inviter = author;
+    if (isAuthor(author) && coded && coded !== author) {
+      const titles = identityTitles([coded, author]);
+      Object.assign(card, { kind: 'error', text: `互认出的身份是 ${titles.get(author)}，和邀请码里写的 ${titles.get(coded)} 不一样` });
+    } else Object.assign(card, { kind: 'ok', text: '已成为好友' });
+    show('', 'hint');
+  } catch (e) {
+    accept.card.kind = 'error';
+    accept.card.text = '已加入通道，但互认暂未完成';
+    show(`互认暂未完成（${e.message}）。可稍后在好友详情里点「重新互认」重试`, 'error');
+  }
+  accept.state = 'done';
+  drawAccept();
+}
+
+drawGenerated();
+drawAccept();
+panes.invite.append(generate.view);
+panes.accept.append(accept.input, accept.pick, accept.cardBox, accept.button, accept.again, invite.message);
+showTab('invite');
+invite.dialog.body.append(h('div', { class: 'segs', role: 'tablist' }, ...tabButtons), panes.invite, panes.accept);
+
+// 带 { add: true } 打开好友页（或页面开着时又被这样打开）：等页面第一次画完，自动弹出第一节那台电脑的添加弹层；tab 为 accept 停在「接受邀请」。
+let pendingAdd = null;
+function requestAdd(args) {
+  if (args?.add !== true) return;
+  pendingAdd = { tab: args.tab === 'accept' ? 'accept' : 'invite' };
+  flushAdd();
+}
+function flushAdd() {
+  if (!pendingAdd || !firstRead || !drawn.length) return;
+  showTab(pendingAdd.tab);
+  pendingAdd = null;
+  openInvite(drawn[0].member);
 }
 
 // ---- 好友详情：重新互认、移除都发给这一行所在的电脑 ----
@@ -1023,10 +1090,13 @@ function draw() {
   if (state.detail) { if (detailRow()) drawDetail(); else closeDialog(); }
   drawPicker();
   if (netView) drawNet();
+  flushAdd();
 }
 
 picker.dialog.scrim.hidden = true;
 root.replaceChildren(page, detail.dialog.scrim, invite.dialog.scrim, picker.dialog.scrim, net.dialog.scrim);
 
 coda.header({ text: '好友' }).catch(() => {});
+requestAdd(coda.args);
+coda.on('context', ({ args }) => requestAdd(args));
 start();

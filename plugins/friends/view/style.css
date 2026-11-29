@@ -37,10 +37,6 @@ button:disabled { opacity: .5; cursor: default; }
 .stack { display: flex; flex-direction: column; gap: 12px; }
 .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .actions.split { padding-top: 12px; border-top: 1px solid var(--line); }
-.field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
-.lbl { display: block; color: var(--fg2); font-size: .88em; font-weight: 600; }
-.fields { display: flex; flex-wrap: wrap; gap: 10px; }
-.fields > .field { flex: 1 1 140px; }
 input, textarea { width: 100%; min-width: 0; padding: 8px 10px; border-radius: var(--coda-radius, 9px); border: 1px solid var(--line); background: var(--bg); outline: none; }
 input:focus, textarea:focus { border-color: var(--accent); }
 textarea { min-height: 84px; resize: vertical; }
@@ -145,15 +141,24 @@ details[open] > summary { margin-bottom: 10px; }
 .key-full { overflow-wrap: anywhere; word-break: break-all; }
 .warn-box { margin: 0 0 8px; padding: 9px 11px; border-radius: 11px; background: color-mix(in srgb, var(--red) 11%, transparent); color: var(--red); font-size: .92em; }
 
-/* 添加好友：「邀请对方」与「接受对方的邀请」各一块，结果区高度固定，状态变化只换里面的内容 */
-.blk { display: flex; flex-direction: column; gap: 10px; }
-.blk + .blk { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line); }
-.blk .sec { margin: 0; }
-.result { height: 208px; display: flex; flex-direction: column; gap: 8px; }
-.res-box { flex: 1 1 auto; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 12px; text-align: center; border: 1px dashed var(--line); border-radius: 12px; color: var(--fg2); font-size: .92em; overflow: auto; }
-.res-box.code { display: block; text-align: left; border: 1px solid var(--line); background: var(--card); color: var(--fg); margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: .86em; line-height: 1.5; -webkit-user-select: text; user-select: text; }
-.res-box.err { color: var(--red); border-color: color-mix(in srgb, var(--red) 40%, transparent); }
-.copyrow { flex: none; display: flex; align-items: center; gap: 10px; min-height: 28px; }
+/* 添加好友：分段「邀请对方 / 接受邀请」，邀请页是头像、二维码、一行邀请码，接受页是输入框和识别出的邀请人 */
+.segs { display: flex; padding: 2px; margin-bottom: 14px; border-radius: 10px; background: var(--fill); }
+.segs button { flex: 1; padding: 5px 0; border: 0; border-radius: 8px; background: none; font-weight: 500; }
+.segs button.on { background: var(--bg); box-shadow: 0 1px 3px rgba(0, 0, 0, .14); font-weight: 650; }
+.pane { display: flex; flex-direction: column; gap: 14px; }
+.person { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.person > .av { width: 40px; height: 40px; border-radius: 50%; }
+.person-info { min-width: 0; }
+.nm { font-weight: 650; overflow-wrap: anywhere; }
+.qr { align-self: center; padding: 10px; border-radius: 16px; background: #fff; box-shadow: 0 0 0 1px var(--line); }
+.qr svg { display: block; width: 216px; height: 216px; }
+.code-line { display: flex; padding: 9px 12px; border-radius: 10px; background: var(--card); color: var(--fg2); }
+.code-line > span { flex: 1; }
+.center { text-align: center; }
+.found { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 16px; border-radius: 14px; background: var(--card); text-align: center; }
+.found .person { flex-direction: column; }
+.found .person > .av { width: 56px; height: 56px; }
+.link { align-self: center; padding: 4px; border: 0; background: none; color: var(--accent); }
 
 /* 好友详情里的「共享」 */
 .share { padding-top: 12px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 16px; }

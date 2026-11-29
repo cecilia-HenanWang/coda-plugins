@@ -47,14 +47,62 @@ function fromLines(text) {
   return found;
 }
 
+// ---- 邀请码：coda-friend-v1:<base64url 的紧凑 JSON> ----
+
+const CODE_PREFIX = 'coda-friend-v1:';
+const OFFICIAL_CONTROL = 'https://controlplane.tailscale.com';
+
+/** 与客户端 FriendInvitation 一致：control 去掉首尾空白和末尾斜杠，空的或 login.tailscale.com 写成官方控制面；scope 是 `coda-tailnet/` 加它。 */
+export function scopeOf(control) {
+  let value = String(control ?? '').trim().replace(/\/+$/, '');
+  if (!value || value === 'https://login.tailscale.com') value = OFFICIAL_CONTROL;
+  return `coda-tailnet/${value}`;
+}
+
+const toBase64Url = text => btoa(String.fromCharCode(...new TextEncoder().encode(text))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+function fromBase64Url(body) {
+  if (!/^[A-Za-z0-9_-]+$/.test(body)) fail('邀请码不是合法的 base64url，请对方重新发一次完整的邀请码');
+  let json;
+  try {
+    const binary = atob(body.replace(/-/g, '+').replace(/_/g, '/'));
+    json = new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(binary, c => c.charCodeAt(0)));
+  } catch { fail('邀请码不是合法的 base64url，请对方重新发一次完整的邀请码'); }
+  let object;
+  try { object = JSON.parse(json); } catch { fail('邀请码里的内容不是合法的 JSON，请对方重新生成'); }
+  if (!object || typeof object !== 'object' || Array.isArray(object)) fail('邀请码里的内容须是对象，请对方重新生成');
+  return object;
+}
+
+/**
+ * 编成一行邀请码：`coda-friend-v1:` 加紧凑 JSON 的 base64url（无填充）。键：c control、k authKey、n peerNode、t bindingToken、
+ * a 邀请人公钥、e 过期时刻（Unix 毫秒）；scope 等于从 control 推出的值时不写，不等时写 s。
+ */
+export function encodeInvite({ control, authKey, peerNode, bindingToken, scope, author, expires }) {
+  const payload = { c: control, k: authKey, n: peerNode, t: bindingToken };
+  if (scope && scope !== scopeOf(control)) payload.s = scope;
+  if (author) payload.a = author;
+  if (expires !== undefined) payload.e = expires;
+  return CODE_PREFIX + toBase64Url(JSON.stringify(payload));
+}
+
+function fromCode(text) {
+  const { c, k, n, t, s, a, e } = fromBase64Url(text.slice(CODE_PREFIX.length));
+  for (const [key, value] of Object.entries({ c, k, n, t, s, a })) if (value !== undefined && typeof value !== 'string') fail(`邀请码里的 ${key} 须是文本，请对方重新生成`);
+  if (e !== undefined && !Number.isFinite(e)) fail('邀请码里的过期时刻不对，请对方重新生成');
+  const invite = checked({ control: c, authKey: k, peerNode: n, bindingToken: t, scope: s ?? scopeOf(c) });
+  return { ...invite, ...(a ? { inviter: a } : {}), ...(e !== undefined ? { expires: e } : {}) };
+}
+
 /**
  * 把粘贴的邀请解析成 accept 的入参：`{ linkId, control, authKey, bindingToken, peerNode, scope?, hostname?, peerPort? }`。
- * 接受 JSON 对象、coda-friend:// 或带查询串的链接、多行 key=value；错误抛出清晰的中文提示。
+ * 接受 `coda-friend-v1:` 邀请码（另带 `inviter` 公钥与 `expires` 过期时刻，只给页面显示、不交给 accept）、JSON 对象、coda-friend:// 或带查询串的链接、多行 key=value；错误抛出清晰的中文提示。
  */
 export function parseInvite(raw) {
   if (typeof raw !== 'string' || !raw.trim()) fail('请先粘贴邀请内容');
   const text = raw.trim();
   if (text.includes('\0')) fail('邀请内容含有不合法的字符');
+  if (text.startsWith(CODE_PREFIX)) return fromCode(text);
+  if (/^coda-friend-v\d+:/i.test(text)) fail('不认识这个版本的邀请码，请对方重新生成或升级后再试');
   let found;
   if (/^[{[]/.test(text)) {
     let object;
