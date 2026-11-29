@@ -1,3 +1,5 @@
+# B4.md
+
 # B4 记忆插件独立评审修复
 
 本机 B4 工作树分支为 `agent/1a9b3ddc-0a44-4b65-ae17-2dd62b0ad0dd`，起点与需求分支 `dickda/req-7f4532b0-1a04-4186-a682-c12bbf1c220c` 同为 `a8d5c61afa3b1b6e903ca693a8254402237231b1`。`git merge-base --is-ancestor cab37367ad19059c83fd94176ff0cced158598cc HEAD` 退出 0。

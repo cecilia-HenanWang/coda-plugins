@@ -1,3 +1,5 @@
+# A6.md
+
 # A6 · 盲测前把已装插件跟到 b017ded 并复跑核对
 
 - 角色：architect / standard（antigravity · claude-opus-5-5 · high）
