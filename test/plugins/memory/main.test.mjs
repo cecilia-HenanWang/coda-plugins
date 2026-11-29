@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import fsp from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { encodeLog } from '../../../plugins/memory/lib/optmem.mjs';
+import { memoryRel } from '../../../plugins/memory/lib/queue.mjs';
 import { activate, deactivate } from '../../../plugins/memory/main.mjs';
 import manifest from '../../../plugins/memory/package.json' with { type: 'json' };
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
@@ -21,6 +23,15 @@ const ready = (path, id = '项目') => ({ path, project: { id }, state: 'ready' 
 const expectedRecord = (name, projects) => [{ key: 'local', spec: { name, status: '就绪', projects }, status: { ready: true } }];
 const inputs = { wake: {}, note: { text: '一条记忆' }, nap: { block: '0-1', summary: '两条摘要' },
   recall: { pattern: '记忆' }, zoom: { block: '0-1' }, forget: { block: '0-1' } };
+// 记忆目录设置现在只指向旧版仓内记忆，项目第一次调用时导入：在目录里放一条旧记忆，清掉项目级记忆后再 wake，读到哪条就是哪个目录生效。
+const seedLegacy = (h, dir, text) => {
+  mkdirSync(join(h.repo, dir), { recursive: true });
+  writeFileSync(join(h.repo, dir, 'LOG.txt'), encodeLog(0, '2026-11-29', text));
+};
+const wakeAfterReset = async h => {
+  rmSync(join(h.state, 'projects'), { recursive: true, force: true });
+  return (await h.call('wake')).text;
+};
 const instructions = fileURLToPath(new URL('../../../plugins/memory/scripts/instructions.mjs', import.meta.url));
 
 // 复用仓库的假宿主校验清单中的记录、输入与结果。只补本插件所用的调用方上下文及工作区查询。
@@ -147,18 +158,24 @@ test('真实 Git worktree 内走通六工具并校验严格结果，回到主检
   assert.equal((await h.call('wake')).text, second.nap.text);
   const forgotten = await h.call('forget', { block: '0-1' });
   assert.deepEqual(forgotten, { forgotten: 1, from: '0-1', nap: second.nap });
-  assert.equal(existsSync(join(worktree, '.memory', 'LOG.txt')), true);
+  // 记忆在插件状态目录里：两个检出目录里都不产生 .memory/。
+  assert.equal(existsSync(join(h.state, memoryRel('项目'), 'LOG.txt')), true);
+  assert.equal(existsSync(join(worktree, '.memory')), false);
   assert.equal(existsSync(join(h.repo, '.memory')), false);
 
   for (const [op, input, code] of [
     ['recall', { pattern: '(' }, 'invalid_argument'], ['zoom', { block: '8-9' }, 'out_of_range'],
     ['nap', { block: '0-3', summary: '超前' }, 'wrong_block'], ['forget', { block: '0-1' }, 'not_found'],
   ]) await assert.rejects(h.call(op, input), { code });
-  writeFileSync(join(worktree, '.memory', 'config'), 'ENTRY_CHARS=561');
+  const config = join(h.state, memoryRel('项目'), 'config');
+  writeFileSync(config, 'ENTRY_CHARS=561');
   await assert.rejects(h.call('wake'), { code: 'config_invalid', message: /config/ });
+  rmSync(config);
+  // 回到主检出：同一个项目 ID，读写的是同一份记忆。
   h.workspaces.set(caller.parent.id, ready(h.repo));
-  assert.equal((await h.call('wake')).total, 0);
-  assert.equal((await h.call('note', { text: '只在主检出' })).id, 0);
+  assert.equal((await h.call('wake')).total, 2);
+  assert.equal((await h.call('note', { text: '主检出接着写' })).id, 2);
+  assert.equal(existsSync(join(h.repo, '.memory')), false);
   assert.equal(h.coda.replace.mock.callCount(), 2);
   assert.deepEqual(h.coda.replace.mock.calls.at(-1).arguments[1], expectedRecord('测试机', 1));
   assert.ok(h.coda.query.mock.calls.every(call => call.arguments[0].id === caller.parent.id && call.arguments[1] === 'workspace'));
@@ -186,7 +203,7 @@ test('宿主按 wake 清单的必填字段传回完整 next 即可读到末页',
   await h.start();
   await h.call('note', { text: '第一页' });
   await h.call('note', { text: '第二页' });
-  writeFileSync(join(h.repo, '.memory', 'config'), 'PART_LINES=1');
+  writeFileSync(join(h.state, memoryRel('项目'), 'config'), 'PART_LINES=1');
   const first = await h.call('wake');
   assert.match(first.next.digest, /^[0-9a-f]{16}$/);
   const operation = manifest.contributes.protocols[0].operations.wake;
@@ -243,6 +260,7 @@ test('登记失败按上限退避，恢复后重置间隔；deactivate 取消重
 
 test('机器设置原子换名后才生效，失败保留文件与工具旧值，恢复后可继续保存', async t => {
   const h = fixture(t, { 'memory.memoryDir': '旧目录', 'memory.enabled': true, 'memory.wakeLines': 8 });
+  for (const dir of ['旧目录', '新目录', '失败目录', '过渡目录', '最后目录']) seedLegacy(h, dir, dir);
   await h.start();
   const file = join(h.state, 'machine-settings.json');
   const disk = () => JSON.parse(readFileSync(file, 'utf8'));
@@ -268,28 +286,29 @@ test('机器设置原子换名后才生效，失败保留文件与工具旧值�
     assert.notEqual(temp, file);
     assert.deepEqual(JSON.parse(readFileSync(temp, 'utf8')), { memoryDir: '新目录' });
     assert.deepEqual(disk(), { memoryDir: '旧目录' });
-    assert.match((await h.call('wake')).text, /旧目录\//);
+    assert.match(await wakeAfterReset(h), / 旧目录$/);
   } finally { resume.resolve(); }
   await saved;
   assert.deepEqual(disk(), { memoryDir: '新目录' });
-  assert.match((await h.call('wake')).text, /新目录\//);
+  assert.match(await wakeAfterReset(h), / 新目录$/);
 
   const errors = t.mock.method(console, 'error', () => {});
   failSave = true;
   await h.change({ 'memory.memoryDir': '失败目录' });
-  assert.deepEqual(readdirSync(h.state), ['machine-settings.json']);
+  assert.deepEqual(readdirSync(h.state).filter(name => name !== 'projects'), ['machine-settings.json']); // 没有留下临时文件
   assert.deepEqual(disk(), { memoryDir: '新目录' });
   assert.match(errors.mock.calls[0].arguments[0], /保存机器层设置失败/);
-  assert.match((await h.call('wake')).text, /新目录\//);
+  assert.match(await wakeAfterReset(h), / 新目录$/);
   failSave = false;
   await Promise.all([h.change({ 'memory.memoryDir': '过渡目录' }), h.change({ 'memory.memoryDir': '最后目录' })]);
   assert.deepEqual(disk(), { memoryDir: '最后目录' });
-  assert.match((await h.call('wake')).text, /最后目录\//);
+  assert.match(await wakeAfterReset(h), / 最后目录$/);
   assert.equal(h.coda.replace.mock.callCount(), 2);
 });
 
 test('启动保存失败沿用上次落盘的目录，设置通知早于初始快照时采用通知', async t => {
   const h = fixture(t, { 'memory.memoryDir': '未落盘' });
+  for (const dir of ['上次生效', '通知值']) seedLegacy(h, dir, dir);
   mkdirSync(h.state);
   const file = join(h.state, 'machine-settings.json');
   writeFileSync(file, '{"memoryDir":"上次生效"}');
@@ -297,7 +316,7 @@ test('启动保存失败沿用上次落盘的目录，设置通知早于初始�
   const rename = t.mock.method(fsp, 'rename', async () => { throw new Error('替换失败'); });
   syncBuiltinESMExports();
   try { await h.start(); } finally { rename.mock.restore(); syncBuiltinESMExports(); }
-  assert.match((await h.call('wake')).text, /上次生效\//);
+  assert.match(await wakeAfterReset(h), / 上次生效$/);
   assert.deepEqual(JSON.parse(readFileSync(file)), { memoryDir: '上次生效' });
   await deactivate();
 
@@ -309,23 +328,25 @@ test('启动保存失败沿用上次落盘的目录，设置通知早于初始�
   snapshot.resolve({ 'memory.memoryDir': '迟到的快照' });
   await starting;
   assert.deepEqual(JSON.parse(readFileSync(file)), { memoryDir: '通知值' });
-  assert.match((await h.call('wake')).text, /通知值\//);
+  assert.match(await wakeAfterReset(h), / 通知值$/);
 });
 
-test('机器目录改写为 notes/memory/ 后，wake 读回已有记忆，开场指令显示同一目录', async t => {
+test('机器目录改写为 notes/memory/ 后，旧仓内记忆仍从该目录导入，仓库里不产生文件，开场指令不再提目录', async t => {
   const h = fixture(t, { 'memory.enabled': false, 'memory.memoryDir': 'notes/memory' });
+  seedLegacy(h, 'notes/memory', '仓内出处 [a.md]');
+  const seeded = snapshot(h.repo);
   await h.start();
-  await h.call('note', { text: '仓内出处 [a.md]' });
-  assert.equal(existsSync(join(h.repo, 'notes/memory', 'LOG.txt')), true);
   const original = await h.call('wake');
   assert.match(original.text, /^#0 .* 仓内出处 \[a\.md\]$/);
+  assert.equal(existsSync(join(h.state, memoryRel('项目'), 'LOG.txt')), true);
+  assert.deepEqual(snapshot(h.repo), seeded);
   await h.change({ 'memory.enabled': false, 'memory.memoryDir': 'notes/memory/' });
   assert.deepEqual(await h.call('wake'), original);
   const directory = { 'memory.enabled': true, 'memory.memoryDir': '目录覆盖' };
   const intro = execFileSync(process.execPath, [instructions], { cwd: h.repo, encoding: 'utf8',
     env: { ...process.env, CODA_PLUGIN_STATE: h.state, CODA_PLUGIN_SETTINGS: JSON.stringify(directory) } });
-  assert.match(intro, / notes\/memory\/，/);
-  assert.doesNotMatch(intro, /目录覆盖/);
+  assert.match(intro, /本机插件状态目录/);
+  assert.doesNotMatch(intro, /目录覆盖|notes\/memory/);
   assert.equal(existsSync(join(h.repo, '目录覆盖')), false);
 });
 

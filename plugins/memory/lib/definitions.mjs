@@ -15,6 +15,7 @@
 //   config_invalid      记忆目录里的 config 写错了
 //   memory_dir_invalid  记忆目录设置不是仓内相对目录
 //   memory_dir_outside  记忆目录经符号链接指到了仓库之外
+//   memory_dir_not_empty  导入旧仓内记忆时，项目级记忆目录里已有文件（但没有 LOG.txt），需要手工处理
 //   lock_timeout        等项目锁超时
 //   not_implemented     骨架阶段的占位，实现合齐后不得再出现
 

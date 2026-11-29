@@ -1,6 +1,7 @@
 // 按项目串行：进程内严格 FIFO 的 Promise 队列，加进程间的目录锁。
 // 同一台机器上的多个会话、多个插件进程因此不会同时改同一个研究仓的记忆文件：日志的编号在锁内分配，不撞号、不错位。
 // 锁目录在插件状态目录里（<stateDir>/projects/<项目>/.lock），不在研究仓里；这个文件只碰锁目录。
+// 项目的记忆也在同一个项目目录下（<stateDir>/projects/<项目>/memory/），读写它的是 store.mjs，这里只给出它相对状态目录的写法。
 import { randomBytes } from 'node:crypto';
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -19,8 +20,9 @@ export function safeProjectId(projectId) {
   return safe;
 }
 
-// 项目的状态目录：锁在这里。
+// 项目的状态目录：锁在这里，记忆在其下的 memory/（memoryRel 是它相对状态目录的写法，供 openStore 用）。
 export const projectDir = (stateDir, projectId) => join(stateDir, 'projects', safeProjectId(projectId));
+export const memoryRel = projectId => `projects/${safeProjectId(projectId)}/memory`;
 
 const alive = pid => {
   try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; }
@@ -76,7 +78,7 @@ const tails = new Map();
 
 /**
  * 锁凭证：证明调用方此刻持有这个项目的锁。held 只读，持锁期间为 true，回调结束（成功或抛错）后、目录锁释放之前变成 false。
- * 存储层的三个写函数第一行断言 lock?.held（不变式 I7），所以写路径只能从 withProjectLock 的回调里走。
+ * 存储层的写函数第一行断言 lock?.held（不变式 I7），所以写路径只能从 withProjectLock 的回调里走。
  * 凭证只在回调运行期间有效：不要存起来留到回调之后用，也不要自己造一个。
  * @typedef {{readonly held: boolean}} ProjectLock
  */

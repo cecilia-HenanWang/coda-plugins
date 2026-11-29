@@ -37,16 +37,17 @@ const USES = { 'coda/thread@1': ['workspace'], 'coda/machine@1': ['read'] };
 const FILES = ['main.mjs', 'lib', 'scripts', 'skills', 'README.md'];
 const SETTINGS = ['memory.enabled', 'memory.wakeLines', 'memory.memoryDir'];
 const REQUIRED = { wake: [], note: ['text'], nap: [], recall: ['pattern'], zoom: ['block'], forget: ['block'] };
-const BLOCK_PATTERN = '^\\d+-\\d+$', PROTOCOL = 'memory/engine@1', MIN_VERSION = [0, 2, 0];
+const BLOCK_PATTERN = '^\\d+-\\d+$', PROTOCOL = 'memory/engine@1', MIN_VERSION = [0, 3, 0];
 // R6：写路径收口。
-const WRITERS = /\b(?:logAppend|treePut|treeDrop)\b/, WRITER_FILES = new Set(['lib/store.mjs', 'lib/service.mjs']);
+const WRITERS = /\b(?:logAppend|treePut|treeDrop|importLegacy)\b/, WRITER_FILES = new Set(['lib/store.mjs', 'lib/service.mjs']);
 const LOCK = /\bwithProjectLock\b/, LOCK_FILES = new Set(['lib/queue.mjs', 'lib/service.mjs']);
 // R7：锁定的导出。三个引擎模块只许用 `export [async] function` 导出下面这些，参数表逐字相同（不计空白）。
 const SIGNATURES = {
   'lib/optmem.mjs': ['function cover(T, budget)', 'function parseBlock(text)', 'function blockLabel(block)', 'function pendingBlocks(T, countAt, limit)',
     'function pendingCount(T, countAt)', 'function checkText(text, entryChars)', 'function encodeLog(id, date, text)', 'function decodeLog(buf, index)',
     'function encodeTree(text)', 'function decodeTree(buf)', 'function paginate(lines, { partChars, partLines })', 'function parseConfig(text, where)'],
-  'lib/store.mjs': ['async function openStore(repoDir, memoryDir, { wakeLines })', 'async function logCount(store)', 'async function logSlice(store, lo, hi)',
+  'lib/store.mjs': ['async function openStore(root, memoryDir, { wakeLines })', 'async function legacyPending(store, repoDir, memoryDir)',
+    'async function importLegacy(store, lock, repoDir, memoryDir)', 'async function logCount(store)', 'async function logSlice(store, lo, hi)',
     'async function* logScan(store, T)', 'async function treeCount(store, size)', 'async function treeGet(store, block)',
     'async function logAppend(store, lock, date, text)', 'async function treePut(store, lock, block, text)', 'async function treeDrop(store, lock, block, T)'],
   'lib/service.mjs': ['async function wake(ctx, { part = 1, snapshot } = {})', 'async function note(ctx, { text } = {})', 'async function nap(ctx, { block, summary } = {})',
@@ -213,7 +214,7 @@ export function checkMemoryPlugin(root) {
       if (match) add('R2 禁用能力', `${where}:${lineNumber(source, match.index)} 不得出现 ${text}（注释里也不行）`);
     }
     const writer = WRITERS.exec(source), locker = LOCK.exec(source);
-    if (writer && !WRITER_FILES.has(rel)) add('R6 写路径收口', `${where}:${lineNumber(source, writer.index)} 出现 ${writer[0]}：三个写函数的名字只许出现在 lib/store.mjs（定义）与 lib/service.mjs（调用），注释里也不行`);
+    if (writer && !WRITER_FILES.has(rel)) add('R6 写路径收口', `${where}:${lineNumber(source, writer.index)} 出现 ${writer[0]}：四个写函数（logAppend、treePut、treeDrop、importLegacy）的名字只许出现在 lib/store.mjs（定义）与 lib/service.mjs（调用），注释里也不行`);
     if (locker && !LOCK_FILES.has(rel)) add('R6 写路径收口', `${where}:${lineNumber(source, locker.index)} 出现 withProjectLock：它只许在 lib/queue.mjs 定义、在 lib/service.mjs 调用，注释里也不行`);
 
     let scanned;
@@ -310,6 +311,7 @@ export function checkMemoryPlugin(root) {
     ['note 的 description', operations.note?.description, `${KNOBS.ENTRY_CHARS} 字节`],
     ['memory.wakeLines 的 description', settings['memory.wakeLines']?.description, `${KNOBS.WAKE_LINES} 行`],
     ['recall 的 limit 的 description', limit?.description, `${RECALL_LIMIT_MAX}`],
+    ['memory.memoryDir 的 description', settings['memory.memoryDir']?.description, '只用于首次导入'],
   ]) if (typeof text === 'string' && !text.includes(phrase)) r5(`${what} 须写明「${phrase}」（definitions.mjs 里的值）`);
   return problems;
 }
@@ -393,6 +395,7 @@ const SEEDS = [
   ['R5', 'memoryDir 的默认值', manifestEdit(manifest => { manifest.contributes.configuration.properties['memory.memoryDir'].default = 'memory'; })],
   ['R5', 'limit 的上限', manifestEdit((manifest, protocol) => { protocol.operations.recall.input.properties.limit.maximum = 50; })],
   ['R5', 'pattern 的长度', manifestEdit((manifest, protocol) => { protocol.operations.recall.input.properties.pattern.maxLength = 1024; })],
+  ['R5', 'memoryDir 的说明还说是存放记忆的目录', manifestEdit(manifest => { manifest.contributes.configuration.properties['memory.memoryDir'].description = '研究仓内存放记忆文件的相对目录'; })],
   ['R5', '文字里的字节数', manifestEdit((manifest, protocol) => { protocol.operations.note.description = protocol.operations.note.description.replace('560 字节', '280 字节'); })],
   ['R5', '文字里的行数', manifestEdit(manifest => { const setting = manifest.contributes.configuration.properties['memory.wakeLines']; setting.description = setting.description.replace('96 行', '100 行'); })],
   ['R5', 'uses', manifestEdit(manifest => { manifest.uses['coda/machine@1'].push('write'); })],
@@ -400,11 +403,15 @@ const SEEDS = [
   ['R5', 'optionalUses', manifestEdit(manifest => { manifest.optionalUses = {}; })],
   ['R5', 'contributes.setup', manifestEdit(manifest => { manifest.contributes.setup = { command: 'true' }; })],
   ['R5', 'version', manifestEdit(manifest => { manifest.version = '0.1.9'; })],
+  ['R5', 'version 退回 0.2.x', manifestEdit(manifest => { manifest.version = '0.2.9'; })],
   ['R6', 'main 里出现写函数', append('main.mjs', '// 直接调 treePut 更快')],
+  ['R6', 'main 里出现导入函数', append('main.mjs', '// 启动时先 importLegacy')],
   ['R6', 'optmem 里出现写函数', append('lib/optmem.mjs', 'const logAppend = null;')],
   ['R6', 'store 里出现项目锁', append('lib/store.mjs', '// 凭证来自 withProjectLock')],
   ['R6', 'main 里用项目锁', append('main.mjs', "const run = (lock, ...rest) => lock.withProjectLock(...rest);")],
   ['R7', '参数表被改', edit('lib/optmem.mjs', source => source.replace(/export\s+function\s+cover\s*\(/, 'export function cover(alpha, '))],
+  ['R7', 'openStore 退回按仓库定位的参数表', edit('lib/store.mjs', source => source.replace(/export\s+async\s+function\s+openStore\s*\(\s*root\b/, 'export async function openStore(repoDir'))],
+  ['R7', '导入函数丢了锁凭证参数', edit('lib/store.mjs', source => source.replace(/(export\s+async\s+function\s+importLegacy\s*\(\s*store,)\s*lock,/, '$1'))],
   ['R7', 'async 被去掉', edit('lib/store.mjs', source => source.replace(/export\s+async\s+function\s+logCount\b/, 'export function logCount'))],
   ['R7', '默认值被改', edit('lib/service.mjs', source => source.replace(/(export\s+async\s+function\s+wake\s*\([^)]*?)part\s*=\s*1/, '$1part = 2'))],
   ['R7', '导出被删', edit('lib/service.mjs', source => source.replace(/export\s+(async\s+function\s+zoom\b)/, '$1'))],

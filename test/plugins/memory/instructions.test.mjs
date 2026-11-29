@@ -40,11 +40,14 @@ test('未启用：输出空串，退出码 0', () => {
   }
 });
 
-test('启用：含 memory_engine_wake、记忆目录、省略 target、子 Agent 红线、Skill 名，行数不超过 5', () => {
+test('启用：含 memory_engine_wake、本机存放、写入时机、省略 target、子 Agent 红线、Skill 名，行数不超过 5', () => {
   const text = formatInstructions(readSettings(ON));
   assert.match(text, /memory_engine_wake/);
   assert.match(text, /awake/);
-  assert.match(text, /\.memory\//);
+  assert.match(text, /本机插件状态目录/);
+  assert.match(text, /不随仓库提交、没有备份/);
+  assert.match(text, /默认分支/);
+  assert.doesNotMatch(text, /\.memory|随仓库提交[，；]|git diff/);
   assert.match(text, /memory_engine_nap/);
   assert.match(text, /nap/);
   assert.match(text, /省略 target/);
@@ -58,25 +61,22 @@ test('启用：含 memory_engine_wake、记忆目录、省略 target、子 Agent
   assert.doesNotMatch(text, /items\/|refs|mnemon|memory_engine_(?:search|get|remember|link|archive)/);
 });
 
-test('启用：自定义记忆目录写进指令，仍不超过 5 行', () => {
+test('启用：旧仓内记忆目录的设置不进指令，仍不超过 5 行', () => {
   const text = formatInstructions(readSettings({ ...ON, 'memory.memoryDir': 'notes/memory' }));
-  assert.match(text, /notes\/memory\//);
-  assert.doesNotMatch(text, /\.memory/);
+  assert.doesNotMatch(text, /notes\/memory|\.memory/);
   assert.ok(lines(text).length <= 5);
   const child = run('{"memory.enabled":true,"memory.memoryDir":"research/mem"}');
   assert.equal(child.status, 0);
-  assert.match(child.stdout, /research\/mem\//);
+  assert.doesNotMatch(child.stdout, /research\/mem/);
   assert.ok(lines(child.stdout).length <= 5);
 });
 
-test('开场指令和 openStore 归一安全相对目录，均拒绝越界和跨平台非法写法', async t => {
+test('openStore 归一安全相对目录、拒绝越界和跨平台非法写法；开场指令不校验目录', async t => {
   const repo = tempState(t);
   for (const dir of ['cache/../.memory', 'C:/memory', 'd:memory', '//server/share', '\\\\server\\share',
     'a\\b', 'a\0b', '/abs', '../outside', './C:/memory', ' ./d:memory ', '  /abs ', '', '.', './']) {
     const settings = readSettings({ ...ON, 'memory.memoryDir': dir });
-    const text = formatInstructions(settings);
-    assert.match(text, /记忆目录设置有误/, JSON.stringify(dir));
-    assert.doesNotMatch(text, /memory_engine_wake/);
+    assert.match(formatInstructions(settings), /memory_engine_wake/, JSON.stringify(dir));
     await assert.rejects(openStore(repo, dir, settings), { code: 'memory_dir_invalid' }, JSON.stringify(dir));
   }
   for (const [dir, expected] of [['notes/memory/', 'notes/memory'], ['./x', 'x'], ['a//./b//', 'a/b'],
@@ -85,20 +85,19 @@ test('开场指令和 openStore 归一安全相对目录，均拒绝越界和跨
     const store = await openStore(repo, settings.memoryDir, settings);
     assert.equal(store.rel, expected);
     assert.equal(store.dir, join(repo, expected));
-    assert.ok(formatInstructions(settings).includes(' ' + store.rel + '/，'), dir);
   }
 });
 
-test('非法记忆目录：只输出一行配置有误的提示，退出码 0，不公布会被工具拒绝的路径', () => {
+test('非法记忆目录：开场指令照常给出正常指引，不提示配置有误', () => {
   for (const dir of ['/', '/abs/dir', '../outside', '..', '.', 'a\\b']) {
     const text = formatInstructions(readSettings({ ...ON, 'memory.memoryDir': dir }));
-    assert.match(text, /记忆目录设置有误/, dir);
-    assert.equal(lines(text).length, 1, dir);
-    assert.doesNotMatch(text, /memory_engine_wake/, dir);
+    assert.match(text, /memory_engine_wake/, dir);
+    assert.doesNotMatch(text, /设置有误/, dir);
+    assert.ok(lines(text).length <= 5, dir);
     const child = run(JSON.stringify({ 'memory.enabled': true, 'memory.memoryDir': dir }));
     assert.equal(child.status, 0, dir);
-    assert.match(child.stdout, /记忆目录设置有误/, dir);
-    assert.equal(lines(child.stdout).length, 1, dir);
+    assert.match(child.stdout, /memory_engine_wake/, dir);
+    assert.doesNotMatch(child.stdout, /设置有误/, dir);
   }
   // 没启用时，非法目录也不输出任何东西。
   assert.equal(run('{"memory.memoryDir":"../outside"}').stdout, '');
@@ -115,19 +114,19 @@ test('机器层 memoryDir 优先于目录层覆盖；机器层缺失或损坏时
   writeFileSync(join(stateDir, 'machine-settings.json'), JSON.stringify({ memoryDir: 'machine-mem' }));
   const overridden = run('{"memory.enabled":true,"memory.memoryDir":"directory-mem"}', stateDir);
   assert.equal(overridden.status, 0);
-  assert.match(overridden.stdout, /machine-mem\//);
-  assert.doesNotMatch(overridden.stdout, /directory-mem/);
+  assert.match(overridden.stdout, /memory_engine_wake/);
   assert.equal(settingsFromEnv('{"memory.memoryDir":"directory-mem"}', stateDir).memoryDir, 'machine-mem');
   // 机器层的 enabled 不存在：开关仍按目录层。
   assert.equal(run('{"memory.enabled":false}', stateDir).stdout, '');
-  // 机器层的值非法：提示配置有误，而不是悄悄改用目录层的值。
+  // 机器层的值非法：开场指令照常给出，由工具在导入时报错。
   writeFileSync(join(stateDir, 'machine-settings.json'), JSON.stringify({ memoryDir: '../outside' }));
-  assert.match(run('{"memory.enabled":true,"memory.memoryDir":"directory-mem"}', stateDir).stdout, /记忆目录设置有误/);
+  assert.match(run('{"memory.enabled":true,"memory.memoryDir":"directory-mem"}', stateDir).stdout, /memory_engine_wake/);
+  assert.equal(settingsFromEnv('{"memory.memoryDir":"directory-mem"}', stateDir).memoryDir, '../outside');
   // 文件损坏：退回目录层。
   writeFileSync(join(stateDir, 'machine-settings.json'), '{坏的');
-  assert.match(run('{"memory.enabled":true,"memory.memoryDir":"directory-mem"}', stateDir).stdout, /directory-mem\//);
+  assert.match(run('{"memory.enabled":true,"memory.memoryDir":"directory-mem"}', stateDir).stdout, /memory_engine_wake/);
   // 状态目录里没有这份文件：同样退回目录层。
-  assert.match(run('{"memory.enabled":true,"memory.memoryDir":"directory-mem"}', tempState(t)).stdout, /directory-mem\//);
+  assert.match(run('{"memory.enabled":true,"memory.memoryDir":"directory-mem"}', tempState(t)).stdout, /memory_engine_wake/);
 });
 
 test('清单：skills、instructions、files 指向真实存在的文件', () => {
@@ -188,7 +187,11 @@ test('SKILL.md 红线：子 Agent 不写记忆，只在已启用研究记忆的�
   for (const tool of ['note', 'nap', 'forget']) assert.match(text, new RegExp(`子 Agent[^\\n]*memory_engine_${tool}`), tool);
   assert.match(text, /代码仓红线/);
   assert.match(text, /已启用研究记忆的研究仓/);
-  assert.match(text, /绝不擅自创建 `\.memory\/` 目录/);
+  assert.match(text, /不再往仓库里写文件/);
+  assert.match(text, /不随仓库提交，没有备份/);
+  assert.match(text, /重新注册项目会换项目 ID/);
+  assert.match(text, /写入时机[^\n]*默认分支[^\n]*更正/);
+  assert.doesNotMatch(text, /绝不擅自创建|跟着工作树走|只在一条分支上写|git diff/);
 });
 
 test('SKILL.md 与开场指令不含旧引擎的残留字样', () => {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import fsp from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { ENTRY_MAX, LOG_REC, TREE_REC } from '../../../plugins/memory/lib/definitions.mjs';
 import { decodeLog, encodeLog, encodeTree } from '../../../plugins/memory/lib/optmem.mjs';
+import { memoryRel, projectDir, safeProjectId } from '../../../plugins/memory/lib/queue.mjs';
 import { forget, nap, note, recall, wake, zoom } from '../../../plugins/memory/lib/service.mjs';
 import { readSettings } from '../../../plugins/memory/lib/settings.mjs';
 import { fileHash, snapshot, temporary } from './helpers.mjs';
@@ -28,9 +29,10 @@ const range = (count, fn) => Array.from({ length: count }, (_, i) => fn(i));
 function workspace(t) {
   const root = temporary(t), repoDir = join(root, '研究仓'), stateDir = join(root, 'state');
   mkdirSync(repoDir);
+  mkdirSync(stateDir);
   const ctx = { projectId: 'research', repoDir, stateDir, settings: readSettings(), now: localMidnight };
-  const dir = join(repoDir, ctx.settings.memoryDir);
-  return { ctx, root, dir, log: join(dir, 'LOG.txt'), tree: join(dir, 'TREE'), config: join(dir, 'config') };
+  const dir = join(stateDir, memoryRel(ctx.projectId));
+  return { ctx, root, repoDir, dir, log: join(dir, 'LOG.txt'), tree: join(dir, 'TREE'), config: join(dir, 'config') };
 }
 
 function seed(w, count, textAt = memoryText) {
@@ -63,13 +65,12 @@ function afterLayerStat(t, path, change) {
   t.after(() => { patch.mock.restore(); syncBuiltinESMExports(); });
 }
 
-test('空库提示目录和第一条的记法；首条以本机日期写入并逐字读回', async t => {
+test('空库提示第一条的记法；首条以本机日期写入并逐字读回', async t => {
   const w = workspace(t);
-  w.ctx.settings.memoryDir = 'research/memory';
   const before = snapshot(w.root);
   const empty = await wake(w.ctx, { part: 7 });
   assert.deepEqual(empty, { awake: true, total: 0, text: empty.text });
-  assert.match(empty.text, /research\/memory/);
+  assert.doesNotMatch(empty.text, /\.memory/);
   assert.match(empty.text, /memory_engine_note/);
   await assert.rejects(wake(w.ctx, { snapshot: 1 }), invalid);
   assert.deepEqual(snapshot(w.root), before);
@@ -492,7 +493,6 @@ test('wake、recall、zoom 和无参 nap 对空仓、已有树及残尾保持整
       await read();
       assert.deepEqual(snapshot(w.root), before);
     }
-    assert.equal(existsSync(w.ctx.stateDir), false);
   }
 });
 
@@ -518,4 +518,169 @@ test('50 个并发 note 和四个子进程各写 25 条，每个返回编号都�
   const bytes = readFileSync(w.log);
   assert.equal(bytes.length, 150 * LOG_REC);
   for (const [id, entry] of all.entries()) assert.deepEqual(decodeLog(bytes.subarray(id * LOG_REC, (id + 1) * LOG_REC), id), entry);
+});
+
+// ---- 按项目存放：记忆在插件状态目录里，不在检出目录里 ----
+
+// 同一个项目、另一个检出目录（另一个会话的 worktree）。
+function otherCheckout(w) {
+  const repoDir = join(w.root, '另一个检出');
+  mkdirSync(repoDir);
+  return { ...w.ctx, repoDir };
+}
+
+// 旧版（0.2.x）把记忆写在检出目录的 <memoryDir>/ 里。
+function legacy(w, count, { repoDir = w.repoDir, dir = w.ctx.settings.memoryDir, textAt = id => `旧记忆 ${id}` } = {}) {
+  const old = join(repoDir, dir);
+  mkdirSync(join(old, 'TREE'), { recursive: true });
+  writeFileSync(join(old, 'LOG.txt'), Buffer.concat(range(count, id => encodeLog(id, date, textAt(id)))));
+  writeFileSync(join(old, 'TREE', '2'), Buffer.concat(range(Math.floor(count / 2), i => encodeTree(summary(label(i * 2, 2))))));
+  writeFileSync(join(old, 'config'), 'PART_LINES=7\n');
+  return old;
+}
+
+test('同一项目 ID、不同检出路径共用记忆：一边写，另一边立刻读到', async t => {
+  const w = workspace(t), other = otherCheckout(w);
+  assert.deepEqual(await note(w.ctx, { text: '甲检出写的 [a.md]' }), { id: 0, date, total: 1 });
+  assert.match((await wake(other)).text, /^#0 .* 甲检出写的 \[a\.md\]$/);
+  assert.equal((await recall(other, { pattern: '甲检出' })).matches, 1);
+  const { id, nap: prompt } = await note(other, { text: '乙检出写的' });
+  assert.equal(id, 1);
+  assert.equal((await nap(w.ctx, { block: prompt.block, summary: '两条摘要' })).status, 'saved');
+  assert.deepEqual(await nap(other), { done: true });
+  assert.equal((await zoom(other, { block: '0-1' })).text.includes('乙检出写的'), true);
+  assert.equal(readFileSync(join(w.ctx.stateDir, memoryRel('research'), 'LOG.txt')).length, 2 * LOG_REC);
+  // 不同项目 ID 各是各的。
+  assert.equal((await wake({ ...w.ctx, projectId: 'another' })).total, 0);
+});
+
+test('项目 ID 转目录沿用 safeProjectId，路径穿越进不来', async t => {
+  const w = workspace(t), projectId = '../../a b/项目';
+  const ctx = { ...w.ctx, projectId };
+  await note(ctx, { text: '怪名字的项目' });
+  assert.equal(safeProjectId(projectId), '%2E%2E%2F%2E%2E%2Fa%20b%2F%E9%A1%B9%E7%9B%AE');
+  assert.equal(projectDir(ctx.stateDir, projectId), join(ctx.stateDir, 'projects', safeProjectId(projectId)));
+  assert.equal(existsSync(join(projectDir(ctx.stateDir, projectId), 'memory', 'LOG.txt')), true);
+  assert.deepEqual(readdirSync(join(ctx.stateDir, 'projects')), [safeProjectId(projectId)]);
+  assert.deepEqual(readdirSync(w.root).sort(), ['state', '研究仓']);
+});
+
+test('note、nap、forget 之后检出目录里不产生任何文件', async t => {
+  const w = workspace(t), other = otherCheckout(w);
+  const repos = [snapshot(w.repoDir), snapshot(other.repoDir)];
+  for (let id = 0; id < 4; id++) await note(w.ctx, { text: memoryText(id) });
+  for (const block of ['0-1', '2-3', '0-3']) await nap(w.ctx, { block, summary: summary(block) });
+  assert.equal((await forget(w.ctx, { block: '0-3' })).forgotten, 1);
+  await wake(other);
+  assert.deepEqual([snapshot(w.repoDir), snapshot(other.repoDir)], repos);
+  assert.deepEqual(readdirSync(w.repoDir), []);
+  assert.deepEqual(readdirSync(w.ctx.stateDir), ['projects']);
+});
+
+test('没有旧记忆时，空库的只读操作什么都不创建（状态目录和检出目录都不变）', async t => {
+  const w = workspace(t), before = snapshot(w.root);
+  assert.equal((await wake(w.ctx)).total, 0);
+  assert.deepEqual(await recall(w.ctx, { pattern: '.' }), { matches: 0, shown: 0, truncated: false, text: '' });
+  assert.deepEqual(await nap(w.ctx), { done: true });
+  assert.deepEqual(snapshot(w.root), before);
+});
+
+test('旧仓内记忆在项目第一次调用时导入，之后只读项目级记忆，不写、不删仓内文件', async t => {
+  const w = workspace(t), old = legacy(w, 5);
+  const repoBefore = snapshot(w.repoDir);
+  const first = await wake(w.ctx);   // 只读工具也会触发导入
+  assert.equal(first.total, 5);
+  assert.match(first.text, /旧记忆 4$/);
+  const base = join(w.ctx.stateDir, memoryRel('research'));
+  for (const name of ['LOG.txt', 'config', 'TREE/2']) assert.deepEqual(readFileSync(join(base, name)), readFileSync(join(old, name)), name);
+  assert.deepEqual(snapshot(w.repoDir), repoBefore);
+  assert.deepEqual(readdirSync(join(w.ctx.stateDir, 'projects', 'research')).sort(), ['memory']);
+  // 项目级 config 随导入生效：PART_LINES=7 之外没有别的尺寸被改。
+  assert.equal((await note(w.ctx, { text: '导入后接着写' })).id, 5);
+  // 只导一次：导入后改仓内文件（追加、改 config、删除）都不影响项目级记忆。
+  appendFileSync(join(old, 'LOG.txt'), encodeLog(5, date, '仓内偷偷追加'));
+  writeFileSync(join(old, 'config'), 'ENTRY_CHARS=999');
+  assert.equal((await wake(w.ctx)).total, 6);
+  assert.match((await recall(w.ctx, { pattern: '偷偷' })).text, /^$/);
+  rmSync(old, { recursive: true });
+  assert.equal((await wake(w.ctx)).total, 6);
+  // 另一个检出目录里的旧记忆也不会再导入。
+  legacy(w, 9, { repoDir: otherCheckout(w).repoDir });
+  assert.equal((await wake({ ...w.ctx, repoDir: join(w.root, '另一个检出') })).total, 6);
+  assert.deepEqual(readdirSync(w.ctx.stateDir), ['projects']);
+});
+
+test('写工具首先触发导入：旧记忆原样带进来，新记录接在后面', async t => {
+  const w = workspace(t);
+  legacy(w, 3);
+  assert.deepEqual(await note(w.ctx, { text: '第四条' }), { id: 3, date, total: 4, nap: (await nap(w.ctx)).nap });
+  assert.match((await recall(w.ctx, { pattern: '旧记忆' })).text, /#0 .*旧记忆 0\n#1 .*旧记忆 1\n#2 .*旧记忆 2$/);
+});
+
+test('项目级记忆已存在时不导入；旧记忆损坏时报错且不留半份', async t => {
+  const w = workspace(t);
+  await note(w.ctx, { text: '项目里已有' });
+  legacy(w, 4);
+  assert.equal((await wake(w.ctx)).total, 1);
+
+  const bad = workspace(t), old = legacy(bad, 4);
+  const log = readFileSync(join(old, 'LOG.txt'));
+  writeFileSync(join(old, 'LOG.txt'), Buffer.concat([log.subarray(0, 2 * LOG_REC), log.subarray(3 * LOG_REC)]));  // 编号错位
+  const before = snapshot(bad.repoDir);
+  for (const call of [() => wake(bad.ctx), () => note(bad.ctx, { text: '不会写进去' }), () => recall(bad.ctx, { pattern: '.' })]) {
+    await assert.rejects(call(), { code: 'store_corrupt' });
+    assert.deepEqual(snapshot(bad.repoDir), before);
+    assert.equal(existsSync(join(bad.ctx.stateDir, memoryRel('research'))), false);
+    assert.deepEqual(readdirSync(join(bad.ctx.stateDir, 'projects', 'research')).filter(name => name !== '.lock'), []);
+  }
+  // 旧文件修好后下一次调用就能导入。
+  writeFileSync(join(old, 'LOG.txt'), log);
+  assert.equal((await wake(bad.ctx)).total, 4);
+
+  const invalidConfig = workspace(t);
+  writeFileSync(join(legacy(invalidConfig, 2), 'config'), 'ENTRY_CHARS=561');
+  await assert.rejects(wake(invalidConfig.ctx), { code: 'config_invalid' });
+  assert.equal(existsSync(join(invalidConfig.ctx.stateDir, memoryRel('research'))), false);
+});
+
+test('导入在最终发布那一步失败：记忆目录不存在、暂存目录清掉，重试从头完整导入', async t => {
+  const w = workspace(t), old = legacy(w, 4), project = join(w.ctx.stateDir, 'projects', 'research');
+  const rename = t.mock.method(fsp, 'rename', async () => { throw Object.assign(new Error('发布失败'), { code: 'EIO' }); });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(wake(w.ctx), { code: 'EIO' });
+    assert.equal(rename.mock.callCount(), 1);
+  } finally { rename.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(existsSync(join(project, 'memory')), false);
+  assert.deepEqual(readdirSync(project).filter(name => name !== '.lock'), []);
+  assert.equal((await wake(w.ctx)).total, 4);
+  for (const name of ['LOG.txt', 'config', 'TREE/2']) assert.deepEqual(readFileSync(join(project, 'memory', name)), readFileSync(join(old, name)), name);
+  assert.deepEqual(readdirSync(project).filter(name => name !== '.lock'), ['memory']);
+});
+
+test('旧目录设置无效：只在需要解析旧目录时由工具报错，项目已有记忆后不再受影响', async t => {
+  const w = workspace(t);
+  w.ctx.settings.memoryDir = '../outside';
+  await assert.rejects(wake(w.ctx), { code: 'memory_dir_invalid' });
+  await assert.rejects(note(w.ctx, { text: '写不进去' }), { code: 'memory_dir_invalid' });
+  assert.deepEqual(readdirSync(w.ctx.stateDir).filter(name => name !== 'projects'), []);
+  w.ctx.settings.memoryDir = '.memory';
+  await note(w.ctx, { text: '有了项目级记忆' });
+  w.ctx.settings.memoryDir = '../outside';
+  assert.equal((await wake(w.ctx)).total, 1);
+});
+
+test('项目级记忆目录里已有文件但没有 LOG.txt：不导入、不动它，清掉暂存目录并报错', async t => {
+  const w = workspace(t), project = join(w.ctx.stateDir, 'projects', 'research');
+  mkdirSync(w.dir, { recursive: true });
+  writeFileSync(w.config, 'PART_LINES=3\n');
+  legacy(w, 4);
+  for (const call of [() => wake(w.ctx), () => note(w.ctx, { text: '写不进去' })]) {
+    await assert.rejects(call(), { code: 'memory_dir_not_empty', message: /手工处理/ });
+    assert.equal(readFileSync(w.config, 'utf8'), 'PART_LINES=3\n');
+    assert.deepEqual(readdirSync(w.dir), ['config']);
+    assert.deepEqual(readdirSync(project).filter(name => name !== '.lock'), ['memory']);
+  }
+  rmSync(w.config);
+  assert.equal((await wake(w.ctx)).total, 4);  // 目录空了就能导入
 });

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# L3 Code Verifier：memory 0.2.0 的确定性验收，即 PLAN_5L.md L3 的命令列表。实现合齐之前是红灯。
+# L3 Code Verifier：memory 0.3.0 的确定性验收（记忆按项目存放在插件状态目录，旧仓内记忆首次导入），即 PLAN_5L.md L3 的命令列表。实现合齐之前是红灯。
 #
 #   bash .dickda/verifiers/memory-code.sh
 #
