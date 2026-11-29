@@ -27,3 +27,6 @@ export const usageOf = (machine, { author, sourceId, buckets, legacy = [], now =
 export const mirrorOf = (machine, { author, kind, id, version = 1, body }) => entry(machine, { record: 'mirror', author, kind, id, version, body });
 export const mirrorDay = (machine, author, sourceId, buckets, version = 1, month = '2026-11') => mirrorOf(machine, { author, kind: DAY_KIND, id: `${sourceId}/${month}`, version, body: buildArchiveBodies(buckets)[month] });
 export const mirrorToday = (machine, author, sourceId, buckets, version = 1, now = NOW) => mirrorOf(machine, { author, kind: TODAY_KIND, id: sourceId, version, body: buildTodayBody(buckets, { now }) });
+
+// 一台的价格记录：models 是 `{ 型号名: [input, output, cacheRead, cacheWrite] }`（美元每百万 Token）。
+export const pricesOf = (machine, models, { source = 'litellm', fetchedAt = NOW } = {}) => entry(machine, { record: 'prices', source, fetchedAt, models });
