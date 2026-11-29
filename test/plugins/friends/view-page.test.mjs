@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { identiconPattern } from '@coda-console/protocol/accord';
 import { XS_A, XS_B, titleOf as identityTitle } from '../../helpers/accord-keys.mjs';
+import { encodeInvite, parseInvite } from '../../../plugins/friends/lib/friends.mjs';
+import qrcode from '../../../plugins/friends/view/vendor/qrcode.mjs';
 import { deferred, flush, openPage } from '../view-dom.mjs';
 
 const A = { id: 'a', name: 'A' }, B = { id: 'b', name: 'B' }, C = { id: 'c', name: 'C' };
@@ -16,13 +18,15 @@ const accord = (status, owner = 'a') => ({ type: 'MODIFIED', entry: { owner, spe
 // 页面不查询 Accord 记录；给模块的消息只有「共享」一节的。
 // 「共享」一节读写持有方的消息默认都答空；`share` 按消息类型换成自己的答复（返回值就是 value，抛错是明确的拒绝，永不返回是没有回应）。
 const SHARE = { 'grants.list': () => ({ grants: [] }), 'proxies.list': () => [], 'ledger.list': () => [], 'grants.targets': () => [] };
-function strictCoda(page, { silent, sendFail, watch, call, machines = [A], records = machines.filter(m => !m.unreachable).map(m => m.id), offline = [], share = {}, inviteFriend, copy, friendNodes, removeFriendNode } = {}) {
-  const log = { sent: [], calls: [], watches: [], lists: [], copied: [], queries: [], toolbars: [], states: [], invites: [], nodes: [] };
+function strictCoda(page, { silent, sendFail, watch, call, machines = [A], records = machines.filter(m => !m.unreachable).map(m => m.id), offline = [], share = {}, inviteFriend, copy, paste, scanCode, args, friendNodes, removeFriendNode } = {}) {
+  const log = { sent: [], calls: [], watches: [], lists: [], copied: [], queries: [], toolbars: [], states: [], invites: [], nodes: [], handlers: [], scans: 0 };
   const coda = {
-    machine: A, machines, getState: () => ({}), setState(state) { log.states.push(state); }, on() {},
+    machine: A, machines, args, getState: () => ({}), setState(state) { log.states.push(state); }, on(type, fn) { log.handlers.push([type, fn]); },
     copy: async text => { if (copy) await copy(text); log.copied.push(text); },
     ...(friendNodes ? { friendNodes: async options => { log.nodes.push(['friendNodes', options]); return friendNodes(options); } } : {}),
     ...(removeFriendNode ? { removeFriendNode: async options => { log.nodes.push(['removeFriendNode', options]); return removeFriendNode(options); } } : {}),
+    ...(paste ? { paste: async () => paste() } : {}),
+    ...(scanCode ? { scanCode: async () => { log.scans++; return scanCode(); } } : {}),
     ...(inviteFriend ? { inviteFriend: async options => { log.invites.push(options); return inviteFriend(options); } } : {}),
     toolbar: async items => { log.toolbars.push(items); }, header: async () => {},
     async postMessage(msg, options) {
@@ -294,17 +298,19 @@ test('the open detail follows its friend by key; a keyless pending channel that 
   assert.equal(detail.hidden, true);
 });
 
-// 添加好友弹层的接受表单：粘贴区与分字段的输入框。邀请带一次性口令 bindingToken，口令不进任何输入框。
+// 添加好友弹层的「接受邀请」页：一个输入框、「粘贴」「扫码」，识别后只显示邀请人与剩余时间。邀请带一次性口令 bindingToken，口令不进任何输入框。
 const TOKEN_TEXT = 'bt-once-7f3a91c2d0e8';
+const HOUR = 3_600_000;
 const inviteJson = (extra = {}) => JSON.stringify({ control: 'https://control.example', authKey: 'tskey-secret', bindingToken: TOKEN_TEXT, peerNode: 'node-5d2a8f', ...extra });
+const inviteCode = (extra = {}) => encodeInvite({ control: 'https://control.example', authKey: 'tskey-secret', bindingToken: TOKEN_TEXT, peerNode: 'node-5d2a8f', author: FRIEND, expires: Date.now() + 5 * HOUR - 60_000, ...extra });
 const acceptForm = (page, scrim) => ({
   paste: page.all(n => n.tag === 'textarea', scrim)[0],
-  control: page.all(n => n.attrs.placeholder === 'https://…', scrim)[0],
-  authKey: page.all(n => n.tag === 'input' && n.attrs.type === 'password', scrim)[0],
-  peerNode: page.all(n => n.tag === 'input' && n.attrs.placeholder === '可选', scrim)[0],
-  inputs: page.all(n => n.tag === 'input', scrim), // 粘贴区装着用户自己贴的整份邀请，另外断言它提交后是空的
-
-  submit: buttonIn(page, scrim, '接受邀请'),
+  pasteButton: buttonIn(page, scrim, '粘贴'),
+  scanButton: buttonIn(page, scrim, '扫码'),
+  submit: buttonIn(page, scrim, '接受'),
+  again: page.all(n => n.tag === 'button' && cls(n) === 'link', scrim)[0],
+  card: page.all(n => cls(n) === 'found', scrim)[0],
+  inputs: page.all(n => n.tag === 'input', scrim),
 });
 const pasteInvite = (form, text) => { form.paste.value = text; form.paste.fire('input'); };
 // 后端的替身：照 main 上的规则，bindingToken 缺 peerNode 时拒。
@@ -313,7 +319,16 @@ const backend = (accept = () => ({ node: 'n9' })) => input => {
   if (input.bindingToken && !input.peerNode) throw Object.assign(new Error('invalid_input'), { effects: 'none' });
   return accept(input);
 };
-const everywhere = (page, log, form) => [page.text(), ...form.inputs.map(n => n.value), JSON.stringify(log.states), JSON.stringify(log.sent), JSON.stringify(log.copied)].join('\n');
+const everywhere = (page, log, form) => [page.text(), form.paste.value, ...form.inputs.map(n => n.value), JSON.stringify(log.states), JSON.stringify(log.sent), JSON.stringify(log.copied)].join('\n');
+const SECRETS = [TOKEN_TEXT, 'tskey-secret', 'https://control.example'];
+const hasNoSecret = (page, log, form) => SECRETS.every(secret => !everywhere(page, log, form).includes(secret));
+const openAccept = async (t, options) => {
+  const { page, log } = await open(t, { call: backend(), ...options });
+  page.button('添加好友').fire('click');
+  const invite = scrims(page)[1];
+  buttonIn(page, invite, '接受邀请').fire('click');
+  return { page, log, invite, form: acceptForm(page, invite) };
+};
 
 test('a conflicting friend is flagged in the detail, and a failed handshake says why', async t => {
   const { page, log } = await open(t, { call: () => { throw new Error('对方不在线'); } });
@@ -327,24 +342,36 @@ test('a conflicting friend is flagged in the detail, and a failed handshake says
   assert.ok(detail.textContent.includes('互认失败：对方不在线'));
 });
 
-test('the add-friend dialog clears the auth key the moment it is submitted, then accepts and handshakes', async t => {
+test('a pasted code shows who invites and how long is left, with none of the fields; accepting clears the credentials, then accepts, handshakes and says they are friends', async t => {
   const gate = deferred();
-  const { page, log } = await open(t, { call: input => (input.control ? gate.promise : {}) });
-  page.button('添加好友').fire('click');
-  const invite = scrims(page)[1];
-  assert.equal(invite.hidden, false);
-  const form = acceptForm(page, invite);
-  pasteInvite(form, inviteJson());
-  assert.equal(form.authKey.value, 'tskey-secret', 'the paste is recognized into the fields');
+  const { page, log, invite, form } = await openAccept(t, { call: input => (input.control ? gate.promise : {}) });
+  assert.equal(form.paste.attrs.placeholder, '粘贴对方发来的邀请码');
+  assert.equal(form.card.hidden, true);
+  pasteInvite(form, inviteCode());
+  assert.equal(form.card.hidden, false);
+  assert.ok(form.card.textContent.includes(identityTitle(FRIEND)) && form.card.textContent.includes('邀请你成为好友 · 还有 5 小时过期'));
+  assert.equal(identiconCells(page, form.card), identiconPattern(FRIEND).flat().filter(Boolean).length, 'the inviter has the identicon of the key');
+  assert.deepEqual(form.inputs, [], 'no field to check');
+  for (const gone of ['control', 'authKey', 'linkId', 'peerNode', 'scope']) assert.ok(!invite.textContent.includes(gone), gone);
+  assert.ok(hasNoSecret(page, log, { ...form, paste: { value: '' } }), 'the card shows no credential');
+  assert.deepEqual(log.calls, [], 'recognizing sends nothing');
   form.submit.fire('click');
-  assert.equal(form.authKey.value, '', 'cleared before anything is awaited');
-  assert.equal(form.paste.value, '');
+  assert.equal(form.paste.value, '', 'the input is empty before anything is awaited');
+  assert.ok(hasNoSecret(page, log, form));
+  assert.ok(invite.textContent.includes('正在接受邀请'));
   gate.resolve({ node: 'n9' });
   await flush();
   assert.deepEqual(log.calls.map(c => c.op), ['accept', 'handshake']);
-  assert.equal(log.calls[0].input.authKey, 'tskey-secret');
-  assert.deepEqual(log.calls[1].input, { node: 'n9', peerNode: 'node-5d2a8f' });
-  assert.ok(invite.textContent.includes('好友已添加并完成互认'));
+  const [accept, handshake] = log.calls;
+  assert.deepEqual([accept.input.control, accept.input.authKey, accept.input.bindingToken, accept.input.peerNode, accept.input.scope],
+    ['https://control.example', 'tskey-secret', TOKEN_TEXT, 'node-5d2a8f', 'coda-tailnet/https://control.example']);
+  assert.ok(!('inviter' in accept.input) && !('expires' in accept.input), 'what only the page shows is not handed to accept');
+  assert.deepEqual(handshake.input, { node: 'n9', peerNode: 'node-5d2a8f' }, 'the handshake does not carry the token');
+  assert.ok(form.card.textContent.includes('已成为好友') && form.card.textContent.includes(identityTitle(FRIEND)));
+  assert.ok(hasNoSecret(page, log, form));
+  form.submit.fire('click');
+  await flush();
+  assert.equal(log.calls.filter(c => c.op === 'accept').length, 1, 'a second click has no credential to hand out');
   page.dispatch('keydown', { key: 'Escape' });
   assert.equal(invite.hidden, true);
   page.button('添加好友').fire('click');
@@ -352,218 +379,225 @@ test('the add-friend dialog clears the auth key the moment it is submitted, then
   assert.equal(invite.hidden, true, 'a click on the backdrop closes it');
 });
 
-test('accept carries the invite\'s bindingToken to the local backend, and afterwards it is nowhere: not in the form, the page or its state', async t => {
-  const gate = deferred();
-  const { page, log } = await open(t, { call: backend(() => gate.promise) });
-  page.button('添加好友').fire('click');
-  const invite = scrims(page)[1], form = acceptForm(page, invite);
+test('an old JSON invite is still recognized and accepted: no inviter, so the card says 对方, and no expiry is claimed', async t => {
+  const { page, log, form } = await openAccept(t);
   pasteInvite(form, inviteJson({ scope: 'coda-tailnet/https://control.example', hostname: 'h1', peerPort: 8443 }));
-  assert.ok(invite.textContent.includes('已识别邀请'));
-  assert.ok(!everywhere(page, log, form).includes(TOKEN_TEXT), 'the recognized invite does not show the token, and no box holds it');
+  assert.ok(form.card.textContent.includes('对方') && form.card.textContent.includes('邀请你成为好友') && !form.card.textContent.includes('过期'));
+  assert.equal(page.all(n => cls(n) === 'av lg k-monogram', form.card)[0].textContent, '对');
   form.submit.fire('click');
-  assert.equal(form.paste.value, '');
-  assert.ok(!everywhere(page, log, form).includes(TOKEN_TEXT), 'gone before the call has answered');
-  gate.resolve({ node: 'n9' });
   await flush();
   const accept = log.calls.find(c => c.op === 'accept');
   assert.deepEqual([accept.input.bindingToken, accept.input.peerNode, accept.input.control, accept.input.authKey, accept.input.hostname, accept.input.peerPort],
     [TOKEN_TEXT, 'node-5d2a8f', 'https://control.example', 'tskey-secret', 'h1', 8443]);
-  assert.deepEqual(log.calls.filter(c => c.op === 'handshake').map(c => c.input), [{ node: 'n9', peerNode: 'node-5d2a8f' }], 'the handshake does not carry the token');
-  assert.ok(invite.textContent.includes('好友已添加并完成互认'));
-  assert.ok(!everywhere(page, log, form).includes(TOKEN_TEXT));
-  // 交出后再点一次：口令已经不在，不会再交出一次。
-  form.submit.fire('click');
-  await flush();
-  assert.equal(log.calls.filter(c => c.op === 'accept').length, 1);
-  assert.ok(invite.textContent.includes('请粘贴对方给你的完整邀请'));
+  assert.ok(form.card.textContent.includes('已成为好友'));
+  assert.ok(hasNoSecret(page, log, form));
 });
 
-test('when accept fails the token is cleared and not shown in the error either, and it is not handed out a second time', async t => {
+test('the remaining time is in hours, or minutes in the last hour; a code whose inviter is not a key shows 对方', async t => {
+  const { form } = await openAccept(t);
+  pasteInvite(form, inviteCode({ expires: Date.now() + 23 * HOUR + 1000 }));
+  assert.ok(form.card.textContent.includes('还有 24 小时过期'));
+  pasteInvite(form, inviteCode({ expires: Date.now() + 20 * 60_000 }));
+  assert.ok(form.card.textContent.includes('还有 20 分钟过期'));
+  pasteInvite(form, inviteCode({ author: 'not-a-key' }));
+  assert.ok(form.card.textContent.includes('对方'));
+});
+
+test('an expired code says so and sends nothing; one that runs out before the click is refused the same way', async t => {
+  const { page, log, invite, form } = await openAccept(t);
+  pasteInvite(form, inviteCode({ expires: Date.now() - 1000 }));
+  assert.ok(invite.textContent.includes('这个邀请码已经过期，请对方重新生成'));
+  assert.equal(form.card.hidden, true);
+  form.submit.fire('click');
+  await flush();
+  assert.deepEqual(log.calls, []);
+  const now = Date.now, soon = now() + 2000;
+  t.after(() => { Date.now = now; });
+  pasteInvite(form, inviteCode({ expires: soon }));
+  assert.equal(form.card.hidden, false);
+  Date.now = () => soon + 1;
+  form.submit.fire('click');
+  await flush();
+  assert.deepEqual(log.calls, []);
+  assert.ok(invite.textContent.includes('这个邀请码已经过期，请对方重新生成'));
+  assert.equal(form.paste.value, '');
+  assert.ok(hasNoSecret(page, log, form));
+});
+
+test('a code that expires at 0 counts as expired: nothing is sent', async t => {
+  const { page, log, invite, form } = await openAccept(t);
+  pasteInvite(form, inviteCode({ expires: 0 }));
+  assert.ok(invite.textContent.includes('这个邀请码已经过期，请对方重新生成'));
+  assert.equal(form.card.hidden, true);
+  form.submit.fire('click');
+  await flush();
+  assert.deepEqual(log.calls, []);
+  assert.ok(hasNoSecret(page, log, { ...form, paste: { value: '' } }));
+});
+
+test('the card follows the identity the handshake really made: the same one is 已成为好友, a different one is named as such, and a handshake that gives none keeps the coded inviter', async t => {
+  const same = await openAccept(t, { call: input => (input.control ? { node: 'n9' } : { author: FRIEND }) });
+  pasteInvite(same.form, inviteCode());
+  same.form.submit.fire('click');
+  await flush();
+  assert.ok(same.form.card.textContent.includes('已成为好友') && same.form.card.textContent.includes(identityTitle(FRIEND)));
+
+  const other = await openAccept(t, { call: input => (input.control ? { node: 'n9' } : { author: OTHER }) });
+  pasteInvite(other.form, inviteCode());
+  assert.ok(other.form.card.textContent.includes(identityTitle(FRIEND)), 'before the handshake the coded inviter is shown as is');
+  other.form.submit.fire('click');
+  await flush();
+  const text = other.form.card.textContent;
+  assert.ok(text.includes(`互认出的身份是 ${identityTitle(OTHER)}，和邀请码里写的 ${identityTitle(FRIEND)} 不一样`));
+  assert.ok(!text.includes('已成为好友'));
+  assert.equal(identiconCells(other.page, other.form.card), identiconPattern(OTHER).flat().filter(Boolean).length, 'shown as the real identity');
+
+  const none = await openAccept(t);
+  pasteInvite(none.form, inviteCode());
+  none.form.submit.fire('click');
+  await flush();
+  assert.ok(none.form.card.textContent.includes('已成为好友') && none.form.card.textContent.includes(identityTitle(FRIEND)));
+});
+
+test('while accepting, the input, paste, scan and accept are all disabled and a paste or scan answer that arrives meanwhile is dropped', async t => {
+  const gate = deferred(), clip = deferred();
+  const { page, log, form } = await openAccept(t, { call: input => (input.control ? gate.promise : {}), paste: () => clip.promise, scanCode: () => inviteCode({ author: OTHER }) });
+  const controls = () => [form.paste, form.pasteButton, form.scanButton, form.submit].map(n => n.disabled);
+  pasteInvite(form, inviteCode());
+  assert.deepEqual(controls(), [false, false, false, false]);
+  form.submit.fire('click');
+  await flush();
+  assert.deepEqual(controls(), [true, true, true, true]);
+  form.pasteButton.fire('click');
+  form.scanButton.fire('click');
+  clip.resolve(inviteCode({ author: THIRD }));
+  await flush();
+  assert.equal(form.paste.value, '', 'nothing was put into the input');
+  assert.ok(form.card.textContent.includes(identityTitle(FRIEND)) && !form.card.textContent.includes(identityTitle(THIRD)) && !form.card.textContent.includes(identityTitle(OTHER)), 'the card did not change');
+  gate.resolve({ node: 'n9' });
+  await flush();
+  assert.ok(form.card.textContent.includes('已成为好友'));
+  assert.deepEqual(controls(), [false, false, false, false], 'free again once the handshake is over');
+  assert.equal(log.calls.filter(c => c.op === 'accept').length, 1);
+  assert.ok(hasNoSecret(page, log, form));
+});
+
+test('when accept fails the credentials are cleared and not shown in the error either, and they are not handed out a second time', async t => {
   let fail = true;
-  const { page, log } = await open(t, { call: backend(() => { if (fail) throw new Error('forbidden'); return { node: 'n9' }; }) });
-  page.button('添加好友').fire('click');
-  const invite = scrims(page)[1], form = acceptForm(page, invite);
-  pasteInvite(form, inviteJson());
+  const { page, log, invite, form } = await openAccept(t, { call: backend(() => { if (fail) throw new Error('forbidden'); return { node: 'n9' }; }) });
+  pasteInvite(form, inviteCode());
   form.submit.fire('click');
   await flush();
   assert.ok(invite.textContent.includes('接受邀请失败：forbidden'));
   assert.equal(form.paste.value, '');
-  assert.ok(!everywhere(page, log, form).includes(TOKEN_TEXT));
-  assert.equal(form.authKey.value, '');
+  assert.equal(form.card.hidden, true);
+  assert.ok(hasNoSecret(page, log, form));
   fail = false;
   form.submit.fire('click');
   await flush();
-  assert.equal(log.calls.filter(c => c.op === 'accept').length, 1, 'a second click has no token to hand out');
-  assert.ok(invite.textContent.includes('请粘贴对方给你的完整邀请'));
-  pasteInvite(form, inviteJson({ bindingToken: 'bt-second' }));
+  assert.equal(log.calls.filter(c => c.op === 'accept').length, 1, 'a second click has no credential to hand out');
+  pasteInvite(form, inviteCode({ bindingToken: 'bt-second' }));
   form.submit.fire('click');
   await flush();
   assert.deepEqual(log.calls.filter(c => c.op === 'accept').map(c => c.input.bindingToken), [TOKEN_TEXT, 'bt-second']);
 });
 
-test('a paste without a bindingToken, or with one but no peerNode, is refused with the reason and nothing is sent', async t => {
-  const { page, log } = await open(t, { call: backend() });
-  page.button('添加好友').fire('click');
-  const invite = scrims(page)[1], form = acceptForm(page, invite);
+test('a handshake that does not finish leaves the card saying they only joined the channel, with the reason and how to retry', async t => {
+  const { page, log, invite, form } = await openAccept(t, { call: input => { if (!input.control) throw new Error('对方不在线'); return { node: 'n9' }; } });
+  pasteInvite(form, inviteCode());
+  form.submit.fire('click');
+  await flush();
+  assert.ok(form.card.textContent.includes('已加入通道，但互认暂未完成') && !form.card.textContent.includes('已成为好友'));
+  assert.ok(invite.textContent.includes('对方不在线') && invite.textContent.includes('重新互认'));
+  assert.ok(hasNoSecret(page, log, form));
+});
+
+test('a code that cannot be read, or has no bindingToken or peerNode, is refused with the reason and nothing is sent', async t => {
+  const { page, log, invite, form } = await openAccept(t);
+  pasteInvite(form, 'coda-friend-v1:@@@');
+  assert.ok(invite.textContent.includes('不是合法的 base64url'));
+  assert.equal(form.card.hidden, true);
   pasteInvite(form, JSON.stringify({ control: 'https://control.example', authKey: 'tskey-secret', peerNode: 'p' }));
   assert.ok(invite.textContent.includes('邀请缺少 bindingToken（一次性口令），请让对方重新生成邀请'));
-  form.submit.fire('click');
-  await flush();
-  assert.ok(invite.textContent.includes('邀请缺少 bindingToken（一次性口令），请让对方重新生成邀请'));
   pasteInvite(form, JSON.stringify({ control: 'https://control.example', authKey: 'tskey-secret', bindingToken: TOKEN_TEXT }));
-  assert.ok(invite.textContent.includes('peerNode'));
-  assert.ok(!invite.textContent.includes(TOKEN_TEXT));
-  form.submit.fire('click');
-  await flush();
   assert.ok(invite.textContent.includes('peerNode') && !invite.textContent.includes(TOKEN_TEXT));
-  assert.deepEqual(log.calls, []);
-});
-
-test('an empty form offers no field-by-field entry and asks for the whole invite; a recognized paste opens the fields and is accepted', async t => {
-  const { page, log } = await open(t, { call: backend() });
-  page.button('添加好友').fire('click');
-  const invite = scrims(page)[1], form = acceptForm(page, invite), fields = page.all(n => cls(n) === 'fields', invite)[0];
-  assert.ok(!invite.textContent.includes('分字段填写') && !page.all(n => n.tag === 'details' || n.tag === 'summary', invite).length, 'no entry for filling the fields by hand');
-  assert.equal(fields.hidden, true);
-  assert.ok(invite.textContent.includes('请粘贴对方给你的完整邀请'));
-  assert.ok(!page.all(n => n.tag === 'input' && /口令|token/i.test(n.attrs.placeholder ?? ''), invite).length, 'there is no box for the token');
   form.submit.fire('click');
   await flush();
   assert.deepEqual(log.calls, []);
-  assert.equal(invite.textContent.match(/请粘贴对方给你的完整邀请/g).length, 2, 'submitting the empty form asks for the invite');
-  pasteInvite(form, inviteJson());
-  assert.equal(fields.hidden, false, 'the recognized invite opens the fields to check');
-  assert.equal(form.control.value, 'https://control.example');
-  form.submit.fire('click');
-  await flush();
-  assert.equal(log.calls.find(c => c.op === 'accept').input.bindingToken, TOKEN_TEXT);
-  assert.equal(fields.hidden, true, 'closed again once handed out');
-  // 粘贴区有内容、还没识别：提交时再解析一次，口令随这份邀请。
-  form.paste.value = inviteJson({ bindingToken: 'bt-unparsed' });
-  form.submit.fire('click');
-  await flush();
-  assert.deepEqual(log.calls.filter(c => c.op === 'accept').map(c => c.input.bindingToken), [TOKEN_TEXT, 'bt-unparsed']);
+  pasteInvite(form, '');
+  assert.ok(!invite.textContent.includes('peerNode'), 'clearing the box clears the error');
+  assert.ok(hasNoSecret(page, log, { ...form, paste: { value: '' } }));
 });
 
-test('a new paste replaces the old token, and editing the control address or the auth key drops it', async t => {
-  const { page, log } = await open(t, { call: backend() });
-  page.button('添加好友').fire('click');
-  const invite = scrims(page)[1], form = acceptForm(page, invite);
-  const accepted = () => log.calls.filter(c => c.op === 'accept').map(c => c.input.bindingToken);
-  pasteInvite(form, inviteJson({ bindingToken: 'bt-old' }));
-  pasteInvite(form, inviteJson({ bindingToken: 'bt-new' }));
+test('a new paste replaces the recognized invite, and a new one that cannot be read drops the old card', async t => {
+  const { log, form } = await openAccept(t);
+  pasteInvite(form, inviteCode({ bindingToken: 'bt-old' }));
+  pasteInvite(form, inviteCode({ bindingToken: 'bt-new' }));
   form.submit.fire('click');
   await flush();
-  assert.deepEqual(accepted(), ['bt-new']);
-  // 手改入网地址：另一份邀请，旧口令不再交出（输入框里的旧邀请也不会被当成手填的再读一遍）。
-  pasteInvite(form, inviteJson({ bindingToken: 'bt-edit-control' }));
-  form.control.value = 'https://other.example';
-  form.control.fire('input');
+  assert.deepEqual(log.calls.filter(c => c.op === 'accept').map(c => c.input.bindingToken), ['bt-new']);
+  form.again.fire('click');
+  assert.equal(form.paste.hidden, false, 'another code can be entered');
+  pasteInvite(form, inviteCode({ bindingToken: 'bt-3' }));
+  assert.equal(form.card.hidden, false);
+  pasteInvite(form, 'coda-friend-v1:@@@');
+  assert.equal(form.card.hidden, true, 'the old invite is not kept behind a broken paste');
   form.submit.fire('click');
   await flush();
-  assert.deepEqual(accepted(), ['bt-new'], 'nothing was handed out');
-  assert.ok(invite.textContent.includes('邀请缺少 bindingToken（一次性口令），请让对方重新生成邀请'));
-  // 手改入网码同理。
-  pasteInvite(form, inviteJson({ bindingToken: 'bt-edit-key' }));
-  form.authKey.value = 'tskey-other';
-  form.authKey.fire('input');
-  form.submit.fire('click');
-  await flush();
-  assert.deepEqual(accepted(), ['bt-new']);
-  assert.ok(!everywhere(page, log, form).includes('bt-edit-control') && !everywhere(page, log, form).includes('bt-edit-key'));
-  // 改 peerNode：口令只该交给邀请指定的那一台，口令与粘贴原文一起丢掉，新节点拿不到旧口令。
-  pasteInvite(form, inviteJson({ bindingToken: 'bt-same' }));
-  form.peerNode.value = 'node-other';
-  form.peerNode.fire('input');
-  assert.equal(form.paste.value, '');
-  form.submit.fire('click');
-  await flush();
-  assert.deepEqual(accepted(), ['bt-new'], 'nothing was handed out');
-  assert.ok(invite.textContent.includes('邀请缺少 bindingToken（一次性口令），请让对方重新生成邀请'));
-  assert.ok(!everywhere(page, log, form).includes('bt-same'));
+  assert.equal(log.calls.filter(c => c.op === 'accept').length, 1);
 });
 
-test('editing the control address or the auth key drops the pasted text and the token with it: clearing both fields cannot bring the old invite back', async t => {
-  const { page, log } = await open(t, { call: backend() });
-  page.button('添加好友').fire('click');
-  const invite = scrims(page)[1], form = acceptForm(page, invite);
-  for (const edited of ['control', 'authKey']) {
-    pasteInvite(form, inviteJson());
-    form[edited].value = 'changed';
-    form[edited].fire('input');
-    assert.equal(form.paste.value, '', `${edited}: the pasted text is gone`);
-  }
-  pasteInvite(form, inviteJson());
-  form.control.value = '';
-  form.control.fire('input');
-  form.authKey.value = '';
-  form.authKey.fire('input');
-  form.submit.fire('click');
-  await flush();
-  assert.deepEqual(log.calls, [], 'nothing is parsed out of the old text and sent');
-  assert.ok(!everywhere(page, log, form).includes(TOKEN_TEXT));
-});
-
-test('once a paste is recognized into the fields the fields rule: a field that fails validation is reported and the pasted text is not submitted instead', async t => {
-  const { page, log } = await open(t, { call: backend() });
-  page.button('添加好友').fire('click');
-  const invite = scrims(page)[1], form = acceptForm(page, invite);
-  const linkId = page.all(n => n.tag === 'input' && n.attrs.placeholder === '留空自动生成', invite)[0];
-  pasteInvite(form, inviteJson());
-  form.peerNode.value = '';
-  form.submit.fire('click');
-  await flush();
-  assert.deepEqual(log.calls, []);
-  assert.ok(invite.textContent.includes('peerNode'));
-  pasteInvite(form, inviteJson());
-  linkId.value = 'Bad ID!';
-  form.submit.fire('click');
-  await flush();
-  assert.deepEqual(log.calls, []);
-  assert.ok(invite.textContent.includes('linkId'));
-  assert.ok(!everywhere(page, log, form).includes(TOKEN_TEXT));
-  linkId.value = 'mine-1';
-  form.submit.fire('click');
-  await flush();
-  assert.deepEqual(log.calls.filter(c => c.op === 'accept').map(c => c.input.linkId), ['mine-1'], 'fixing the field lets the same invite through');
-});
-
-test('a new paste that is not recognized drops the fields of the last one, and submitting reports this paste\'s own error', async t => {
-  const { page, log } = await open(t, { call: backend() });
-  page.button('添加好友').fire('click');
-  const invite = scrims(page)[1], form = acceptForm(page, invite);
-  pasteInvite(form, inviteJson());
-  assert.equal(form.control.value, 'https://control.example');
-  pasteInvite(form, JSON.stringify({ control: 'https://other.example', authKey: 'tskey-other', bindingToken: TOKEN_TEXT }));
-  assert.deepEqual([form.control.value, form.authKey.value, form.peerNode.value], ['', '', ''], 'the last invite\'s fields are gone');
-  form.submit.fire('click');
-  await flush();
-  assert.deepEqual(log.calls, [], 'neither the old nor the new invite is sent');
-  assert.ok(invite.textContent.includes('peerNode') && !invite.textContent.includes('缺少 control'));
-  assert.ok(!everywhere(page, log, form).includes(TOKEN_TEXT));
-});
-
-test('while the accept call is pending the page holds no token: not in the form, the text or its state', async t => {
+test('while the accept call is pending the page holds no credential: not in the input, the text or its state', async t => {
   const gate = deferred();
-  const { page, log } = await open(t, { call: backend(() => gate.promise) });
-  page.button('添加好友').fire('click');
-  const invite = scrims(page)[1], form = acceptForm(page, invite);
-  pasteInvite(form, inviteJson());
+  const { page, log, form } = await openAccept(t, { call: backend(() => gate.promise) });
+  pasteInvite(form, inviteCode());
   form.submit.fire('click');
   await flush();
   assert.equal(log.calls.filter(c => c.op === 'accept').length, 1, 'the call is out and unanswered');
-  assert.ok(invite.textContent.includes('正在接受邀请'));
-  assert.ok(!everywhere(page, log, form).includes(TOKEN_TEXT));
+  assert.equal(form.submit.disabled, true);
+  assert.ok(hasNoSecret(page, log, form));
   gate.reject(new Error('boom'));
   await flush();
-  assert.ok(!everywhere(page, log, form).includes(TOKEN_TEXT));
+  assert.ok(hasNoSecret(page, log, form));
+});
+
+test('the paste button reads the clipboard in the tap and recognizes it; the scan button only exists with coda.scanCode, and a canceled scan is silent', async t => {
+  let clip = inviteCode();
+  const bare = await openAccept(t, { paste: () => clip });
+  assert.equal(bare.form.scanButton, undefined, 'no scan button without coda.scanCode');
+  bare.form.pasteButton.fire('click');
+  await flush();
+  assert.equal(bare.form.paste.value, clip);
+  assert.equal(bare.form.card.hidden, false);
+  assert.ok(bare.form.card.textContent.includes(identityTitle(FRIEND)));
+
+  let scan = () => inviteCode({ author: OTHER });
+  const { page, log, invite, form } = await openAccept(t, { paste: () => { throw bridgeError('permission', '没有权限读取剪贴板'); }, scanCode: () => scan() });
+  assert.ok(form.scanButton);
+  assert.equal(log.scans, 0, 'nothing is scanned until the button is tapped');
+  form.scanButton.fire('click');
+  await flush();
+  assert.equal(log.scans, 1);
+  assert.ok(form.card.textContent.includes(identityTitle(OTHER)));
+  form.again.fire('click');
+  scan = () => { throw bridgeError('canceled', '已取消'); };
+  form.scanButton.fire('click');
+  await flush();
+  assert.ok(!invite.textContent.includes('已取消') && !invite.textContent.includes('读取失败') && form.card.hidden);
+  scan = () => ({ text: inviteCode({ author: THIRD }) });
+  form.scanButton.fire('click');
+  await flush();
+  assert.ok(form.card.textContent.includes(identityTitle(THIRD)), 'a { text } answer is read too');
+  form.again.fire('click');
+  form.pasteButton.fire('click');
+  await flush();
+  assert.ok(invite.textContent.includes('读取失败：没有权限读取剪贴板'));
+  assert.ok(hasNoSecret(page, log, form));
 });
 
 test('re-handshake from the friend detail only calls handshake with the node: no accept, no token, no invite asked for again', async t => {
-  const { page, log } = await open(t, { call: backend() });
-  page.button('添加好友').fire('click');
-  const invite = scrims(page)[1], form = acceptForm(page, invite);
-  pasteInvite(form, inviteJson());
+  const { page, log, form } = await openAccept(t);
+  pasteInvite(form, inviteCode());
   form.submit.fire('click');
   await flush();
   page.dispatch('keydown', { key: 'Escape' });
@@ -575,7 +609,7 @@ test('re-handshake from the friend detail only calls handshake with the node: no
   buttonIn(page, detail, '重新互认').fire('click');
   await flush();
   assert.deepEqual(log.calls.map(c => [c.op, c.input, c.machine]), [['handshake', { node: 'n9', peerNode: 'node-5d2a8f' }, 'a']]);
-  assert.ok(!everywhere(page, log, form).includes(TOKEN_TEXT));
+  assert.ok(hasNoSecret(page, log, form));
   assert.equal(form.paste.value, '', 'and the invite form was not asked to be filled again');
 });
 
@@ -720,11 +754,13 @@ test('an invite accepted in a section, and the handshake after it, go to that se
   addButtons(page)[1].fire('click');
   const invite = scrims(page)[1];
   assert.ok(invite.textContent.includes('添加好友 · B'));
-  pasteInvite(acceptForm(page, invite), inviteJson());
   buttonIn(page, invite, '接受邀请').fire('click');
+  const form = acceptForm(page, invite);
+  pasteInvite(form, inviteCode());
+  form.submit.fire('click');
   await flush();
   assert.deepEqual(log.calls.map(c => [c.op, c.machine]), [['accept', 'b'], ['handshake', 'b']]);
-  assert.ok(invite.textContent.includes('好友已添加并完成互认'));
+  assert.ok(form.card.textContent.includes('已成为好友'));
 });
 
 test('a friend\'s re-handshake and removal go to the machine of the row, even when the other machine has the same node', async t => {
@@ -746,112 +782,234 @@ test('a friend\'s re-handshake and removal go to the machine of the row, even wh
   assert.deepEqual(callsOf(log, 'remove'), [[{ node: 'n1' }, 'b']]);
 });
 
-// ---- 添加好友：邀请对方与接受对方的邀请 ----
+// ---- 添加好友：邀请对方、分段与带参数打开 ----
 
-const INVITE = '{"control":"https://control.example","authKey":"hskey-auth-secret","scope":"coda-tailnet/https://control.example","peerNode":"node-5d2a8f"}';
+const INVITE = '{"control":"https://control.example","authKey":"hskey-auth-secret","scope":"coda-tailnet/https://control.example","peerNode":"node-5d2a8f","bindingToken":"bt-gen-1"}';
+const EXPIRES = 1795600000000;
 const isVisible = scrim => scrim.hidden === false;
 // 持有方明确拒绝（什么也没写），与「不确定写没写」的错误不同。
 const refusal = message => Object.assign(new Error(message), { effects: 'none' });
 const bridgeError = (code, message) => Object.assign(new Error(message), { code });
-const blocksOf = (page, scrim) => page.all(n => n.tag === 'section' && cls(n) === 'blk', scrim);
+const codeLine = (page, node) => page.all(n => cls(n).startsWith('code-line'), node)[0];
+const qrOf = (page, node) => page.all(n => cls(n) === 'qr', node)[0];
+// 同一份文字按纠错级别 M 画出来的路径：页面上的二维码应当与它一致。
+const qrPath = text => {
+  const qr = qrcode(0, 'M');
+  qr.addData(text);
+  qr.make();
+  let d = '';
+  for (let r = 0; r < qr.getModuleCount(); r++) for (let c = 0; c < qr.getModuleCount(); c++) if (qr.isDark(r, c)) d += `M${c} ${r}h1v1h-1z`;
+  return { d, count: qr.getModuleCount() };
+};
 
-test('the add-friend dialog has the two blocks in fixed places: whatever the generate state, the invite block keeps its slots and the accept form is not touched', async t => {
+test('generating shows the inviter, a QR code, the one-line code and the copy and renew buttons; the code carries what the client gave, the author and the expiry', async t => {
   let outcome = () => new Promise(() => {});
   const { page, log } = await open(t, { inviteFriend: () => outcome() });
   page.button('添加好友').fire('click');
   const invite = scrims(page)[1];
-  const [top, bottom] = blocksOf(page, invite);
-  assert.deepEqual(top.children.map(n => n.textContent.slice(0, 8)).slice(0, 2), ['邀请对方', '生成一段邀请发给']);
-  assert.equal(bottom.children[0].textContent, '接受对方的邀请');
-  assert.ok(!invite.textContent.includes('后续将支持客户端一键生成邀请'), 'the old sentence is gone');
-  const slots = () => top.children.map(n => `${n.tag}.${cls(n)}`), acceptSnapshot = [...bottom.children], generate = page.button('生成邀请'), result = top.children[3];
-  const idleSlots = slots();
-  const stable = () => {
-    assert.deepEqual(slots(), idleSlots, 'the invite block keeps its slots');
-    assert.deepEqual(blocksOf(page, invite), [top, bottom], 'the two blocks are the same two nodes');
-    assert.ok(bottom.children.length === acceptSnapshot.length && bottom.children.every((n, i) => n === acceptSnapshot[i]), 'the accept form is untouched');
-    assert.equal(top.children[3], result, 'the result area is one node whose content changes');
-    assert.ok(page.all(n => n === generate, top).length === 1, 'and so is the one button');
-  };
-  stable();
+  const generate = page.button('生成邀请码');
   assert.equal(generate.disabled, false);
-  assert.equal(result.textContent, '');
-
-  // 生成中：按钮禁用，结果区写「正在生成…」（确认框由客户端弹）。
+  assert.ok(invite.textContent.includes('生成一个邀请码，发给对方或让对方扫码') && invite.textContent.includes('24 小时内有效，只能用一次'));
+  assert.deepEqual(qrOf(page, invite), undefined);
+  // 生成中：按钮禁用，写「正在生成…」。
   const first = deferred();
   outcome = () => first.promise;
   generate.fire('click');
-  stable();
-  assert.deepEqual([generate.disabled, generate.textContent, result.textContent], [true, '生成邀请', '正在生成…']);
+  assert.deepEqual([generate.disabled, invite.textContent.includes('正在生成…')], [true, true]);
   generate.fire('click');
   assert.equal(log.invites.length, 1, 'a second click while generating does nothing');
-  // 已生成：整段邀请，一行「复制」和有效期；按钮变「再生成一个」。
-  first.resolve({ text: INVITE, expires: 1795600000000, machine: 'a', space: 's' });
+  first.resolve({ text: INVITE, expires: EXPIRES, machine: 'a', space: 's' });
   await flush();
-  stable();
-  assert.deepEqual([generate.disabled, generate.textContent], [false, '再生成一个']);
-  assert.ok(result.textContent.includes(INVITE) && result.textContent.includes('24 小时内有效，只能用一次'));
-  assert.ok(buttonIn(page, result, '复制'));
-  // 失败：结果区写错误消息，按钮「重试」。
+  const code = codeLine(page, invite).textContent;
+  assert.match(code, /^coda-friend-v1:[A-Za-z0-9_-]+$/, 'one line, no padding');
+  assert.deepEqual({ ...parseInvite(code), linkId: undefined }, { control: 'https://control.example', authKey: 'hskey-auth-secret', scope: 'coda-tailnet/https://control.example', peerNode: 'node-5d2a8f', bindingToken: 'bt-gen-1',
+    linkId: undefined, inviter: AUTHOR, expires: EXPIRES });
+  assert.ok(cls(codeLine(page, invite)).includes('mono'), 'monospace');
+  assert.ok(invite.textContent.includes(identityTitle(AUTHOR)) && invite.textContent.includes('24 小时内有效，只能用一次'));
+  assert.equal(identiconCells(page, invite), identiconPattern(AUTHOR).flat().filter(Boolean).length, 'the inviter has the identicon of the key');
+  const [svg] = page.all(n => n.tag === 'svg', qrOf(page, invite)), want = qrPath(code);
+  assert.equal(svg.namespaceURI, SVG_NS);
+  assert.equal(page.all(n => n.tag === 'path', svg)[0].attrs.d, want.d, 'the QR draws exactly this code at error correction M');
+  assert.equal(svg.attrs.viewBox, `-4 -4 ${want.count + 8} ${want.count + 8}`, 'four modules of quiet zone');
+  assert.deepEqual(page.all(n => n.tag === 'rect', svg).map(n => n.attrs.fill), ['#fff'], 'white ground');
+  assert.equal(page.all(n => n.tag === 'path', svg)[0].attrs.fill, '#000');
+  assert.ok(buttonIn(page, invite, '复制邀请码') && buttonIn(page, invite, '换一个'));
+  // 失败：写错误消息，按钮「重试」。
   outcome = () => Promise.reject(bridgeError('service_unavailable', '控制服务器没有应答'));
-  generate.fire('click');
+  buttonIn(page, invite, '换一个').fire('click');
   await flush();
-  stable();
-  assert.deepEqual([generate.disabled, generate.textContent, result.textContent], [false, '重试', '控制服务器没有应答']);
-  assert.ok(!page.text().includes('hskey-auth-secret'), 'a new try drops the old invite');
+  assert.deepEqual([generate.disabled, generate.textContent, invite.textContent.includes('控制服务器没有应答')], [false, '重试', true]);
+  assert.equal(qrOf(page, invite), undefined, 'a new try drops the old invite');
+  assert.ok(!page.text().includes(code));
   // 在确认框里取消：回到空闲，不显示错误。
   outcome = () => Promise.reject(bridgeError('canceled', '已取消'));
   generate.fire('click');
   await flush();
-  stable();
-  assert.deepEqual([generate.disabled, generate.textContent, result.textContent], [false, '生成邀请', '']);
+  assert.deepEqual([generate.disabled, generate.textContent, invite.textContent.includes('已取消')], [false, '生成邀请码', false]);
   assert.deepEqual(log.invites, [{ machine: 'a' }, { machine: 'a' }, { machine: 'a' }], 'asks for the machine of the section it was opened from');
+});
+
+test('opening the dialog for another machine drops the generated code and a generation still on its way, so one machine\'s title never shows another\'s code', async t => {
+  const first = deferred();
+  let outcome = () => ({ text: INVITE, expires: EXPIRES });
+  const { page, log } = await open(t, { machines: [A, B], inviteFriend: () => outcome() });
+  feed(log, 'a', {});
+  feed(log, 'b', {});
+  await flush();
+  addButtons(page)[0].fire('click');
+  const invite = scrims(page)[1];
+  page.button('生成邀请码').fire('click');
+  await flush();
+  assert.ok(codeLine(page, invite));
+  addButtons(page)[1].fire('click');
+  assert.ok(invite.textContent.includes('添加好友 · B'));
+  assert.equal(codeLine(page, invite), undefined, 'A\'s code is gone');
+  assert.ok(page.button('生成邀请码'));
+  outcome = () => first.promise;
+  page.button('生成邀请码').fire('click');
+  addButtons(page)[0].fire('click');
+  first.resolve({ text: INVITE, expires: EXPIRES });
+  await flush();
+  assert.equal(codeLine(page, invite), undefined, 'a result for the other machine is not shown');
+  assert.deepEqual(log.invites, [{ machine: 'a' }, { machine: 'b' }]);
+});
+
+test('a machine without an identity gives a code with no inviter, and the same code is drawn again for 换一个', async t => {
+  const { page, log } = await open(t, { inviteFriend: () => ({ text: INVITE, expires: EXPIRES }) });
+  log.watches[0].cb({ type: 'MODIFIED', entry: { owner: 'a', spec: { author: null }, status: { certificate: null, friends: [] } } });
+  await flush();
+  page.button('添加好友').fire('click');
+  const invite = scrims(page)[1];
+  page.button('生成邀请码').fire('click');
+  await flush();
+  const code = codeLine(page, invite).textContent;
+  assert.ok(!('inviter' in parseInvite(code)) && parseInvite(code).expires === EXPIRES);
+  assert.ok(invite.textContent.includes('我'));
+  buttonIn(page, invite, '换一个').fire('click');
+  await flush();
+  assert.equal(log.invites.length, 2);
+  assert.equal(codeLine(page, invite).textContent, code);
 });
 
 test('without window.coda.inviteFriend the generate button is disabled and says to open the page in the Coda client', async t => {
   const { page, log } = await open(t);
   page.button('添加好友').fire('click');
-  const invite = scrims(page)[1], [top] = blocksOf(page, invite);
-  const generate = page.button('生成邀请');
+  const invite = scrims(page)[1];
+  const generate = page.button('生成邀请码');
   assert.equal(generate.disabled, true);
-  assert.equal(top.children[3].textContent, '请在 Coda 客户端里打开好友页来生成邀请');
+  assert.ok(invite.textContent.includes('请在 Coda 客户端里打开好友页来生成邀请'));
   generate.fire('click');
   await flush();
   assert.deepEqual(log.invites, []);
   assert.equal(generate.disabled, true);
 });
 
-test('the generated invite is shown once: copied through coda.copy, kept in no page state, and gone when the dialog closes, even for a result that arrives after', async t => {
-  let outcome = () => Promise.resolve({ text: INVITE });
+test('the generated code is shown once: copied whole through coda.copy, kept in no page state, and gone when the dialog closes, even for a result that arrives after', async t => {
+  let outcome = () => Promise.resolve({ text: INVITE, expires: EXPIRES });
   const { page, log } = await open(t, { inviteFriend: () => outcome() });
   page.button('添加好友').fire('click');
-  const invite = scrims(page)[1], [top] = blocksOf(page, invite);
-  page.button('生成邀请').fire('click');
+  const invite = scrims(page)[1];
+  page.button('生成邀请码').fire('click');
   await flush();
-  assert.ok(top.textContent.includes(INVITE));
-  buttonIn(page, top, '复制').fire('click');
+  const code = codeLine(page, invite).textContent;
+  buttonIn(page, invite, '复制邀请码').fire('click');
   await flush();
-  assert.deepEqual(log.copied, [INVITE]);
-  assert.ok(buttonIn(page, top, '已复制'));
+  assert.deepEqual(log.copied, [code], 'the whole code, not the shortened view');
+  assert.ok(buttonIn(page, invite, '已复制'));
   assert.deepEqual(log.states, [], 'setState is never called');
   page.dispatch('keydown', { key: 'Escape' });
   assert.equal(invite.hidden, true);
-  assert.ok(!page.text().includes('hskey-auth-secret'), 'closed: the invite is gone from the page');
+  assert.ok(!page.text().includes(code) && qrOf(page, invite) === undefined, 'closed: the invite is gone from the page');
   page.button('添加好友').fire('click');
-  assert.equal(top.children[3].textContent, '');
-  assert.equal(page.button('生成邀请').textContent, '生成邀请');
+  assert.ok(page.button('生成邀请码'));
+  assert.ok(!invite.textContent.includes('已复制'));
 
   // 生成还没回来就关掉弹层：迟到的结果不再显示。
   const late = deferred();
   outcome = () => late.promise;
-  page.button('生成邀请').fire('click');
+  page.button('生成邀请码').fire('click');
   page.dispatch('keydown', { key: 'Escape' });
-  late.resolve({ text: INVITE });
+  late.resolve({ text: INVITE, expires: EXPIRES });
   await flush();
   page.button('添加好友').fire('click');
-  assert.ok(!page.text().includes('hskey-auth-secret'));
-  assert.equal(top.children[3].textContent, '');
+  assert.equal(qrOf(page, invite), undefined);
+  assert.ok(!page.text().includes('coda-friend-v1:'));
   assert.deepEqual(log.states, []);
+});
+
+test('a copy that fails says why, and the tabs keep each side\'s state: a generated code survives a switch to 接受邀请 and back, a recognized invite survives too', async t => {
+  const { page, log } = await open(t, { inviteFriend: () => ({ text: INVITE, expires: EXPIRES }), copy: () => { throw new Error('没有权限'); }, call: backend() });
+  page.button('添加好友').fire('click');
+  const invite = scrims(page)[1], [inviteTab, acceptTab] = ['邀请对方', '接受邀请'].map(label => buttonIn(page, invite, label));
+  const [invitePane, acceptPane] = page.all(n => n.tag === 'section' && cls(n) === 'pane', invite);
+  assert.deepEqual([invitePane.hidden, acceptPane.hidden, cls(inviteTab), inviteTab.attrs['aria-selected']], [false, true, 'on', 'true'], 'it opens on the invite side');
+  page.button('生成邀请码').fire('click');
+  await flush();
+  buttonIn(page, invite, '复制邀请码').fire('click');
+  await flush();
+  assert.ok(invite.textContent.includes('复制失败：没有权限'));
+  const code = codeLine(page, invite).textContent;
+  acceptTab.fire('click');
+  assert.deepEqual([invitePane.hidden, acceptPane.hidden, cls(acceptTab), cls(inviteTab)], [true, false, 'on', ''], 'the other side is hidden, not rebuilt');
+  const form = acceptForm(page, invite);
+  pasteInvite(form, inviteCode());
+  inviteTab.fire('click');
+  assert.equal(codeLine(page, invite).textContent, code);
+  acceptTab.fire('click');
+  assert.equal(form.card.hidden, false);
+  form.submit.fire('click');
+  await flush();
+  assert.equal(log.calls.filter(c => c.op === 'accept').length, 1);
+  assert.equal(codeLine(page, invite).textContent, code, 'accepting does not touch the generated code');
+  page.dispatch('keydown', { key: 'Escape' });
+  assert.ok(!page.text().includes(code), 'the generated code is cleared on close as before');
+});
+
+test('opened with { add: true } the page pops the add-friend dialog after its first draw, on the invite side; tab "accept" opens the accept side', async t => {
+  const gate = deferred();
+  const { page, log } = await open(t, { args: { add: true }, watch: () => gate.promise });
+  assert.equal(scrims(page)[1].hidden, true, 'nothing is drawn, so no dialog yet');
+  gate.resolve({ dispose() {} });
+  await flush();
+  const invite = scrims(page)[1];
+  assert.equal(invite.hidden, false);
+  assert.equal(cls(buttonIn(page, invite, '邀请对方')), 'on');
+  assert.equal(invite.textContent.includes('添加好友 · '), false, 'one machine: no machine in the title');
+  page.dispatch('keydown', { key: 'Escape' });
+  feed(log, 'a', { friends: [] });
+  await flush();
+  assert.equal(invite.hidden, true, 'it pops once, not on every redraw');
+
+  const accept = await open(t, { args: { add: true, tab: 'accept' } });
+  const second = scrims(accept.page)[1];
+  assert.equal(second.hidden, false);
+  assert.deepEqual([cls(buttonIn(accept.page, second, '接受邀请')), cls(buttonIn(accept.page, second, '邀请对方'))], ['on', '']);
+  for (const args of [undefined, {}, { add: false }, { add: 'true' }, { tab: 'accept' }]) assert.equal(scrims((await open(t, { args })).page)[1].hidden, true, JSON.stringify(args));
+});
+
+test('a context event with { add: true } while the page is open pops the dialog the same way; one without it does nothing', async t => {
+  const { page, log } = await open(t);
+  const [, context] = log.handlers.find(([type]) => type === 'context');
+  const invite = scrims(page)[1];
+  context({ args: { other: 1 } });
+  context({ args: undefined });
+  assert.equal(invite.hidden, true);
+  context({ args: { add: true, tab: 'accept' } });
+  assert.equal(invite.hidden, false);
+  assert.equal(cls(buttonIn(page, invite, '接受邀请')), 'on');
+  page.dispatch('keydown', { key: 'Escape' });
+  context({ args: { add: true } });
+  assert.equal(invite.hidden, false);
+  assert.equal(cls(buttonIn(page, invite, '邀请对方')), 'on', 'and it goes back to the invite side');
+});
+
+test('with several machines { add: true } opens the dialog of the first section, as the single machine\'s button would', async t => {
+  const { page, log } = await open(t, { machines: [A, B], args: { add: true } });
+  assert.equal(scrims(page)[1].hidden, false);
+  assert.ok(scrims(page)[1].textContent.includes('添加好友 · A'));
+  log.invites.length = 0;
+  const second = await open(t, { machines: [A, B], records: ['b'], args: { add: true } });
+  assert.ok(scrims(second.page)[1].textContent.includes('添加好友 · B'), 'the first section that has a record');
 });
 
 // ---- 好友详情里的「共享」 ----

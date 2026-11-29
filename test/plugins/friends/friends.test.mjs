@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { identityTitles, shortAuthor } from '@coda-console/protocol/accord';
-import { certStateOf, checked, mergeFriendRows as mergeRows, parseInvite } from '../../../plugins/friends/lib/friends.mjs';
+import { certStateOf, checked, encodeInvite, mergeFriendRows as mergeRows, parseInvite, scopeOf } from '../../../plugins/friends/lib/friends.mjs';
 import { NO_NAME, XS_A, XS_B, titleOf } from '../../helpers/accord-keys.mjs';
 
 const mergeFriendRows = (friends, extraAuthors = []) => mergeRows(friends, { titles: identityTitles([...extraAuthors, ...friends.map(friend => friend.author)]), shortAuthor });
@@ -65,6 +65,77 @@ test('parseInvite and checked take an optional peerPort under its aliases and a 
   assert.throws(() => parseInvite('{"control":"c","authKey":"k","bindingToken":"b","peerNode":"p","peerPort":70000}'), /peerPort/);
   assert.equal(parseInvite(JSON.stringify({ control: 'c', authKey: 'k', bindingToken: 'b', peerNode: 'p', scope: 's'.repeat(520) })).scope.length, 520);
   assert.throws(() => parseInvite(JSON.stringify({ control: 'c', authKey: 'k', bindingToken: 'b', peerNode: 'p', scope: 's'.repeat(521) })), /scope 太长（最多 520 字）/);
+});
+
+// ---- 邀请码 coda-friend-v1: ----
+
+const CODE = 'coda-friend-v1:';
+const base = { control: 'https://hs.example.com', authKey: 'hskey-auth-1', peerNode: 'node-1', bindingToken: 'bt-1' };
+const payloadOf = code => JSON.parse(Buffer.from(code.slice(CODE.length), 'base64url').toString());
+const codeOf = payload => CODE + Buffer.from(JSON.stringify(payload)).toString('base64url');
+
+test('encodeInvite writes one line: the prefix and an unpadded base64url of compact JSON with short keys, and parseInvite brings it back', () => {
+  const author = `ed25519:${'ab'.repeat(32)}`, expires = 1795132800000;
+  const code = encodeInvite({ ...base, author, expires });
+  assert.ok(code.startsWith(CODE) && !/[\s=+/]/.test(code), 'one line, base64url without padding');
+  assert.deepEqual(payloadOf(code), { c: base.control, k: base.authKey, n: base.peerNode, t: base.bindingToken, a: author, e: expires });
+  const invite = parseInvite(code);
+  assert.deepEqual({ ...invite, linkId: undefined }, { ...base, scope: 'coda-tailnet/https://hs.example.com', linkId: undefined, inviter: author, expires });
+  assert.match(invite.linkId, /^f-[0-9a-f]{8}$/);
+  assert.equal(parseInvite(`  ${code}\n`).bindingToken, base.bindingToken, 'surrounding whitespace is ignored');
+  // 非 ASCII 也能往返；没有邀请人与过期时刻时不带这两项。
+  const plain = parseInvite(encodeInvite({ ...base, peerNode: '节点-一' }));
+  assert.equal(plain.peerNode, '节点-一');
+  assert.ok(!('inviter' in plain) && !('expires' in plain));
+  assert.deepEqual(Object.keys(payloadOf(encodeInvite(base))), ['c', 'k', 'n', 't']);
+});
+
+test('an expiry of 0 is kept, written and read back: the field counts when it is there, not when it is truthy', () => {
+  const code = encodeInvite({ ...base, expires: 0 });
+  assert.equal(payloadOf(code).e, 0);
+  assert.equal(parseInvite(code).expires, 0);
+  assert.equal(parseInvite(codeOf({ c: 'c', k: 'k', n: 'n', t: 't', e: 0 })).expires, 0);
+});
+
+test('the scope is derived from the control address like the client does, and is only written (as s) when it differs', () => {
+  assert.equal(scopeOf(' https://hs.example.com// '), 'coda-tailnet/https://hs.example.com');
+  assert.equal(scopeOf('https://controlplane.tailscale.com'), 'coda-tailnet/https://controlplane.tailscale.com');
+  assert.equal(scopeOf('https://login.tailscale.com'), 'coda-tailnet/https://controlplane.tailscale.com');
+  assert.equal(scopeOf(''), 'coda-tailnet/https://controlplane.tailscale.com');
+  for (const [control, scope] of [['https://hs.example.com', 'coda-tailnet/https://hs.example.com'], ['https://hs.example.com/', 'coda-tailnet/https://hs.example.com'],
+    ['https://controlplane.tailscale.com', 'coda-tailnet/https://controlplane.tailscale.com'], ['https://login.tailscale.com', 'coda-tailnet/https://controlplane.tailscale.com']]) {
+    const code = encodeInvite({ ...base, control, scope });
+    assert.ok(!('s' in payloadOf(code)), `${control}: the derived scope is not written`);
+    assert.equal(parseInvite(code).scope, scope, control);
+    assert.equal(parseInvite(codeOf({ c: control, k: 'k', n: 'n', t: 't' })).scope, scope, `${control}: an unwritten scope is derived`);
+  }
+  const custom = encodeInvite({ ...base, scope: 'room-7' });
+  assert.equal(payloadOf(custom).s, 'room-7');
+  assert.equal(parseInvite(custom).scope, 'room-7');
+});
+
+test('a bad invite code is refused in Chinese: broken base64url, not JSON, not an object, wrong types, an unknown version, missing fields', () => {
+  assert.throws(() => parseInvite(`${CODE}%%%`), /base64url/);
+  assert.throws(() => parseInvite(CODE), /base64url/);
+  assert.throws(() => parseInvite(`${CODE}a`), /base64url/, 'a length that cannot be base64');
+  assert.throws(() => parseInvite(`${CODE}${Buffer.from('not json').toString('base64url')}`), /不是合法的 JSON/);
+  assert.throws(() => parseInvite(`${CODE}${Buffer.from([0xff, 0xfe]).toString('base64url')}`), /base64url/, 'not UTF-8');
+  assert.throws(() => parseInvite(codeOf([1])), /须是对象/);
+  assert.throws(() => parseInvite(codeOf({ c: 1, k: 'k', n: 'n', t: 't' })), /c 须是文本/);
+  assert.throws(() => parseInvite(codeOf({ c: 'c', k: 'k', n: 'n', t: 't', e: 'soon' })), /过期时刻/);
+  assert.throws(() => parseInvite(codeOf({ k: 'k', n: 'n', t: 't' })), /缺少 control/);
+  assert.throws(() => parseInvite(codeOf({ c: 'c', k: 'k', n: 'n' })), /缺少 bindingToken/);
+  assert.throws(() => parseInvite('coda-friend-v2:abc'), /不认识这个版本/);
+  assert.throws(() => parseInvite('coda-friend-v:abc'), /缺少 control/, 'not a versioned code: read as plain text as before');
+});
+
+test('the old JSON, coda-friend:// links and key=value lines are still read, and carry no inviter or expires', () => {
+  const json = parseInvite(JSON.stringify({ ...base, scope: 'room' }));
+  assert.deepEqual([json.control, json.scope, json.peerNode], [base.control, 'room', base.peerNode]);
+  const lines = parseInvite('control=https://c.example\nauthKey=k\nbindingToken=b\npeerNode=p');
+  assert.equal('scope' in lines, false, 'no scope is invented for old invites');
+  const url = parseInvite('coda-friend://x?control=https%3A%2F%2Fc.example&authKey=k1&bindingToken=bt1&peerNode=p1');
+  for (const invite of [json, lines, url]) assert.ok(!('inviter' in invite) && !('expires' in invite));
 });
 
 test('mergeFriendRows builds rows only from the friend table, titles them from the key, and sorts conflicts, pending, then bound', () => {
