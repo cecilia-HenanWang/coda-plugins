@@ -28,10 +28,10 @@ const feed = (log, entries, type = 'ADDED') => { for (const entry of entries) lo
 // 默认给这些测试里出现的型号都标每千 Token 1 美元（每百万 1000 美元），金额好心算；`{ priced: false }` 就一个价格记录也不给。
 const NAMES = ['opus', 'gpt-5', 'gpt-5-2025', 'gpt-5-latest', 'solo', 'claude-opus-5-5', 'opus-5', 'tiny', 'big', 'idle', 'openai-responses', 'gpt‮-5', ...Array.from({ length: 7 }, (_, i) => `plain-${i}`)];
 const flat = Object.fromEntries(NAMES.map(name => [name, [1000, 1000, 1000, 1000]]));
-async function open(t, entries, { priced = true, ...options } = {}) {
+async function open(t, entries, { priced = true, now = NOW, ...options } = {}) {
   if (priced) entries = [...entries, pricesOf(X, flat)];
   mock.timers.reset();
-  mock.timers.enable({ apis: ['Date'], now: NOW });
+  mock.timers.enable({ apis: ['Date'], now });
   t.after(() => mock.timers.reset());
   const host = fakeCoda(options);
   const page = await openPage(t, 'plugins/token-board/view/app.mjs', host.coda);
@@ -210,8 +210,8 @@ test('各处金额：「我」副行、好友榜副行（Token 仍是主数字�
   const { page } = await open(t, [...friendsOf(), pricesOf(X, { opus: [1000, 0, 0, 0] }, { source: 'builtin', fetchedAt: null }), pricesOf(Y, { opus: [2000, 0, 0, 0] })], { priced: false });
   assert.deepEqual(texts(page, 'sub'), ['≈ $2.60 按 API 价 · 2 个回合']);
   const rows = page.all(n => n.attrs?.class?.startsWith('row'));
-  assert.deepEqual(rows.map(r => r.children[0].children[1].children[1].textContent), ['≈ $2.60 · 2 回合', '≈ $0.10 · 1 回合']);
-  assert.deepEqual(rows.map(r => r.children[0].children[2].textContent), ['1.30K', '50']);
+  assert.deepEqual(rows.map(r => page.all(n => n.attrs?.class === 's num', r)[0].textContent), ['≈ $2.60 · 2 回合', '≈ $0.10 · 1 回合']);
+  assert.deepEqual(rows.map(r => page.all(n => n.attrs?.class === 'amt num', r)[0].textContent), ['1.30K', '50']);
   const amount = heads(page)[0].children[0].children.find(c => c.attrs?.class === 'num secondary');
   assert.equal(amount.textContent, '1.30K · $2.60');
   assert.deepEqual(amount.children.filter(c => typeof c !== 'string').map(c => [c.tag, c.textContent]), [['b', '$2.60']]);
@@ -380,4 +380,155 @@ test('展开：总数大于 0 而该型号只有回合（0 Token）时占比写 
   const { page } = await open(t, [stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [row({ agent: 'claude', asked: 'big', served: 'big', input: 100 }), row({ agent: 'claude', asked: 'idle', turns: 2, reportedTurns: 2 })] })]);
   headOf(page, 'idle').fire('click');
   assert.deepEqual(facts(page), ['≈ $0 · 2 回合 · 占 0%']);
+});
+
+// ——— 趋势图：「我」卡片和好友榜之间，每人一条累计 Token 折线 ———
+
+const HOUR = 3_600_000;
+const svgOf = page => page.all(n => n.tag === 'svg')[0];
+const groups = page => page.all(n => n.attrs?.class === 'line');
+const rowsOf = page => page.all(n => n.attrs?.class?.startsWith('row'));
+const dotsIn = (page, row) => page.all(n => n.attrs?.class === 'dot', row);
+const rowButton = (page, index) => rowsOf(page)[index].children[0];
+const strokes = page => groups(page).map(g => g.children[0].style.stroke);
+const D = `ed25519:${'d'.repeat(64)}`;
+const friendBoard = (extra = []) => [stateOf(X, { author: A, friends: [B, C], lastSyncAt: DAY + HOUR }),
+  ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 1000)] }), ...usageOf(Y, { author: A, sourceId: 'y', buckets: [bucket(DAY + 3 * HOUR + 60_000, 300)] }),
+  mirrorToday(X, B, 'phone', [bucket(DAY + 2 * HOUR, 50)]), mirrorToday(X, C, 'tab', [bucket(DAY + HOUR, 2000)]), ...extra];
+
+test('趋势图：在「我」卡片与好友榜之间，标题「今天累计」，每人一条线、末端一个圆点，「我」在最上层、线更粗；线的颜色和榜单行的色点一致', async t => {
+  const { page } = await open(t, friendBoard());
+  const sections = page.all(n => n.tag === 'section').map(n => n.children[0].textContent.split(' ·')[0]);
+  assert.deepEqual(sections, ['我', '今天累计', '好友榜添加好友']);
+  assert.equal(svgOf(page).attrs.viewBox, '0 0 360 200');
+  assert.equal(svgOf(page).attrs.width, '100%');
+  assert.equal(groups(page).length, 3);
+  assert.ok(groups(page).every(g => g.children.length === 2 && g.children[0].tag === 'polyline' && g.children[1].tag === 'circle'), '折线加末端圆点');
+  const rows = rowsOf(page);
+  assert.deepEqual(rows.map(row => dotsIn(page, row).length), [1, 1, 1]);
+  const [c, me, b] = rows.map(row => dotsIn(page, row)[0].style.background);
+  assert.ok(me.startsWith('var(--coda-accent'), '「我」用强调色');
+  assert.ok(c.startsWith('var(--coda-orange') && b.startsWith('var(--coda-green'), '好友按榜单顺序从色板里取（榜单顺序：C 2.00K、我 1.30K、B 50）');
+  assert.deepEqual(strokes(page), [c, b, me], '线与色点同色；「我」最后画，在最上层');
+  assert.deepEqual(groups(page).map(g => g.children[1].style.fill), [c, b, me], '末端圆点同色');
+  assert.deepEqual(groups(page).map(g => g.children[0].attrs['stroke-width']), ['1.8', '1.8', '2.5']);
+  assert.equal(groups(page).every(g => g.attrs.opacity === undefined), true);
+});
+
+test('趋势图：榜单前 8 位和「我」才画线；色板用完循环；没画线的行也没有色点', async t => {
+  const authors = Array.from({ length: 10 }, (_, i) => `ed25519:${'123456789d'[i].repeat(64)}`);
+  const entries = [stateOf(X, { author: A, friends: authors }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 5)] }),
+    ...authors.map((author, i) => mirrorToday(X, author, `p${i}`, [bucket(DAY + 1000, 1000 - i * 10)]))];
+  const { page } = await open(t, entries);
+  const rows = rowsOf(page);
+  assert.equal(rows.length, 11);
+  assert.equal(groups(page).length, 9, '榜单前 8 位的好友加「我」');
+  const dots = rows.map(row => dotsIn(page, row).map(d => d.style.background.replace(/^var\(--coda-(\w+),.*/, '$1')));
+  assert.deepEqual(dots.map(d => d[0] ?? null), ['orange', 'green', 'pink', 'purple', 'teal', 'orange', 'green', 'pink', null, null, 'accent'], '前 8 位好友轮着取色，「我」是强调色');
+  assert.deepEqual(strokes(page), [...rows.slice(0, 8).map(row => dotsIn(page, row)[0].style.background), dotsIn(page, rows[10])[0].style.background]);
+});
+
+test('趋势图：y 轴 3～5 条横向网格，刻度用 Token 格式；x 轴今天写 0、6、12、18、24；所有人都没有用量不画图，只有「我」也照常画', async t => {
+  const { page } = await open(t, friendBoard());
+  const grid = page.all(n => n.attrs?.class === 'grid');
+  assert.ok(grid.length >= 3 && grid.length <= 5);
+  assert.deepEqual(texts(page, 'ylabel'), ['0', '500', '1.00K', '1.50K', '2.00K']);
+  assert.deepEqual(texts(page, 'xlabel'), ['0', '6', '12', '18', '24']);
+  assert.equal(page.all(n => n.tag === 'h2' && n.textContent === '今天累计').length, 1);
+  for (const entries of [[], [stateOf(X, { author: A, friends: [B] })], friendBoard().slice(0, 1)]) {
+    const none = await open(t, entries);
+    assert.equal(svgOf(none.page), undefined);
+    assert.ok(!none.page.text().includes('今天累计'));
+    assert.deepEqual(none.page.all(n => n.attrs?.class === 'dot'), []);
+  }
+  const alone = await open(t, [stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: mac })]);
+  assert.equal(groups(alone.page).length, 1);
+  assert.equal(groups(alone.page)[0].children[0].attrs['stroke-width'], '2.5');
+});
+
+test('趋势图：点榜单一行，明细照旧展开，同时突出这个人的线、其他线变淡（0.18）；再点取消；展开与突出在重画后保留', async t => {
+  const { page, log } = await open(t, friendBoard());
+  const opacity = () => groups(page).map(g => g.attrs.opacity);
+  rowButton(page, 2).fire('click');   // B：第 3 行
+  assert.equal(page.all(n => n.attrs?.class === 'detail').length, 1, '明细照旧展开');
+  assert.deepEqual(opacity(), ['0.18', undefined, '0.18'], '只有 B 的线（画在第 2 位）不变淡');
+  feed(log, friendBoard().slice(0, 1), 'MODIFIED');
+  await flush();
+  assert.deepEqual(opacity(), ['0.18', undefined, '0.18'], '重画后仍突出');
+  assert.equal(page.all(n => n.attrs?.class === 'detail').length, 1);
+  rowButton(page, 1).fire('click');   // 换成「我」
+  assert.deepEqual(opacity(), ['0.18', '0.18', undefined]);
+  rowButton(page, 1).fire('click');
+  assert.deepEqual(opacity(), [undefined, undefined, undefined], '再点一次取消突出');
+});
+
+test('趋势图：按下或移动出现竖线和浮层（时刻、各人按 Token 从大到小、色点同线色），松手、指针离开、取消都收起；图区设 touch-action: pan-y', async t => {
+  const { page } = await open(t, friendBoard());
+  const svg = svgOf(page), tip = () => page.all(n => n.attrs?.class === 'tip')[0], cursor = () => page.all(n => n.attrs?.class === 'cursor')[0];
+  assert.equal(svg.style.touchAction, 'pan-y');
+  assert.equal(tip().style.display, 'none');
+  assert.equal(cursor().style.display, 'none');
+  const names = rowsOf(page).map(row => page.all(n => n.attrs?.class === 'truncate', row)[0].textContent);   // C、我、B
+  const rowsIn = () => page.all(n => n.attrs?.class === 'tip-row', tip()).map(row => [row.children[1].textContent, row.children[2].textContent]);
+  svg.fire('pointerdown', { clientX: 80 });   // 03:00 的桶
+  assert.notEqual(tip().style.display, 'none');
+  assert.notEqual(cursor().style.display, 'none');
+  assert.equal(tip().children[0].textContent, '03:00');
+  assert.deepEqual(rowsIn(), [[names[0], '2.00K'], ['我', '1.30K'], [names[2], '50']]);
+  assert.deepEqual(page.all(n => n.attrs?.class === 'dot', tip()).map(d => d.style.background), [strokes(page)[0], strokes(page)[2], strokes(page)[1]]);
+  assert.equal(cursor().attrs.x1, cursor().attrs.x2);
+  svg.fire('pointermove', { clientX: 60 });   // 01:30 的桶
+  assert.equal(tip().children[0].textContent, '01:30');
+  assert.deepEqual(rowsIn(), [[names[0], '2.00K'], ['我', '1.00K'], [names[2], '0']]);
+  svg.fire('pointerup');
+  assert.equal(tip().style.display, 'none');
+  assert.equal(cursor().style.display, 'none');
+  for (const end of ['pointercancel', 'pointerleave']) {
+    svg.fire('pointermove', { clientX: 200 });
+    assert.notEqual(tip().style.display, 'none');
+    svg.fire(end);
+    assert.equal(tip().style.display, 'none', end);
+    assert.equal(cursor().style.display, 'none', end);
+  }
+  svg.fire('pointermove', { clientX: 5000 });
+  assert.equal(tip().children[0].textContent, '04:00', '拖到图外取最后一个桶（到现在为止）');
+});
+
+test('趋势图：跟着顶栏分段切换，标题和横轴随之变；近 7 天、近 30 天的浮层写 MM-DD，横轴首日、中间、「今天」', async t => {
+  const { page, log } = await open(t, friendBoard());
+  log.handlers.header({ id: '7d' });
+  await flush();
+  assert.equal(page.all(n => n.tag === 'h2' && n.textContent === '近 7 天累计').length, 1);
+  assert.deepEqual(texts(page, 'xlabel'), ['11-14', '11-17', '今天']);
+  assert.equal(groups(page).length, 3);
+  svgOf(page).fire('pointerdown', { clientX: 5000 });
+  assert.equal(page.all(n => n.attrs?.class === 'tip')[0].children[0].textContent, '11-20');
+  assert.deepEqual(page.all(n => n.attrs?.class === 'tip-row').map(row => row.children[2].textContent), ['2.00K', '1.30K', '50']);
+  log.handlers.header({ id: '30d' });
+  await flush();
+  assert.equal(page.all(n => n.tag === 'h2' && n.textContent === '近 30 天累计').length, 1);
+  assert.deepEqual(texts(page, 'xlabel'), ['10-22', '11-05', '今天']);
+  log.handlers.header({ id: 'today' });
+  await flush();
+  assert.equal(page.all(n => n.tag === 'h2' && n.textContent === '今天累计').length, 1);
+  assert.deepEqual(texts(page, 'xlabel'), ['0', '6', '12', '18', '24']);
+});
+
+test('趋势图：今天的横轴是当地零点到次日零点，夏令时切换日是 23 或 25 小时；折线、游标、钟点刻度同一个坐标映射', async t => {
+  const saved = process.env.TZ;
+  t.after(() => { if (saved === undefined) delete process.env.TZ; else process.env.TZ = saved; });
+  process.env.TZ = 'America/New_York';
+  // [当地零点, 现在, 月份, 当地 6 点和 12 点离零点几小时, 全天几小时]
+  for (const [midnight, now, month, sixAt, noonAt, hours] of [[Date.UTC(2026, 2, 8, 5), Date.UTC(2026, 2, 8, 20), '2026-03', 5, 11, 23], [Date.UTC(2026, 10, 1, 4), Date.UTC(2026, 10, 1, 20), '2026-11', 7, 13, 25]]) {
+    const six = bucket(midnight + sixAt * HOUR, 500);   // 当地 6:00 的用量，落在第 2 * sixAt 个半点桶
+    const { page } = await open(t, [stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [six, bucket(midnight + HOUR, 100)], now, month })], { now });
+    const x = f => (40 + f * 306).toFixed(1);
+    const labelX = Object.fromEntries(page.all(n => n.attrs?.class === 'xlabel').map(n => [n.textContent, n.attrs.x]));
+    assert.deepEqual(labelX, { 0: x(0), 6: x(sixAt / hours), 12: x(noonAt / hours), 18: x((noonAt + 6) / hours), 24: x(1) }, `${hours} 小时的一天`);
+    const points = groups(page)[0].children[0].attrs.points.split(' ').map(point => point.split(',')[0]);
+    assert.equal(points[2 * sixAt], labelX[6], '当地 6 点的桶和「6」刻度在同一个位置');
+    svgOf(page).fire('pointerdown', { clientX: Number(labelX[6]) });
+    assert.equal(page.all(n => n.attrs?.class === 'tip')[0].children[0].textContent, '06:00');
+    assert.equal(page.all(n => n.attrs?.class === 'cursor')[0].attrs.x1, labelX[6], '游标也落在同一处');
+  }
 });

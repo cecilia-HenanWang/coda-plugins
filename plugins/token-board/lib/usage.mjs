@@ -398,15 +398,20 @@ const byName = (a, b) => (text(a) < text(b) ? -1 : text(a) > text(b) ? 1 : 0);
  * 按型号名（modelName）聚合：同名的行合成一行，名下按请求项（asked、接口种类）分开列出，按 Agent 分开列出；轮数按 settleTurns 记在请求项上，
  * 型号行的轮数是它名下请求项之和，同一轮只算一次。`add` 收一行（`{ agent, api, asked, served, model, ...计数 }`），
  * `addModel` 收另一份 `result().models` 里的一项，合并多台、多个来源时用。
+ * 给了 `bucketOf`（行的 `start` → 时间桶序号，见 trendBuckets）就在累加每一行的同时按桶记四项 Token 的合计：`series` 是 `Map<桶序号, Token>`，
+ * `addSeries` 并入另一份，`result()` 多带一个 `series`；不给就不记。曲线的终点因此就是 `totalTokens`。
+ * 日归档顶替的行（`archived`）只有整天的量、没有时刻，不在这里记，由 archiveSeries 另摊。
  */
 export class Tally {
-  constructor() { this.sum = zero(); this.rows = new Map(); this.cells = new Map(); this.agents = new Map(); }
+  constructor(bucketOf) { this.bucketOf = bucketOf; this.series = new Map(); this.sum = zero(); this.rows = new Map(); this.cells = new Map(); this.agents = new Map(); }
   add(row) {
     add(this.sum, row);
+    if (this.bucketOf && !row.archived) { const bucket = this.bucketOf(row.start); this.series.set(bucket, (this.series.get(bucket) ?? 0) + total(row)); }
     const key = JSON.stringify([row.agent ?? null, identityKey(row)]);
     if (!this.rows.has(key)) this.rows.set(key, { agent: row.agent ?? null, api: row.api ?? null, asked: row.asked ?? null, served: row.served ?? null, same: row.same ?? null, model: row.model ?? null, ...zero() });
     add(this.rows.get(key), row);
   }
+  addSeries(series) { for (const [bucket, tokens] of series ?? []) this.series.set(bucket, (this.series.get(bucket) ?? 0) + tokens); }
   addModel(model) {
     add(this.sum, model);
     for (const item of model.items ?? []) this.put(this.cells, model.model, item.api, item.asked, item);
@@ -442,7 +447,7 @@ export class Tally {
       items: model.items.sort((a, b) => byCount(a, b) || byName(a.asked, b.asked) || byName(a.api, b.api)),
       agents: model.agents.sort((a, b) => byCount(a, b) || byName(a.agent, b.agent)) }))
       .sort((a, b) => byCount(a, b) || (a.model < b.model ? -1 : 1));
-    return { ...this.sum, totalTokens: total(this.sum), models: list };
+    return { ...this.sum, totalTokens: total(this.sum), models: list, ...(this.bucketOf && { series: new Map(this.series) }) };
   }
 }
 
@@ -478,12 +483,29 @@ function remoteRows({ days, today }, from, to) {
     if (today && today.windowStart <= Math.max(from, day.start) && today.windowEnd >= Math.min(to, dayEnd)) continue;
     if (day.start + DAY_MS / 2 < from) continue;
     archived.add(day.start);
-    rows.push(...day.rows.map(row => ({ ...row, start: day.start })));
+    rows.push(...day.rows.map(row => ({ ...row, start: day.start, archived: true })));
   }
   for (const slot of today?.slots ?? []) {
     if (slot.start >= from && slot.start < to && !archived.has(Math.floor(slot.start / DAY_MS) * DAY_MS)) rows.push(...slot.rows.map(row => ({ ...row, start: slot.start })));
   }
   return rows;
+}
+
+// 趋势里被日归档顶替的那一天：整天的量不能记在 UTC 零点（会在那一刻出现台阶）。这个来源有曲线的话，这一天的曲线槽照各自的槽起点记；
+// 归档量比这些槽多出的部分：曲线结束（windowEnd）落在这一天之内（曲线还没同步到这一天的后半），记进曲线 windowEnd 所在的桶，夹在窗口之内；
+// 否则（没有曲线，或曲线和这一天错开：这一天在 windowEnd 之前就过完、多的是曲线窗口之前的用量，或在它之后才开始）记进 max(日零点, from) 所在的桶。槽比归档还多时多出的不记，总量始终等于归档量。
+function archiveSeries(target, rows, from, to, bucketOf) {
+  const series = new Map(), put = (at, tokens) => { const bucket = bucketOf(at); series.set(bucket, (series.get(bucket) ?? 0) + tokens); };
+  const curve = target.today;
+  for (const [day, list] of Map.groupBy(rows.filter(row => row.archived), row => row.start)) {
+    let left = list.reduce((sum, row) => sum + total(row), 0);
+    for (const slot of (curve?.slots ?? []).filter(slot => Math.floor(slot.start / DAY_MS) * DAY_MS === day).sort((a, b) => a.start - b.start)) {
+      const used = Math.min(left, slot.rows.reduce((sum, row) => sum + total(row), 0));
+      put(slot.start, used); left -= used;
+    }
+    put(curve && day <= curve.windowEnd && curve.windowEnd < day + DAY_MS ? Math.min(curve.windowEnd, to - 1) : Math.max(day, from), left);
+  }
+  return series;
 }
 
 /**
@@ -497,16 +519,17 @@ function remoteRows({ days, today }, from, to) {
  * 按总 Token 降序，平局按回合数降序、再按 author 升序。
  * `sources` 是每个 (author, sourceId) 的合计 `{ author, sourceId, local, ...合计与分模型 }`：`local` 是这台自己的本机数据；`todayVersion` 是这个来源当天曲线记录（coda/token-today）的版本，没有这条记录就没有这个字段。
  * `localBuckets` 为 null 表示本机用量没读到：不交出本机来源。多台机器读到同一批记录时，页面按它去重（见 merge.mjs）。
+ * 给了 `bucketOf`，每个来源和每个作者的结果多带按时间桶的 Token（Tally 的 `series`），作者的是它名下各来源的合计。
  */
-export function aggregateLeaderboard({ selfAuthor, selfSourceId, excludedSourceIds = [], localBuckets = [], legacyUsageRecords = [], dayRecords = [], todayRecords = [], friends = [], from, to, person }) {
+export function aggregateLeaderboard({ selfAuthor, selfSourceId, excludedSourceIds = [], localBuckets = [], legacyUsageRecords = [], dayRecords = [], todayRecords = [], friends = [], from, to, person, bucketOf }) {
   const known = new Set(friends.map(friend => friend?.author).filter(author => typeof author === 'string' && author));
   if (selfAuthor) known.add(selfAuthor);
   // 本机用量没读到（localBuckets 为 null）时，没有本机数据可以优先：自己发布过的副本照常算，也不交出本机来源。
   const excluded = new Set(localBuckets ? [selfSourceId, ...excludedSourceIds] : excludedSourceIds);
 
-  const tallies = new Map([...known].map(author => [author, new Tally()]));
+  const tallies = new Map([...known].map(author => [author, new Tally(bucketOf)]));
   const shared = new Set();
-  const localTally = new Tally();
+  const localTally = new Tally(bucketOf);
   if (selfAuthor && localBuckets) for (const row of localRows(filterBucketsByPerson(localBuckets, person), from, to)) localTally.add(row);
 
   const sources = new Map();
@@ -542,14 +565,17 @@ export function aggregateLeaderboard({ selfAuthor, selfSourceId, excludedSourceI
   if (selfAuthor && localBuckets) {
     const result = localTally.result();
     for (const model of result.models) tallies.get(selfAuthor).addModel(model);
+    tallies.get(selfAuthor).addSeries(localTally.series);
     breakdown.push({ author: selfAuthor, sourceId: selfSourceId, local: true, ...result });
   }
   for (const target of sources.values()) {
     shared.add(target.author);
-    const tally = new Tally();
-    for (const row of target.current ? remoteRows(target, from, to) : target.legacy) tally.add(row);
+    const tally = new Tally(bucketOf), rows = target.current ? remoteRows(target, from, to) : target.legacy;
+    for (const row of rows) tally.add(row);
+    if (bucketOf) tally.addSeries(archiveSeries(target, rows, from, to, bucketOf));
     const result = tally.result();
     for (const model of result.models) tallies.get(target.author).addModel(model);
+    tallies.get(target.author).addSeries(tally.series);
     breakdown.push({ author: target.author, sourceId: target.sourceId, local: false, ...(target.todayVersion === null ? {} : { todayVersion: target.todayVersion }), ...result });
   }
 
@@ -592,4 +618,20 @@ export function rangeWindow(range, now) {
   const days = range === 'today' ? 0 : range === '30d' ? 29 : 6;
   const d = new Date(now);
   return { from: new Date(d.getFullYear(), d.getMonth(), d.getDate() - days).getTime(), to: now + 1 };
+}
+
+/**
+ * 趋势图的时间桶：`starts` 是各桶的起点（升序），`indexOf(start)` 把一行的 `start` 归入桶（取起点不晚于它的最后一个桶，早于窗口的归入第一个），给 Tally 的 `bucketOf`。
+ * 今天：从 `from`（当地零点）起每 SLOT_MS 一桶，到包含 `to - 1` 的那一桶；超限的记录是 60 分钟一槽，按槽起点落进 30 分钟桶。
+ * 近 7 天、近 30 天：每个当地日期一桶；日归档的行记在 UTC 零点上，落进它在当地的那一天。
+ */
+export function trendBuckets(range, from, to) {
+  const starts = [];
+  if (range === 'today') for (let start = from; start < to; start += SLOT_MS) starts.push(start);
+  else {
+    const first = new Date(from);
+    for (let day = 0, start = from; start < to; start = new Date(first.getFullYear(), first.getMonth(), first.getDate() + ++day).getTime()) starts.push(start);
+  }
+  const indexOf = start => { let low = 0, high = starts.length - 1; while (low < high) { const middle = (low + high + 1) >> 1; if (starts[middle] <= start) low = middle; else high = middle - 1; } return low; };
+  return { starts, indexOf };
 }

@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
+import { buildTodayBody, rangeWindow, SLOT_MS } from '../../../plugins/token-board/lib/usage.mjs';
 import { DIGITS, NO_NAME, SAKURA, XS_A, XS_B } from '../../helpers/accord-keys.mjs';
 import { A, B, C, DAY, NOW, X, Y, bucket, mirrorDay, mirrorOf, mirrorToday, stateOf, usageOf } from './boards.mjs';
 
@@ -211,4 +212,134 @@ test('同名设备的区分标签相撞：尾号相同向左加位，生成的�
   assert.deepEqual(name.machines, ['Mac · -abcd', 'Mac · 1234', 'Mac · abcd'], '生成的标签不与原名「Mac · abcd」相同');
   assert.equal(name.totalTokens, 111);
   assertConserved(name);
+});
+
+// ——— 趋势：每个人一列累计 Token，和榜单、「我」的合计出自同一次聚合 ———
+
+const HOUR = 3_600_000, DAYS = 86_400_000;
+// 在某个时区里按当地时间取窗口再汇总；用完还原时区。
+function trendIn(zone, range, now, entries) {
+  const saved = process.env.TZ;
+  process.env.TZ = zone;
+  try { return summarize(entries, { ...rangeWindow(range, now), range }); } finally { if (saved === undefined) delete process.env.TZ; else process.env.TZ = saved; }
+}
+const lineOf = (summary, author) => summary.trend.lines.find(line => line.author === author).cumulative;
+const monotone = list => list.every((value, i) => i === 0 || value >= list[i - 1]);
+
+test('趋势·今天：桶从当地 0 点到当前槽结束，累计不减，终点是榜单上的 Token 总量；没有用量的槽沿用上一个值', () => {
+  const summary = trendIn('UTC', 'today', NOW, [stateOf(X, { author: A, friends: [B] }),
+    ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 100), bucket(DAY + 3 * HOUR + 10 * 60_000, 40)] }),
+    mirrorToday(Y, B, 'phone', [bucket(DAY + 3 * HOUR, 7)])]);
+  const { starts } = summary.trend;
+  assert.equal(starts[0], DAY, '从当地 0 点开始');
+  assert.deepEqual(starts.slice(0, 3), [DAY, DAY + SLOT_MS, DAY + 2 * SLOT_MS]);
+  assert.ok(starts.at(-1) <= NOW && starts.at(-1) + SLOT_MS > NOW, '到当前槽（含 now 的那槽）为止');
+  assert.equal(starts.length, 9);
+  assert.deepEqual(lineOf(summary, null), [100, 100, 100, 100, 100, 100, 140, 140, 140]);
+  assert.deepEqual(lineOf(summary, B), [0, 0, 0, 0, 0, 0, 7, 7, 7]);
+  for (const line of summary.trend.lines) assert.ok(monotone(line.cumulative));
+  assert.equal(lineOf(summary, null).at(-1), summary.mine.totalTokens);
+  assert.equal(lineOf(summary, B).at(-1), summary.board.entries.find(entry => entry.author === B).totalTokens);
+});
+
+test('趋势·今天：超限的记录是 60 分钟一槽，按槽起点落进 30 分钟桶，终点仍是总量', () => {
+  const big = Array.from({ length: 24 }, (_, i) => ({ ...bucket(DAY + i * 600_000, 1), model: `m${i}`, agent: `a${i}` }));
+  const body = buildTodayBody(big, { now: NOW, maxBytes: 700 });
+  assert.equal(body.slotMs, HOUR);
+  const summary = trendIn('UTC', 'today', NOW, [stateOf(X, { author: A, friends: [B] }), mirrorOf(Y, { author: B, kind: 'coda/token-today', id: 'phone', version: 1, body })]);
+  assert.equal(lineOf(summary, B).at(-1), 24);
+  assert.deepEqual(lineOf(summary, B).slice(0, 4), [6, 6, 12, 12], '0:00、1:00 两个 60 分钟槽各 6 个十分钟桶');
+});
+
+test('趋势·近 7 天、近 30 天：按当地日期分桶，日归档与曲线拼接不双计，每条线的终点等于 summarize 给的总量', () => {
+  const mine = [bucket(DAY - 3 * DAYS + HOUR, 100), bucket(DAY - DAYS + 2 * HOUR, 200), bucket(DAY + 1000, 300), bucket(DAY + 3 * HOUR, 40)];
+  const phone = [bucket(DAY - 2 * DAYS + HOUR, 50), bucket(DAY - DAYS + HOUR, 5), bucket(DAY + 1000, 80)];
+  const entries = [stateOf(X, { author: A, friends: [B] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [...mine, bucket(DAY - 15 * DAYS, 9)] }),
+    mirrorDay(Y, B, 'phone', phone), mirrorToday(Y, B, 'phone', phone)];
+  const week = trendIn('UTC', '7d', NOW, entries);
+  assert.deepEqual(week.trend.starts, Array.from({ length: 7 }, (_, i) => DAY + (i - 6) * DAYS));
+  assert.deepEqual(lineOf(week, null), [0, 0, 0, 100, 100, 300, 640], '昨天的数据同时在日归档与曲线里，只算一次');
+  assert.deepEqual(lineOf(week, B), [0, 0, 0, 0, 50, 55, 135]);
+  for (const view of [week, trendIn('UTC', '30d', NOW, entries)]) {
+    assert.equal(lineOf(view, null).at(-1), view.mine.totalTokens);
+    assert.equal(lineOf(view, B).at(-1), view.board.entries.find(entry => entry.author === B).totalTokens);
+    for (const line of view.trend.lines) assert.ok(monotone(line.cumulative));
+  }
+  const month = trendIn('UTC', '30d', NOW, entries);
+  assert.equal(month.trend.starts.length, 30);
+  assert.equal(lineOf(month, null)[14], 9, '15 天前的用量落在第 15 个桶');
+  assert.equal(month.mine.totalTokens, 649);
+});
+
+test('趋势：日归档的行记在 UTC 零点，按它落在当地的哪一天归入；落在窗口之前的并进第一天，终点不丢', () => {
+  const now = Date.UTC(2026, 10, 25, 12);
+  const phone = [bucket(Date.UTC(2026, 10, 19, 1), 3), bucket(Date.UTC(2026, 10, 22, 1), 100)];
+  const entries = [stateOf(X, { author: A, friends: [B] }), mirrorDay(Y, B, 'phone', phone)];
+  const east = trendIn('Asia/Shanghai', '7d', now, entries);
+  assert.deepEqual(lineOf(east, B), [3, 3, 3, 103, 103, 103, 103], 'UTC+8：UTC 日零点是当地 8 点，仍是同一天');
+  const west = trendIn('America/New_York', '7d', now, entries);
+  assert.deepEqual(west.trend.starts.slice(0, 2), [Date.UTC(2026, 10, 19, 5), Date.UTC(2026, 10, 20, 5)]);
+  assert.deepEqual(lineOf(west, B), [3, 3, 103, 103, 103, 103, 103], 'UTC-5：UTC 日零点是前一天晚上，归入前一天；19 日那天早于窗口，并进第一天');
+  assert.equal(lineOf(west, B).at(-1), west.board.entries.find(entry => entry.author === B).totalTokens);
+});
+
+test('趋势：同一作者几台设备合计成「我」一条线；没分享的好友没有线；榜上的自己不重复画', () => {
+  const summary = trendIn('UTC', 'today', NOW, [stateOf(X, { author: A, friends: [B, C] }), stateOf(Y, { author: A, friends: [B, C] }),
+    ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 100)] }), ...usageOf(Y, { author: A, sourceId: 'y', buckets: [bucket(DAY + 2 * HOUR, 30)] }),
+    mirrorToday(X, B, 'phone', [bucket(DAY + HOUR, 5)]), mirrorOf(Y, { author: C, kind: 'coda/token-today', id: 'old', version: 2, body: {} })]);
+  assert.deepEqual(summary.trend.lines.map(line => [line.author, line.self]), [[null, true], [B, false]]);
+  assert.deepEqual(lineOf(summary, null), [100, 100, 100, 100, 130, 130, 130, 130, 130]);
+  assert.equal(lineOf(summary, null).at(-1), summary.mine.totalTokens);
+});
+
+test('趋势：没有数据时每个窗口都有桶、「我」一条全 0 的线；没给 range 不带 trend', () => {
+  for (const [range, size] of [['today', 9], ['7d', 7], ['30d', 30]]) {
+    const { trend } = trendIn('UTC', range, NOW, []);
+    assert.equal(trend.starts.length, size);
+    assert.deepEqual(trend.lines, [{ author: null, self: true, cumulative: Array(size).fill(0) }]);
+  }
+  assert.equal(summarize([], WINDOW).trend, undefined);
+});
+
+// 好友的当天曲线每 10 分钟才同步一次（离线时更久）：曲线没盖到「现在」时榜单用日归档顶替这一天，趋势不能在 UTC 零点出现台阶。
+const ramp = (size, points) => { const at = new Map(points); let sum = 0; return Array.from({ length: size }, (_, i) => (sum += at.get(i) ?? 0)); };
+const LATE = DAY + 10 * HOUR + 35 * 60_000, CURVE_AT = DAY + 10 * HOUR + 29 * 60_000;   // 现在 10:35；曲线是 10:29 生成的，到 10:30 为止
+const nightly = bucket(DAY + 2 * HOUR, 100), morning = bucket(DAY + 10 * HOUR + 5 * 60_000, 50), unsynced = bucket(DAY + 10 * HOUR + 32 * 60_000, 7);
+
+test('趋势·曲线没盖到现在：曲线里的槽照槽起点记，归档多出的部分补在曲线结束（10:30）那一桶，终点等于合计', () => {
+  const entries = [stateOf(X, { author: A, friends: [B] }), mirrorDay(Y, B, 'phone', [nightly, morning, unsynced]), mirrorToday(Y, B, 'phone', [nightly, morning], 1, CURVE_AT)];
+  const summary = trendIn('UTC', 'today', LATE, entries);
+  assert.equal(summary.board.entries.find(entry => entry.author === B).totalTokens, 157, '榜单仍取日归档');
+  assert.deepEqual(lineOf(summary, B), ramp(22, [[4, 100], [20, 50], [21, 7]]), '02:00、10:00 按槽递增，10:30 补差额，UTC 零点没有台阶');
+  assert.equal(lineOf(summary, B).at(-1), 157);
+  const week = trendIn('UTC', '7d', LATE, [...entries, mirrorDay(Y, B, 'old', [bucket(DAY - 3 * DAYS + HOUR, 11)])]);
+  assert.deepEqual(lineOf(week, B), ramp(7, [[3, 11], [6, 157]]));
+  assert.equal(lineOf(week, B).at(-1), week.board.entries.find(entry => entry.author === B).totalTokens);
+});
+
+test('趋势·曲线没盖到现在：东八区，当地零点前的曲线槽照常记，归档日的槽和补差额都落在当地时刻', () => {
+  const before = bucket(DAY - 4 * HOUR, 30);   // UTC 前一天 20:00 = 当地 04:00，不在这一天的归档里，走曲线
+  const summary = trendIn('Asia/Shanghai', 'today', LATE, [stateOf(X, { author: A, friends: [B] }), mirrorDay(Y, B, 'phone', [before, nightly, morning, unsynced]), mirrorToday(Y, B, 'phone', [before, nightly, morning], 1, CURVE_AT)]);
+  assert.deepEqual(lineOf(summary, B), ramp(38, [[8, 30], [20, 100], [36, 50], [37, 7]]));
+  assert.equal(lineOf(summary, B).at(-1), summary.board.entries.find(entry => entry.author === B).totalTokens);
+});
+
+test('趋势·只有日归档没有曲线：归档量记在窗口内这一天的第一个桶；归档比曲线还少时终点仍是归档量', () => {
+  const only = trendIn('UTC', 'today', LATE, [stateOf(X, { author: A, friends: [B] }), mirrorDay(Y, B, 'phone', [nightly, morning])]);
+  assert.deepEqual(lineOf(only, B), ramp(22, [[0, 150]]));
+  assert.equal(lineOf(only, B).at(-1), only.board.entries.find(entry => entry.author === B).totalTokens);
+  const week = trendIn('UTC', '7d', LATE, [stateOf(X, { author: A, friends: [B] }), mirrorDay(Y, B, 'phone', [bucket(DAY - 8 * DAYS, 5), bucket(DAY - 6 * DAYS + HOUR, 9), nightly])]);
+  assert.deepEqual(lineOf(week, B), ramp(7, [[0, 9], [6, 100]]), '近 7 天里第一天只有半天在窗口内也算，记在窗口第一个桶');
+  const stale = trendIn('UTC', 'today', LATE, [stateOf(X, { author: A, friends: [B] }), mirrorDay(Y, B, 'phone', [nightly]), mirrorToday(Y, B, 'phone', [nightly, morning], 1, CURVE_AT)]);
+  assert.deepEqual(lineOf(stale, B), ramp(22, [[4, 100]]));
+  assert.equal(lineOf(stale, B).at(-1), stale.board.entries.find(entry => entry.author === B).totalTokens);
+});
+
+test('趋势·曲线停在昨天、归档是今天：今天的归档量记在今天，不堆到曲线结束那一桶；终点仍等于合计', () => {
+  const entries = [stateOf(X, { author: A, friends: [B] }), mirrorDay(Y, B, 'phone', [bucket(DAY - DAYS + 5 * HOUR, 40), bucket(DAY + 2 * HOUR, 60)]),
+    mirrorToday(Y, B, 'phone', [bucket(DAY - DAYS + 5 * HOUR, 40)], 1, DAY - HOUR)];
+  const week = trendIn('UTC', '7d', LATE, entries);
+  assert.deepEqual(lineOf(week, B).slice(-2), [40, 100]);
+  assert.deepEqual(lineOf(week, B), ramp(7, [[5, 40], [6, 60]]));
+  assert.equal(lineOf(week, B).at(-1), week.board.entries.find(entry => entry.author === B).totalTokens);
 });
