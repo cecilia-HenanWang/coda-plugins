@@ -1,3 +1,5 @@
+# A5.md
+
 # A5 · 复位盲测环境并把每轮复位写进规约
 
 - 角色：architect / senior（claude-sdk · claude-opus-5-5 · xhigh）
