@@ -228,6 +228,13 @@ test('型号查不到价：型号行金额写「未计价」，展开的事实�
   assert.deepEqual(texts(page, 'sub'), ['≈ $0.60 按 API 价 · 2 个回合']);
 });
 
+test('好友榜副行：有未计价 Token 写「≈ $x · n 未计价 · n 回合」，全部未计价金额位置写「未计价」，全部计价照旧；「我」那一行一样', async t => {
+  const turn = over => row({ turns: 1, reportedTurns: 1, ...over });
+  const { page } = await open(t, [stateOf(X, { author: A, friends: [B, C] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [turn({ asked: 'ghost', input: 400 }), turn({ asked: 'opus', input: 600 })] }),
+    mirrorToday(X, B, 'phone', [turn({ asked: 'ghost', input: 300 })]), mirrorToday(X, C, 'tab', [turn({ asked: 'opus', input: 50 })])]);
+  assert.deepEqual(rowsOf(page).map(r => page.all(n => n.attrs?.class === 's num', r)[0].textContent), ['≈ $0.60 · 400 未计价 · 2 回合', '未计价 · 1 回合', '≈ $0.05 · 1 回合']);
+});
+
 test('有未计价的 Token：「我」卡片底部一行灰字写数量和最多两个型号名；没有时不出现', async t => {
   const unpriced = [row({ asked: 'ghost-a', input: 300 }), row({ asked: 'ghost-b', input: 200 }), row({ asked: 'ghost-c', input: 100 }), row({ asked: 'opus', input: 900 })];
   let { page } = await open(t, [stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: unpriced })]);
@@ -413,6 +420,16 @@ test('趋势图：在「我」卡片与好友榜之间，标题「今天累计�
   assert.deepEqual(groups(page).map(g => g.children[1].style.fill), [c, b, me], '末端圆点同色');
   assert.deepEqual(groups(page).map(g => g.children[0].attrs['stroke-width']), ['1.8', '1.8', '2.5']);
   assert.equal(groups(page).every(g => g.attrs.opacity === undefined), true);
+});
+
+test('趋势图：每条线对应一个榜单行：「我」那行含经镜像收到的同作者别的设备，线的终点按这一行算，点这一行突出它自己的线', async t => {
+  const { page } = await open(t, [stateOf(X, { author: A, friends: [B] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 1000)] }),
+    mirrorToday(Y, A, 'tablet', [bucket(DAY + 2 * HOUR, 300)]), mirrorToday(X, B, 'phone', [bucket(DAY + HOUR, 50)])]);
+  assert.deepEqual(texts(page, 'ylabel').at(-1), '1.50K', '最高的线是「我」那一行的 1.30K，不是本机合计 1.00K');
+  assert.ok(page.text().includes('1.00K'), '「我」卡片仍是本机合计');
+  assert.equal(groups(page).length, 2);
+  rowButton(page, 1).fire('click');   // B：第 2 行
+  assert.deepEqual(groups(page).map(g => g.attrs.opacity), [undefined, '0.18']);
 });
 
 test('趋势图：榜单前 8 位和「我」才画线；色板用完循环；没画线的行也没有色点', async t => {

@@ -185,9 +185,9 @@ async function copyKey(author) {
 
 // ---- 添加好友 ----
 // 弹层分「邀请对方」「接受邀请」两页，切换时各自的状态保留。邀请码是凭据：生成的只放在 generated.code 里显示，
-// 识别出的放在 accept.parsed 里，都不进 setState、存储或日志；生成的随弹层关闭清掉，识别出的在交给 accept 时清掉。
+// 识别出的放在 accept.parsed 里，都不进 setState、存储或日志；生成的和识别出的都随弹层关闭、换目标电脑清掉，识别出的在交给 accept 时也清掉。
 const invite = { target: null, tab: 'invite', message: h('p', { class: 'hint' }) };
-invite.dialog = makeDialog({ title: '添加好友', close: '关闭', onClose: resetGenerated });
+invite.dialog = makeDialog({ title: '添加好友', close: '关闭', onClose: resetInvite });
 const TABS = [['invite', '邀请对方'], ['accept', '接受邀请']];
 const tabButtons = TABS.map(([id, label]) => h('button', { type: 'button', role: 'tab', onclick: () => showTab(id) }, label));
 const panes = { invite: h('section', { class: 'pane' }), accept: h('section', { class: 'pane' }) };
@@ -201,7 +201,7 @@ function showTab(id) {
 }
 // 接受邀请和随后的互认都发给打开它的那一节的电脑。
 function openInvite(m) {
-  if (invite.target !== m) { say(invite.message, ''); resetGenerated(); }
+  if (invite.target !== m) { say(invite.message, ''); resetInvite(); }
   invite.target = m;
   invite.dialog.heading.textContent = multi ? `添加好友 · ${m.name}` : '添加好友';
   showDialog(invite.dialog);
@@ -272,6 +272,15 @@ function resetGenerated() {
   drawGenerated();
 }
 
+// 生成侧和接受侧一起清。接受进行中（凭据已交出）不动，等它自己走完。
+function resetInvite() {
+  resetGenerated();
+  if (accept.state === 'busy') return;
+  accept.input.value = '';
+  Object.assign(accept, { state: 'empty', parsed: null, card: null });
+  drawAccept();
+}
+
 // 「接受邀请」：粘贴或扫码得到邀请码，识别后只给人看「谁邀请你、还有多久过期」，点「接受」才发请求。
 // state：empty 等邀请码，found 已识别，busy 正在接受，done 接受完成（互认没成时 card.kind 是 error）。
 const accept = { state: 'empty', parsed: null, card: null };
@@ -298,10 +307,10 @@ function drawAccept() {
     : h('div', { class: 'secondary' }, `邀请你成为好友${card.expires ? ` · 还有 ${left(card.expires - Date.now())}过期` : ''}`);
   fill(accept.cardBox, personView(card.inviter, card.inviter ? inviterTitle(card.inviter) : '对方', line));
 }
-// 读到的文字放进输入框并识别；在扫码页取消不算错误；接受进行中回来的结果直接丢掉。
+// 读到的文字放进输入框并识别；在扫码页取消不算错误；接受进行中或弹层已关时回来的结果直接丢掉。
 async function readCode(read) {
   const got = await Promise.resolve().then(read).then(text => ({ text }), error => ({ error }));
-  if (accept.state === 'busy') return;
+  if (accept.state === 'busy' || openDialog !== invite.dialog) return;
   if (got.error) { if (got.error?.code === 'canceled') return; return say(invite.message, `读取失败：${got.error?.message ?? got.error}`, 'error'); }
   const { text } = got;
   accept.input.value = typeof text === 'string' ? text : text?.text ?? '';

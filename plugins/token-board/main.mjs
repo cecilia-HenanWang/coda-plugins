@@ -138,25 +138,28 @@ class Board {
     this.source = { source: 'machine', sourceId: id, legacy };
     this.save('source.json', this.source);
   }
-  // 价格表：上次拉到的缓存 `prices.json`（`{ fetchedAt, table }`），没有就用内置快照。
+  // 价格表：上次拉到的缓存和上次尝试的时刻都在 `prices.json`（`{ attemptedAt, fetchedAt, table }`），没有缓存就用内置快照。
   loadPrices() {
     const saved = this.dir ? readJson(join(this.dir, 'prices.json'), null) : null;
-    if (Number.isFinite(saved?.fetchedAt) && saved.table && typeof saved.table === 'object') return { source: 'litellm', fetchedAt: saved.fetchedAt, table: saved.table };
+    const cached = Number.isFinite(saved?.fetchedAt) && saved.table && typeof saved.table === 'object';
+    this.priceAttemptAt = Number.isFinite(saved?.attemptedAt) ? saved.attemptedAt : cached ? saved.fetchedAt : null;
+    if (cached) return { source: 'litellm', fetchedAt: saved.fetchedAt, table: saved.table };
     return { source: 'builtin', fetchedAt: null, table: readJson(new URL('./lib/prices-builtin.json', import.meta.url), {}) };
   }
-  // 缓存超过一天或还没有（用的是内置快照）才拉；拉不到不报错，留着上一份，下一轮定时再试。
+  // 距上次尝试不满一天不请求，成功失败都算一次尝试；拉不到不报错，继续用已有缓存，没有缓存就用内置快照。
   async refreshPrices() {
-    if (this.stopped || (this.prices.source === 'litellm' && Date.now() - this.prices.fetchedAt < PRICE_REFRESH_MS)) return;
-    let table;
+    if (this.stopped || (this.priceAttemptAt !== null && Date.now() - this.priceAttemptAt < PRICE_REFRESH_MS)) return;
+    this.priceAttemptAt = Date.now();
+    let table = {};
     try {
       const response = await this.fetch(PRICE_URL, { signal: AbortSignal.timeout(PRICE_TIMEOUT_MS) });
-      if (!response.ok) return;
-      table = officialTable(await response.json());
-    } catch { return; }
-    if (this.stopped || !Object.keys(table).length) return;
-    this.prices = { source: 'litellm', fetchedAt: Date.now(), table };
-    this.save('prices.json', { fetchedAt: this.prices.fetchedAt, table });
-    await this.project();
+      if (response.ok) table = officialTable(await response.json());
+    } catch {}
+    if (this.stopped) return;
+    const got = Object.keys(table).length > 0;
+    if (got) this.prices = { source: 'litellm', fetchedAt: Date.now(), table };
+    this.save('prices.json', { attemptedAt: this.priceAttemptAt, ...(this.prices.source === 'litellm' && { fetchedAt: this.prices.fetchedAt, table: this.prices.table }) });
+    if (got) await this.project();
   }
   save(name, value) {
     if (!this.dir) return;

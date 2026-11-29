@@ -18,7 +18,7 @@ const UNFINISHED = { needs_cert: '等代签证书续签', queued: '已排队，�
 
 let range = 'today';
 let ready = false, queued = false, loadError = null;
-let states = [], failures = [], acting = false, showAll = false, openError = null, prices = {}, highlight = null;   // highlight：点中的榜单行的线（ME 或好友作者）
+let states = [], failures = [], acting = false, showAll = false, openError = null, prices = {}, highlight = null;   // highlight：点中的榜单行的线（行的作者；没有榜单行时的本机线是 ME）
 const records = new Map();   // `<持有方>\n<记录 ID>` → 目录条目
 const expanded = new Set();
 
@@ -112,16 +112,20 @@ function mine(total) {
 // ——— 趋势图 ———
 const ME = 'me';
 const PALETTE = [['orange', '#ff9500'], ['green', '#34c759'], ['pink', '#ff2d55'], ['purple', '#bf5af2'], ['teal', '#30b0c7']];
-const MAX_LINES = 8;   // 榜单前 8 位和「我」
+const MAX_LINES = 8;   // 榜单前 8 位和自己的行
 const cssColor = ([name, fallback]) => `var(--coda-${name}, ${fallback})`;
 const dot = color => { const node = h('i', { class: 'dot' }); node.style.background = color; return node; };
-// 画哪几条线：「我」（强调色）加榜单前 8 位里的好友，好友按榜单顺序从色板里轮着取；所有人都没有用量就一条也不画。
+// 画哪几条线：每个榜单行一条（取这一行自己的线），榜单没有行时只有「我」的本机合计；自己的行用强调色，好友行按榜单顺序从色板里轮着取，
+// 只画榜单前 8 位和自己的行；所有人都没有用量就一条也不画。
 function trendLines({ board, trend }) {
   if (!trend.lines.some(line => line.cumulative.at(-1) > 0)) return [];
-  const names = new Map(board.entries.slice(0, MAX_LINES).map(entry => [entry.author, entry.displayId]));
+  const rows = new Map(board.entries.map(entry => [entry.author, entry])), selves = trend.lines.filter(line => line.self).length;
   let taken = 0;
-  return trend.lines.flatMap(line => (line.self ? [{ id: ME, name: '我', color: cssColor(['accent', '#0a84ff']), cumulative: line.cumulative }]
-    : names.has(line.author) ? [{ id: line.author, name: names.get(line.author), color: cssColor(PALETTE[taken++ % PALETTE.length]), cumulative: line.cumulative }] : []));
+  return trend.lines.flatMap(line => {
+    const row = rows.get(line.author), id = line.author ?? ME;
+    if (line.self) return [{ id, self: true, name: selves > 1 ? row.displayId : '我', color: cssColor(['accent', '#0a84ff']), cumulative: line.cumulative }];
+    return row.rank <= MAX_LINES ? [{ id, self: false, name: row.displayId, color: cssColor(PALETTE[taken++ % PALETTE.length]), cumulative: line.cumulative }] : [];
+  });
 }
 // y 轴刻度：3 到 5 条网格（含 0），步长取 1、2、2.5、5 乘 10 的幂。
 function niceTicks(max) {
@@ -139,8 +143,8 @@ function trendCard({ starts }, lines) {
   const x = f => LEFT + f * (W - LEFT - RIGHT), y = v => TOP + (1 - v / ticks.at(-1)) * (H - TOP - BOTTOM);
   const labels = today ? [0, 6, 12, 18, 24].map(hour => [(clockAt(hour) - starts[0]) / span, String(hour)]) : [[0, monthDay(starts[0])], [frac[last >> 1], monthDay(starts[last >> 1])], [1, '今天']];
   const lit = lines.some(line => line.id === highlight);
-  const drawn = [...lines.slice(1), lines[0]].map(line => {   // 「我」最后画，在最上层
-    const isMe = line.id === ME, path = s('polyline', { points: line.cumulative.map((v, i) => `${x(frac[i]).toFixed(1)},${y(v).toFixed(1)}`).join(' '), fill: 'none', 'stroke-width': isMe ? 2.5 : 1.8, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' });
+  const drawn = [...lines.filter(line => !line.self), ...lines.filter(line => line.self)].map(line => {   // 自己的线最后画，在最上层
+    const isMe = line.self, path = s('polyline', { points: line.cumulative.map((v, i) => `${x(frac[i]).toFixed(1)},${y(v).toFixed(1)}`).join(' '), fill: 'none', 'stroke-width': isMe ? 2.5 : 1.8, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' });
     const end = s('circle', { cx: x(frac[last]).toFixed(1), cy: y(line.cumulative[last]).toFixed(1), r: isMe ? 3.5 : 3 });
     path.style.stroke = line.color; end.style.fill = line.color;
     return s('g', { class: 'line', opacity: lit && line.id !== highlight ? 0.18 : undefined }, path, end);
@@ -226,18 +230,21 @@ function leaderboard({ friends, entries, unshared }, colors) {
   if (!friends) return h('section', {}, h('h2', {}, '好友榜'), h('p', { class: 'empty' }, '还没有好友。加了好友、对方也开着分享，就能在这里比一比。'), h('div', { class: 'empty-act' }, addButton()));
   return h('section', {},
     h('h2', {}, '好友榜', addButton()),
-    h('div', { class: 'list' }, entries.map(e => entry(e, colors.get(e.self ? ME : e.author)))),
+    h('div', { class: 'list' }, entries.map(e => entry(e, colors.get(e.author)))),
     unshared ? h('p', { class: 'empty small' }, `还有 ${unshared} 位好友没有分享`) : null);
 }
 
+// 榜单行的副行：有查不到价的 Token 时写明；全部查不到价，金额位置写「未计价」。
+const rowNote = e => [!e.unpricedTokens ? approx(e.cost) : e.unpricedTokens >= e.totalTokens ? '未计价' : `${approx(e.cost)} · ${tokens(e.unpricedTokens)} 未计价`, `${count(e.turns)} 回合`].join(' · ');
+
 // 点一行：展开或收起明细，同时突出这个人的线（再点一次取消）；颜色是图上这条线的颜色，不在图上的没有。
 function entry(e, color) {
-  const open = expanded.has(e.author), id = e.self ? ME : e.author;
+  const open = expanded.has(e.author), id = e.author;
   return h('div', { class: e.self ? 'row me' : 'row' },
     h('button', { 'aria-expanded': open ? 'true' : 'false', onclick: () => { if (open) expanded.delete(e.author); else expanded.add(e.author); highlight = highlight === id ? null : id; render(); } },
       h('span', { class: 'rank num' }, String(e.rank)),
       color ? dot(color) : null,
-      h('span', { class: 'who' }, h('span', { class: 'n' }, h('span', { class: 'truncate' }, e.displayId), e.self ? h('span', { class: 'tag' }, '我') : null), h('span', { class: 's num' }, `${approx(e.cost)} · ${count(e.turns)} 回合`)),
+      h('span', { class: 'who' }, h('span', { class: 'n' }, h('span', { class: 'truncate' }, e.displayId), e.self ? h('span', { class: 'tag' }, '我') : null), h('span', { class: 's num' }, rowNote(e))),
       h('span', { class: 'amt num' }, tokens(e.totalTokens))),
     open ? h('div', { class: 'detail' }, e.models.length ? modelList(e.models, e.totalTokens, e.author, Infinity) : h('p', { class: 'empty' }, '没有模型明细')) : null);
 }

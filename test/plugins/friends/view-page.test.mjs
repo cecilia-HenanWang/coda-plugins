@@ -937,6 +937,39 @@ test('the generated code is shown once: copied whole through coda.copy, kept in 
   assert.deepEqual(log.states, []);
 });
 
+test('closing the dialog or opening another machine\'s clears the accept side: no input, no card, nothing to submit, and a paste or scan answer that comes back while it is closed is dropped', async t => {
+  const clip = deferred();
+  let paste = () => inviteCode();
+  const { page, log } = await open(t, { machines: [A, B], call: backend(), paste: () => paste() });
+  feed(log, 'a', {});
+  feed(log, 'b', {});
+  await flush();
+  addButtons(page)[0].fire('click');
+  const invite = scrims(page)[1];
+  buttonIn(page, invite, '接受邀请').fire('click');
+  const form = acceptForm(page, invite);
+  pasteInvite(form, inviteCode());
+  assert.equal(form.card.hidden, false);
+  page.dispatch('keydown', { key: 'Escape' });
+  addButtons(page)[1].fire('click');
+  assert.ok(invite.textContent.includes('添加好友 · B'));
+  assert.deepEqual([form.paste.value, form.card.hidden, form.submit.hidden, form.paste.hidden], ['', true, true, false]);
+  form.submit.fire('click');
+  await flush();
+  assert.equal(log.calls.filter(c => c.op === 'accept').length, 0, 'the code from A\'s dialog is not submitted for B');
+
+  pasteInvite(form, inviteCode());
+  addButtons(page)[0].fire('click');
+  assert.deepEqual([form.paste.value, form.card.hidden], ['', true], 'another machine, closed or not, starts empty');
+
+  paste = () => clip.promise;
+  form.pasteButton.fire('click');
+  page.dispatch('keydown', { key: 'Escape' });
+  clip.resolve(inviteCode());
+  await flush();
+  assert.deepEqual([form.paste.value, form.card.hidden], ['', true], 'an answer that arrives with the dialog closed is dropped');
+});
+
 test('a copy that fails says why, and the tabs keep each side\'s state: a generated code survives a switch to 接受邀请 and back, a recognized invite survives too', async t => {
   const { page, log } = await open(t, { inviteFriend: () => ({ text: INVITE, expires: EXPIRES }), copy: () => { throw new Error('没有权限'); }, call: backend() });
   page.button('添加好友').fire('click');

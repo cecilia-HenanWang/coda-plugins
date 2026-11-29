@@ -1584,7 +1584,7 @@ test('价目表：启动后拉一次（带 60 秒超时），只留官方厂商�
   assert.ok(host.fetches[0].options.signal instanceof AbortSignal);
   assert.deepEqual(timeout.mock.calls.map(call => call.arguments[0]), [PRICE_TIMEOUT_MS]);
   assert.equal(PRICE_TIMEOUT_MS, 60_000);
-  assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { fetchedAt: now, table: officialTable(LITELLM) });
+  assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, fetchedAt: now, table: officialTable(LITELLM) });
   // 键是榜单上的型号名（带日期后缀、前缀的照原样）；查不到价的（转售商独有的、组名、没见过的）不放；每条合协议（fake 的 replace 校验）。
   assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now,
     models: { 'claude-opus-5-5': [4, 20, 0.2, 5], 'gpt-6.2-sol-20261015': [2, 10, 0.1, 2.5], 'xai/grok-4.7': [2, 6, 0.5, 0] } });
@@ -1607,10 +1607,12 @@ test('价目表：重启先用状态目录里的缓存，不到 24 小时不重�
   }
 });
 
-test('价目表：拉取失败（断网、HTTP 错误、没有可用条目）不报错、沿用上一份缓存，下一轮定时再试', async t => {
+test('价目表：拉取失败（断网、HTTP 错误、没有可用条目）不报错、沿用上一份缓存；24 小时内不再请求，满 24 小时才再试', async t => {
   freeze(t);
   const at = startOfBucket(now), old = now - 30 * 3_600_000;
-  for (const failure of [new Error('offline'), { status: 503 }, {}]) {
+  for (const failure of [new Error('offline'), { status: 503 }, {}, { prices: 'not a table' }]) {
+    mock.timers.reset();
+    freeze(t);
     const state = mkdir(t);
     cacheAt(state, old, { 'claude-opus-5-5': [1, 2, 3, 4] });
     const host = fake({ state, usage: [named(at, 'claude-opus-5-5')] });
@@ -1619,28 +1621,53 @@ test('价目表：拉取失败（断网、HTTP 错误、没有可用条目）不
     await host.boot();
     assert.equal(host.fetches.length, 1);
     assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: old, models: { 'claude-opus-5-5': [1, 2, 3, 4] } });
-    assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')).fetchedAt, old, '缓存原样留着');
+    assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now, fetchedAt: old, table: { 'claude-opus-5-5': [1, 2, 3, 4] } }, '缓存原样留着，记下这次尝试');
     host.litellm = LITELLM;
+    mock.timers.tick(23 * 3_600_000);
     await host.sync();
-    assert.equal(host.fetches.length, 2, '下一轮同步再试');
-    assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now, models: { 'claude-opus-5-5': [4, 20, 0.2, 5] } });
+    assert.equal(host.fetches.length, 1, '24 小时内不再请求');
+    mock.timers.tick(3_600_000);
+    await host.sync();
+    assert.equal(host.fetches.length, 2, '满 24 小时再请求');
+    assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now + 24 * 3_600_000, models: { 'claude-opus-5-5': [4, 20, 0.2, 5] } });
     deactivate();
   }
+});
+
+test('价目表：重启后上次尝试的时刻还在：失败过的不到 24 小时不再请求', async t => {
+  freeze(t);
+  const state = mkdir(t), at = startOfBucket(now);
+  const first = fake({ state, usage: [named(at, 'claude-haiku-4-5')] });
+  first.litellm = new Error('offline');
+  activate(first.coda);
+  await first.boot();
+  assert.equal(first.fetches.length, 1);
+  deactivate();
+  const second = fake({ state, usage: [named(at, 'claude-haiku-4-5')] });
+  second.litellm = LITELLM;
+  activate(second.coda);
+  await second.boot();
+  assert.equal(second.fetches.length, 0, '用的是内置价格，也不再请求');
+  assert.equal(pricesOf(second).source, 'builtin');
+  deactivate();
 });
 
 test('价目表：拉不到、本地也没有缓存（含没有状态目录）时用内置快照，来源 builtin、没有拉取时刻；之后拉到了换成 litellm', async t => {
   freeze(t);
   const at = startOfBucket(now);
   for (const state of [mkdir(t), undefined]) {
+    mock.timers.reset();
+    freeze(t);
     const host = fake({ state, usage: [named(at, 'claude-haiku-4-5'), named(at, 'group/ds-flash')] });
     activate(host.coda);
     await host.boot();
     assert.equal(host.fetches.length, 1);
     assert.deepEqual(pricesOf(host), { record: 'prices', source: 'builtin', fetchedAt: null, models: { 'claude-haiku-4-5': BUILTIN['claude-haiku-4-5'] } });
-    if (state) assert.equal(existsSync(join(state, 'prices.json')), false);
+    if (state) assert.deepEqual(JSON.parse(readFileSync(join(state, 'prices.json'), 'utf8')), { attemptedAt: now }, '只记下这次尝试，没有缓存');
+    mock.timers.tick(24 * 3_600_000);
     host.litellm = { 'claude-haiku-4-5': { litellm_provider: 'anthropic', input_cost_per_token: 2e-6, output_cost_per_token: 3e-6 } };
     await host.sync();
-    assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now, models: { 'claude-haiku-4-5': [2, 3, 0, 0] } });
+    assert.deepEqual(pricesOf(host), { record: 'prices', source: 'litellm', fetchedAt: now + 24 * 3_600_000, models: { 'claude-haiku-4-5': [2, 3, 0, 0] } });
     deactivate();
   }
 });

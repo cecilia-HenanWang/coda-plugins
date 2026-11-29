@@ -50,8 +50,9 @@ function aggregate(records, authors, from, to, bucketOf) {
  * - `board`：好友榜 `{ friends, entries, unshared }`：`friends` 是好友（不含自己）的人数；`entries` 是分享了的人（含「我」），已按总 Token 排名，
  *   每项带 `author`、`displayId`（`昵称 #4位尾号`，同昵称且尾号相撞时向左加位）、`self`、`rank`、合计与分模型；`unshared` 是没分享的好友个数；
  * - `trend`：给了 `range`（today、7d、30d，见 usage.mjs 的 trendBuckets）才有，累计 Token 的走势 `{ starts, lines }`：`starts` 是各时间桶的起点，
- *   `lines` 第一条是「我」`{ author: null, self: true, cumulative }`（各台本机用量的合计，和 `mine` 一致），后面是榜单上分享了的好友（按榜单顺序，没分享的没有）；
- *   `cumulative` 与 `starts` 等长，没有用量的桶沿用上一个值，终点就是对应的 `totalTokens`（行进榜单与「我」的聚合时顺手按桶记的，不另挑记录）；
+ *   `lines` 每个榜单行一条 `{ author, self, cumulative }`（按榜单顺序，取这一行作者的 series，所以「我」那行含经镜像收到的同作者别的设备，两个本机身份各有一条）；
+ *   榜单没有行时只有一条「我」`{ author: null, self: true, cumulative }`（各台本机用量的合计，和 `mine` 一致）；
+ *   `cumulative` 与 `starts` 等长，没有用量的桶沿用上一个值，终点就是对应行的 `totalTokens`（行进榜单的聚合时顺手按桶记的，不另挑记录）；
  * - `states`：各台的状态记录 `{ id, owner, machine, ...spec }`，页面拿它画分享开关与页脚。
  */
 export function summarize(entries, { from, to, prices = {}, range }) {
@@ -116,7 +117,7 @@ export function summarize(entries, { from, to, prices = {}, range }) {
   const board = { friends: people.filter(person => !person.self).length, entries: ranked, unshared: people.filter(person => !person.shared).length };
 
   const cumulative = series => { let sum = 0; return trend.starts.map((_, bucket) => (sum += series.get(bucket) ?? 0)); };
-  const lines = trend && [{ author: null, self: true, cumulative: cumulative(mine.series) }, ...ranked.filter(person => !person.self).map(person => ({ author: person.author, self: false, cumulative: cumulative(person.series) }))];
+  const lines = trend && (ranked.length ? ranked.map(person => ({ author: person.author, self: person.self, cumulative: cumulative(person.series) })) : [{ author: null, self: true, cumulative: cumulative(mine.series) }]);
 
   return { mine, board, ...(trend && { trend: { starts: trend.starts, lines } }), states: states.map(({ id, owner, location, spec }) => ({ id, owner, machine: location, ...spec })) };
 }

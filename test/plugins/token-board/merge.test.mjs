@@ -235,10 +235,10 @@ test('趋势·今天：桶从当地 0 点到当前槽结束，累计不减，终
   assert.deepEqual(starts.slice(0, 3), [DAY, DAY + SLOT_MS, DAY + 2 * SLOT_MS]);
   assert.ok(starts.at(-1) <= NOW && starts.at(-1) + SLOT_MS > NOW, '到当前槽（含 now 的那槽）为止');
   assert.equal(starts.length, 9);
-  assert.deepEqual(lineOf(summary, null), [100, 100, 100, 100, 100, 100, 140, 140, 140]);
+  assert.deepEqual(lineOf(summary, A), [100, 100, 100, 100, 100, 100, 140, 140, 140]);
   assert.deepEqual(lineOf(summary, B), [0, 0, 0, 0, 0, 0, 7, 7, 7]);
   for (const line of summary.trend.lines) assert.ok(monotone(line.cumulative));
-  assert.equal(lineOf(summary, null).at(-1), summary.mine.totalTokens);
+  assert.equal(lineOf(summary, A).at(-1), summary.mine.totalTokens);
   assert.equal(lineOf(summary, B).at(-1), summary.board.entries.find(entry => entry.author === B).totalTokens);
 });
 
@@ -258,16 +258,16 @@ test('趋势·近 7 天、近 30 天：按当地日期分桶，日归档与曲�
     mirrorDay(Y, B, 'phone', phone), mirrorToday(Y, B, 'phone', phone)];
   const week = trendIn('UTC', '7d', NOW, entries);
   assert.deepEqual(week.trend.starts, Array.from({ length: 7 }, (_, i) => DAY + (i - 6) * DAYS));
-  assert.deepEqual(lineOf(week, null), [0, 0, 0, 100, 100, 300, 640], '昨天的数据同时在日归档与曲线里，只算一次');
+  assert.deepEqual(lineOf(week, A), [0, 0, 0, 100, 100, 300, 640], '昨天的数据同时在日归档与曲线里，只算一次');
   assert.deepEqual(lineOf(week, B), [0, 0, 0, 0, 50, 55, 135]);
   for (const view of [week, trendIn('UTC', '30d', NOW, entries)]) {
-    assert.equal(lineOf(view, null).at(-1), view.mine.totalTokens);
+    assert.equal(lineOf(view, A).at(-1), view.mine.totalTokens);
     assert.equal(lineOf(view, B).at(-1), view.board.entries.find(entry => entry.author === B).totalTokens);
     for (const line of view.trend.lines) assert.ok(monotone(line.cumulative));
   }
   const month = trendIn('UTC', '30d', NOW, entries);
   assert.equal(month.trend.starts.length, 30);
-  assert.equal(lineOf(month, null)[14], 9, '15 天前的用量落在第 15 个桶');
+  assert.equal(lineOf(month, A)[14], 9, '15 天前的用量落在第 15 个桶');
   assert.equal(month.mine.totalTokens, 649);
 });
 
@@ -283,16 +283,43 @@ test('趋势：日归档的行记在 UTC 零点，按它落在当地的哪一天
   assert.equal(lineOf(west, B).at(-1), west.board.entries.find(entry => entry.author === B).totalTokens);
 });
 
-test('趋势：同一作者几台设备合计成「我」一条线；没分享的好友没有线；榜上的自己不重复画', () => {
+test('趋势：同一作者几台设备合计成这一行的线；没分享的好友没有线；榜上的自己不重复画', () => {
   const summary = trendIn('UTC', 'today', NOW, [stateOf(X, { author: A, friends: [B, C] }), stateOf(Y, { author: A, friends: [B, C] }),
     ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 100)] }), ...usageOf(Y, { author: A, sourceId: 'y', buckets: [bucket(DAY + 2 * HOUR, 30)] }),
     mirrorToday(X, B, 'phone', [bucket(DAY + HOUR, 5)]), mirrorOf(Y, { author: C, kind: 'coda/token-today', id: 'old', version: 2, body: {} })]);
-  assert.deepEqual(summary.trend.lines.map(line => [line.author, line.self]), [[null, true], [B, false]]);
-  assert.deepEqual(lineOf(summary, null), [100, 100, 100, 100, 130, 130, 130, 130, 130]);
-  assert.equal(lineOf(summary, null).at(-1), summary.mine.totalTokens);
+  assert.deepEqual(summary.trend.lines.map(line => [line.author, line.self]), [[A, true], [B, false]]);
+  assert.deepEqual(lineOf(summary, A), [100, 100, 100, 100, 130, 130, 130, 130, 130]);
+  assert.equal(lineOf(summary, A).at(-1), summary.mine.totalTokens);
 });
 
-test('趋势：没有数据时每个窗口都有桶、「我」一条全 0 的线；没给 range 不带 trend', () => {
+test('趋势：「我」那一行含经镜像收到的同作者别的设备，线的终点等于榜单行，「我」卡片仍是本机合计', () => {
+  const summary = trendIn('UTC', 'today', NOW, [stateOf(X, { author: A, friends: [B] }),
+    ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 100)] }),
+    mirrorToday(Y, A, 'tablet', [bucket(DAY + 2 * HOUR, 30)])]);
+  const row = summary.board.entries.find(entry => entry.author === A);
+  assert.equal(row.totalTokens, 130);
+  assert.equal(lineOf(summary, A).at(-1), row.totalTokens);
+  assert.deepEqual(lineOf(summary, A), [100, 100, 100, 100, 130, 130, 130, 130, 130]);
+  assert.equal(summary.mine.totalTokens, 100);
+});
+
+test('趋势：两个本机身份各有自己的线，终点是各自的榜单行', () => {
+  const summary = trendIn('UTC', 'today', NOW, [stateOf(X, { author: A, friends: [C] }), stateOf(Y, { author: B, friends: [C] }),
+    ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 100)] }), ...usageOf(Y, { author: B, sourceId: 'y', buckets: [bucket(DAY + 2 * HOUR, 20)] })]);
+  assert.deepEqual(summary.trend.lines.map(line => [line.author, line.self]), [[A, true], [B, true]]);
+  for (const author of [A, B]) assert.equal(lineOf(summary, author).at(-1), summary.board.entries.find(entry => entry.author === author).totalTokens);
+  assert.deepEqual([lineOf(summary, A).at(-1), lineOf(summary, B).at(-1), summary.mine.totalTokens], [100, 20, 120]);
+});
+
+test('趋势：没有榜单行（没有身份、没有状态记录）时只有本机合计一条线，终点等于「我」卡片', () => {
+  const summary = trendIn('UTC', 'today', NOW, [...usageOf(X, { author: null, sourceId: 'x', buckets: [bucket(DAY + 1000, 100)] }), ...usageOf(Y, { author: null, sourceId: 'y', buckets: [bucket(DAY + 2 * HOUR, 20)] })]);
+  assert.deepEqual(summary.board.entries, []);
+  assert.deepEqual(summary.trend.lines.map(line => [line.author, line.self]), [[null, true]]);
+  assert.equal(lineOf(summary, null).at(-1), 120);
+  assert.equal(summary.mine.totalTokens, 120);
+});
+
+test('趋势：没有数据时每个窗口都有桶、没有榜单行时只有本机一条全 0 的线；没给 range 不带 trend', () => {
   for (const [range, size] of [['today', 9], ['7d', 7], ['30d', 30]]) {
     const { trend } = trendIn('UTC', range, NOW, []);
     assert.equal(trend.starts.length, size);
