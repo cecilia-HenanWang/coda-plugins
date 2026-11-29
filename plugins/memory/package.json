@@ -51,7 +51,8 @@
               "type": "object",
               "properties": {
                 "part": { "type": "integer", "minimum": 1, "description": "读第几片，从 1 起，默认 1。只在上一次结果带 next 时照抄。" },
-                "snapshot": { "type": "integer", "minimum": 1, "description": "上一片结果里 next.snapshot 的值：之后各片都按这个时刻的记忆条数渲染。第一次调用不给。" }
+                "snapshot": { "type": "integer", "minimum": 1, "description": "上一片结果里 next.snapshot 的值：之后各片都按这个时刻的记忆条数渲染。第一次调用不给。" },
+                "digest": { "type": "string", "pattern": "^[0-9a-f]{16}$", "description": "续页时须与 part、snapshot 一起原样传回 next.digest，用于校验预算与正文。" }
               },
               "required": [],
               "additionalProperties": false
@@ -70,7 +71,8 @@
                   "description": "还没读完时给出：原样传回再调一次。",
                   "properties": {
                     "part": { "type": "integer", "minimum": 1, "description": "下一片的序号。" },
-                    "snapshot": { "type": "integer", "minimum": 1, "description": "渲染所按的记忆条数。" }
+                    "snapshot": { "type": "integer", "minimum": 1, "description": "渲染所按的记忆条数。" },
+                    "digest": { "type": "string", "pattern": "^[0-9a-f]{16}$", "description": "本次分页的校验值，续页时原样传回。" }
                   },
                   "required": ["part", "snapshot"],
                   "additionalProperties": false

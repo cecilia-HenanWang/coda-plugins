@@ -3,35 +3,34 @@
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
-import { join, posix } from 'node:path';
-import { DEFAULT_MEMORY_DIR, KNOBS, WAKE_LINES_MAX, WAKE_LINES_MIN } from './definitions.mjs';
-
-const text = (value, fallback) => (typeof value === 'string' && value.trim() ? value.trim() : fallback);
+import { join } from 'node:path';
+import { DEFAULT_MEMORY_DIR, KNOBS, WAKE_LINES_MAX, WAKE_LINES_MIN, fail } from './definitions.mjs';
 
 /** @typedef {{enabled: boolean, wakeLines: number, memoryDir: string}} Settings  只由 readSettings 构造 */
 
-// memoryDir 只能是仓库内的相对目录。
-// 抛出的是不带 code 的 Error：store.mjs 的 openStore 把它转成 memory_dir_invalid，instructions.mjs 只取 message。
+// 仓内相对目录须已是规范写法。空段涵盖起首、重复及末尾的斜杠，也挡住了以 // 开头的 UNC。
 export function normalizeMemoryDir(memoryDir) {
-  if (typeof memoryDir !== 'string' || !memoryDir.trim() || memoryDir.includes('\\') || posix.isAbsolute(memoryDir)) throw new Error(`memoryDir 必须是仓库内的相对目录：${JSON.stringify(memoryDir)}`);
-  const dir = posix.normalize(memoryDir.trim()).replace(/\/+$/, '');
-  if (dir === '.' || dir === '..' || dir.startsWith('../')) throw new Error(`memoryDir 必须是仓库内的相对目录：${JSON.stringify(memoryDir)}`);
-  return dir;
+  if (typeof memoryDir !== 'string' || memoryDir.trim() !== memoryDir || /^[a-z]:/i.test(memoryDir) ||
+      /[\\\0]/.test(memoryDir) || memoryDir.split('/').some(part => !part || part === '.' || part === '..')) {
+    throw fail('memory_dir_invalid', `memoryDir 必须是仓库内的规范相对目录：${JSON.stringify(memoryDir)}`);
+  }
+  return memoryDir;
 }
 
 /**
- * raw 是宿主给的扁平设置（键为 memory.xxx），缺的、写错的补默认值。
- * wakeLines 不是 WAKE_LINES_MIN–WAKE_LINES_MAX 的整数时取 KNOBS.WAKE_LINES；memoryDir 在这里不校验，只去掉首尾空白，
- * 校验留给 normalizeMemoryDir（用的时候才报错，报错的人知道怎么告诉用户）。
+ * raw 是宿主给的扁平设置（键为 memory.xxx）。
+ * wakeLines 不是 WAKE_LINES_MIN–WAKE_LINES_MAX 的整数时取 KNOBS.WAKE_LINES。memoryDir 缺省才取默认值，
+ * 显式给出的值原样交给 normalizeMemoryDir，让开场指令和工具看到同一写法。
  * @param {Record<string, unknown>} [raw]
  * @returns {Settings}
  */
 export function readSettings(raw = {}) {
   const lines = raw['memory.wakeLines'];
+  const { 'memory.memoryDir': memoryDir = DEFAULT_MEMORY_DIR } = raw;
   return {
     enabled: raw['memory.enabled'] === true,
     wakeLines: Number.isInteger(lines) && lines >= WAKE_LINES_MIN && lines <= WAKE_LINES_MAX ? lines : KNOBS.WAKE_LINES,
-    memoryDir: text(raw['memory.memoryDir'], DEFAULT_MEMORY_DIR),
+    memoryDir,
   };
 }
 

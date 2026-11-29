@@ -181,6 +181,25 @@ test('发布在途时合并机器名与项目数的变化，仅重发最终状�
   assert.deepEqual(records, [expectedRecord('测试机', 0), expectedRecord('最终名', 1)]);
 });
 
+test('宿主按 wake 清单收发 next.digest，续页参数可原样传回', async t => {
+  const h = fixture(t);
+  await h.start();
+  await h.call('note', { text: '第一页' });
+  await h.call('note', { text: '第二页' });
+  writeFileSync(join(h.repo, '.memory', 'config'), 'PART_LINES=1');
+  const first = await h.call('wake');
+  assert.match(first.next.digest, /^[0-9a-f]{16}$/);
+  const last = await h.call('wake', first.next);
+  assert.match(last.text, /^#1 .* 第二页$/);
+  assert.equal(last.awake, true);
+  const operation = manifest.contributes.protocols[0].operations.wake;
+  for (const schema of [operation.input, operation.result.properties.next]) {
+    assert.equal(schema.properties.digest.type, 'string');
+    assert.equal(schema.properties.digest.pattern, '^[0-9a-f]{16}$');
+    assert.ok(!schema.required.includes('digest'));
+  }
+});
+
 test('登记失败按上限退避，恢复后重置间隔；deactivate 取消重试并释放所有登记', async t => {
   const h = fixture(t), timers = [], errors = t.mock.method(console, 'error', () => {});
   const schedule = (fire, ms) => { const timer = { fire, ms }; timers.push(timer); return timer; };

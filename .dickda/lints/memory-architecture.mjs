@@ -52,8 +52,8 @@ const SIGNATURES = {
   'lib/service.mjs': ['async function wake(ctx, { part = 1, snapshot } = {})', 'async function note(ctx, { text } = {})', 'async function nap(ctx, { block, summary } = {})',
     'async function recall(ctx, { pattern, limit } = {})', 'async function zoom(ctx, { block } = {})', 'async function forget(ctx, { block } = {})'],
 };
-const DEFINITIONS = ['CONFIG_FILE', 'DEFAULT_MEMORY_DIR', 'ENTRY_MAX', 'KNOBS', 'LOG_FILE', 'LOG_REC', 'OPERATIONS', 'PATTERN_MAX', 'RAW_MAX', 'READ_ONLY',
-  'RECALL_LIMIT_MAX', 'TREE_DIR', 'TREE_REC', 'WAKE_LINES_MAX', 'WAKE_LINES_MIN', 'fail'];
+const DEFINITIONS = ['CONFIG_FILE', 'DEFAULT_MEMORY_DIR', 'ENTRY_MAX', 'KNOBS', 'LOG_FILE', 'LOG_REC', 'OPERATIONS', 'PART_CHARS_MAX', 'PART_LINES_MAX',
+  'PATTERN_MAX', 'RAW_MAX', 'READ_ONLY', 'RECALL_LIMIT_MAX', 'RESULT_BYTES_MAX', 'TREE_DIR', 'TREE_REC', 'WAKE_LINES_MAX', 'WAKE_LINES_MIN', 'fail'];
 
 // ---- 源码扫描 ----
 

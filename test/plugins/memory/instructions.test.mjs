@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { OPERATIONS } from '../../../plugins/memory/lib/definitions.mjs';
 import { readSettings } from '../../../plugins/memory/lib/settings.mjs';
+import { openStore } from '../../../plugins/memory/lib/store.mjs';
 import { formatInstructions, settingsFromEnv } from '../../../plugins/memory/scripts/instructions.mjs';
 
 const PLUGIN = fileURLToPath(new URL('../../../plugins/memory/', import.meta.url));
@@ -57,8 +58,8 @@ test('启用：含 memory_engine_wake、记忆目录、省略 target、子 Agent
   assert.doesNotMatch(text, /items\/|refs|mnemon|memory_engine_(?:search|get|remember|link|archive)/);
 });
 
-test('启用：自定义记忆目录写进指令，末尾斜杠归一，仍不超过 5 行', () => {
-  const text = formatInstructions(readSettings({ ...ON, 'memory.memoryDir': 'notes/memory/' }));
+test('启用：自定义记忆目录写进指令，仍不超过 5 行', () => {
+  const text = formatInstructions(readSettings({ ...ON, 'memory.memoryDir': 'notes/memory' }));
   assert.match(text, /notes\/memory\//);
   assert.doesNotMatch(text, /\.memory/);
   assert.ok(lines(text).length <= 5);
@@ -66,6 +67,21 @@ test('启用：自定义记忆目录写进指令，末尾斜杠归一，仍不�
   assert.equal(child.status, 0);
   assert.match(child.stdout, /research\/mem\//);
   assert.ok(lines(child.stdout).length <= 5);
+});
+
+test('记忆目录写法在开场指令和 openStore 一致，拒绝盘符、UNC 和非规范路径', async t => {
+  const repo = tempState(t);
+  for (const dir of ['cache/../.memory', 'C:/memory', 'd:memory', '//server/share', '\\\\server\\share',
+    'a\\b', 'a\0b', '/abs', '../outside', './memory', 'a//b', 'memory/', '  memory ', '', '.']) {
+    const settings = readSettings({ ...ON, 'memory.memoryDir': dir });
+    const text = formatInstructions(settings);
+    assert.match(text, /记忆目录设置有误/, JSON.stringify(dir));
+    assert.doesNotMatch(text, /memory_engine_wake/);
+    await assert.rejects(openStore(repo, dir, settings), { code: 'memory_dir_invalid' }, JSON.stringify(dir));
+  }
+  const settings = readSettings({ ...ON, 'memory.memoryDir': '研究/..记录' });
+  const store = await openStore(repo, settings.memoryDir, settings);
+  assert.ok(formatInstructions(settings).includes(store.rel + '/'));
 });
 
 test('非法记忆目录：只输出一行配置有误的提示，退出码 0，不公布会被工具拒绝的路径', () => {

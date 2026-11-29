@@ -38,9 +38,16 @@ function seed(w, count, textAt = memoryText) {
   writeFileSync(w.log, Buffer.concat(range(count, id => encodeLog(id, date, textAt(id)))));
 }
 
-function seedLayer(w, size, count) {
+function seedLayer(w, size, count, textForBlock = summary) {
   mkdirSync(w.tree, { recursive: true });
-  writeFileSync(join(w.tree, String(size)), Buffer.concat(range(count, i => encodeTree(summary(label(i * size, size))))));
+  writeFileSync(join(w.tree, String(size)), Buffer.concat(range(count, i => encodeTree(textForBlock(label(i * size, size))))));
+}
+
+// 在指定的那次真实文件同步前抛 EIO；写入与截断都照常经过文件系统。
+async function failSync(t, path, call) {
+  await using handle = await fsp.open(path);
+  const sync = t.mock.method(Object.getPrototypeOf(handle), 'sync');
+  sync.mock.mockImplementationOnce(async () => { throw Object.assign(new Error('文件同步失败'), { code: 'EIO' }); }, call - 1);
 }
 
 // 在取得真实的层长后执行一次外部文件变动，精确控制无共享锁的写方与当前调用的顺序。
@@ -73,28 +80,80 @@ test('空库提示目录和第一条的记法；首条以本机日期写入并�
   assert.deepEqual(await nap(w.ctx), { done: true });
 });
 
-test('wake 分页以 snapshot 渲染，total 跟随追加，只有最后一片带该快照的 nap', async t => {
+test('wake 分页以 snapshot 渲染，total 跟随追加，最后一片带当前压缩提示', async t => {
   const w = workspace(t);
   seed(w, 5);
   writeFileSync(w.config, 'PART_LINES=2\n');
   const first = await wake(w.ctx);
+  const digest = first.next.digest;
+  assert.match(digest, /^[0-9a-f]{16}$/);
   assert.deepEqual(first, { awake: false, total: 5, snapshot: 5, part: 1, parts: 3,
-    text: [raw(0), raw(1)].join('\n'), next: { part: 2, snapshot: 5 } });
+    text: [raw(0), raw(1)].join('\n'), next: { part: 2, snapshot: 5, digest } });
   const added = await note(w.ctx, { text: memoryText(5) });
   assert.equal(added.id, 5);
   assert.equal(added.nap.limit, ENTRY_MAX);
   assert.equal(added.nap.remaining, 3);
   const second = await wake(w.ctx, first.next);
   assert.deepEqual(second, { awake: false, total: 6, snapshot: 5, part: 2, parts: 3,
-    text: [raw(2), raw(3)].join('\n'), next: { part: 3, snapshot: 5 } });
+    text: [raw(2), raw(3)].join('\n'), next: { part: 3, snapshot: 5, digest } });
   const last = await wake(w.ctx, second.next);
   assert.deepEqual(last, { awake: true, total: 6, snapshot: 5, part: 3, parts: 3, text: raw(4), nap: last.nap });
-  assert.equal(last.nap.remaining, 2);
+  assert.equal(last.nap.remaining, 3);
   assert.equal(last.nap.text, [raw(0), raw(1)].join('\n'));
-  assert.deepEqual(await wake(w.ctx, { snapshot: 1 }), { awake: true, total: 6, snapshot: 1, part: 1, parts: 1, text: raw(0) });
+  assert.deepEqual(await wake(w.ctx, { snapshot: 1 }), { awake: true, total: 6, snapshot: 1, part: 1, parts: 1, text: raw(0), nap: added.nap });
   for (const input of [{ part: 4 }, { snapshot: 7 }, { part: 0 }, { part: 1.5 }, { snapshot: null }, { snapshot: 0 }, { part: '2' }]) {
     await assert.rejects(wake(w.ctx, input), invalid);
   }
+});
+
+test('wake 拒绝翻页期间变化的预算或正文，从新首片可以读回 #1', async t => {
+  const w = workspace(t);
+  seed(w, 4);
+  writeFileSync(w.config, 'PART_LINES=1\n');
+  const first = await wake(w.ctx);
+  assert.equal(first.text, raw(0));
+  const changed = { ...invalid, message: /记忆在翻页期间变了，请不带 part\/snapshot 从第 1 页重新 wake/ };
+  writeFileSync(w.config, 'PART_LINES=2');
+  await assert.rejects(wake(w.ctx, first.next), changed);
+  assert.equal((await wake(w.ctx)).text, [raw(0), raw(1)].join('\n'));
+  for (const config of ['PART_LINES=1\nPART_CHARS=100', 'PART_LINES=1\nWAKE_LINES=8']) {
+    writeFileSync(w.config, config);
+    await assert.rejects(wake(w.ctx, first.next), changed);
+  }
+  writeFileSync(w.config, 'PART_LINES=1\n');
+  seed(w, 4, id => id === 3 ? '只有最后一片的原文变化' : memoryText(id));
+  await assert.rejects(wake(w.ctx, first.next), changed);
+  const current = await wake(w.ctx);
+  assert.equal((await wake(w.ctx, current.next)).text, raw(1));
+  for (const digest of [undefined, 17, 'ABCDE', 'f'.repeat(16)]) {
+    await assert.rejects(wake(w.ctx, { ...current.next, digest }), invalid);
+  }
+});
+
+test('翻页期间从 4 条追加到 6 条，最后一页的 nap 照抄即可提交', async t => {
+  const w = workspace(t);
+  seed(w, 4);
+  seedLayer(w, 2, 2);
+  writeFileSync(w.config, 'PART_LINES=2');
+  const first = await wake(w.ctx);
+  await note(w.ctx, { text: memoryText(4) });
+  await note(w.ctx, { text: memoryText(5) });
+  const last = await wake(w.ctx, first.next);
+  assert.equal(last.text, [raw(2), raw(3)].join('\n'));
+  assert.equal(last.awake, true);
+  const saved = await nap(w.ctx, { block: last.nap.block, summary: '新追加的两条记忆' });
+  assert.equal(saved.status, 'saved');
+  assert.equal(saved.block, '4-5');
+});
+
+test('wake 显示旧快照的缺块时，blocked 待办数和 nap 与当前计划一致', async t => {
+  const w = workspace(t);
+  seed(w, 6);
+  seedLayer(w, 2, 2);
+  writeFileSync(w.config, 'WAKE_LINES=1');
+  const result = await wake(w.ctx, { snapshot: 4 });
+  assert.deepEqual(result.blocked, { block: '0-3', pending: 2 });
+  assert.deepEqual(result.nap, (await nap(w.ctx)).nap);
 });
 
 test('wake 发现缺摘要后若最后一块已补齐，重读同一快照即可返回', async t => {
@@ -204,10 +263,31 @@ test('组装提示遇到坏日志时保留 store_corrupt，并说明已生效的
   writeFileSync(w.log, bytes);
   await assert.rejects(note(w.ctx, { text: '已提交' }), { code: 'store_corrupt', message: /^已记为 #4，不要重记.*#0/ });
   assert.equal(statSync(w.log).size, 5 * LOG_REC);
-  await assert.rejects(nap(w.ctx, { block: '0-1', summary: '已压缩' }), { code: 'store_corrupt', message: /^已保存块 0-1.*#2/ });
+  await assert.rejects(nap(w.ctx, { block: '0-1', summary: '已压缩' }), { code: 'store_corrupt', message: /^摘要 0-1 已写入，不要重提.*#2/ });
   assert.equal(statSync(join(w.tree, '2')).size, TREE_REC);
   await assert.rejects(forget(w.ctx, { block: '0-1' }), { code: 'store_corrupt', message: /^已从 0-1 丢弃 1 条摘要.*#0/ });
   assert.equal(statSync(join(w.tree, '2')).size, 0);
+});
+
+test('note 完整写入后 fsync 失败，返回已写编号和不要重记的提示', async t => {
+  const w = workspace(t);
+  seed(w, 0);
+  await failSync(t, w.log, 1);
+  await assert.rejects(note(w.ctx, { text: '已写原文' }), {
+    code: 'EIO', written: { id: 0 }, message: /^已记为 #0，不要重记.*文件同步失败/,
+  });
+  assert.deepEqual(readFileSync(w.log), encodeLog(0, date, '已写原文'));
+});
+
+test('nap 完整写入后 fsync 失败，返回已写块和不要重提的提示', async t => {
+  const w = workspace(t);
+  seed(w, 2);
+  await failSync(t, w.log, 1);
+  await assert.rejects(nap(w.ctx, { block: '0-1', summary: '已写摘要' }), {
+    code: 'EIO', written: { block: '0-1' }, message: /^摘要 0-1 已写入，不要重提.*文件同步失败/,
+  });
+  assert.deepEqual(readFileSync(join(w.tree, '2')), encodeTree('已写摘要'));
+  assert.deepEqual(await nap(w.ctx), { done: true });
 });
 
 test('六个操作校验额外字段，非法输入不改研究仓', async t => {
@@ -277,6 +357,59 @@ test('zoom 给出原文、现有摘要、尚未压缩的半边，跳过未来半
   await assert.rejects(zoom(w.ctx, { block: '1-4' }), invalid);
 });
 
+test('2000 条中文记忆在上限配置下，wake 各片含 nap、recall 和 zoom 均小于 1 MiB', async t => {
+  const w = workspace(t), count = 2000, cap = 1024 * 1024;
+  const body = '研'.repeat(186) + '"\\';
+  seed(w, count, () => body);
+  writeFileSync(w.config, 'WAKE_LINES=2000\nPART_CHARS=2000000\nPART_LINES=2000');
+  await assert.rejects(wake(w.ctx), { code: 'config_invalid' });
+
+  writeFileSync(w.config, 'WAKE_LINES=1000\nPART_CHARS=200000\nPART_LINES=2000');
+  for (const size of [2, 4, 8]) seedLayer(w, size, count / size, () => body);
+  let lines = 0, page = await wake(w.ctx);
+  assert.ok(page.parts > 1);
+  for (;;) {
+    assert.ok(Buffer.byteLength(JSON.stringify(page)) < cap);
+    lines += page.text.split('\n').length;
+    if (page.awake) break;
+    page = await wake(w.ctx, page.next);
+  }
+  assert.equal(lines, 1000);
+  assert.equal(page.nap.text.split('\n').length, 16);
+  const found = await recall(w.ctx, { pattern: '研' });
+  assert.equal(found.matches, count);
+  assert.equal(found.shown, 200);
+  assert.ok(Buffer.byteLength(JSON.stringify(found)) < cap);
+  const expanded = await zoom(w.ctx, { block: '0-1' });
+  assert.equal(expanded.text, [raw(0, body), raw(1, body)].join('\n'));
+  assert.ok(Buffer.byteLength(JSON.stringify(expanded)) < cap);
+});
+
+test('已有日志中的 JSON 转义和 zoom 回显的长块号也计入 1 MiB', async t => {
+  const w = workspace(t), count = 340, cap = 1024 * 1024;
+  seed(w, count);
+  const records = range(count, id => {
+    const record = encodeLog(id, date, 'x'.repeat(560));
+    const start = Buffer.byteLength(`#${id} ${date} `);
+    return record.fill(1, start, start + 560); // 符合 I3 的已有记录，每个 U+0001 序列化需 6 字节。
+  });
+  writeFileSync(w.log, Buffer.concat(records));
+  writeFileSync(w.config, 'WAKE_LINES=1000\nPART_CHARS=200000\nPART_LINES=2000');
+  let lines = 0, page = await wake(w.ctx);
+  for (;;) {
+    assert.ok(Buffer.byteLength(JSON.stringify(page)) < cap);
+    lines += page.text.split('\n').length;
+    if (page.awake) break;
+    page = await wake(w.ctx, page.next);
+  }
+  assert.equal(lines, count);
+  assert.ok(page.nap);
+  assert.ok(Buffer.byteLength(JSON.stringify(await recall(w.ctx, { pattern: '^#' }))) < cap);
+  const expanded = await zoom(w.ctx, { block: '0'.repeat(cap) + '-1' });
+  assert.ok(Buffer.byteLength(JSON.stringify(expanded)) < cap);
+  assert.equal(expanded.text, [raw(0, '\x01'.repeat(560)), raw(1, '\x01'.repeat(560))].join('\n'));
+});
+
 test('forget 截断同层后续兄弟和上层摘要，可按提示完整重建，原始日志哈希不变', async t => {
   const w = workspace(t);
   seed(w, 42);
@@ -297,6 +430,25 @@ test('forget 截断同层后续兄弟和上层摘要，可按提示完整重建�
   assert.deepEqual(result, { status: 'saved', block: '0-31', done: true });
   assert.equal((await zoom(w.ctx, { block: '0-31' })).text, '#0-15 摘要 0-15\n#16-31 重建 16-31');
   assert.equal(fileHash(w.log), before);
+});
+
+test('级联丢弃的第二次 fsync 失败，随后按 nap 重建，wake 不再读到旧父摘要', async t => {
+  const w = workspace(t);
+  seed(w, 16);
+  writeFileSync(w.config, 'WAKE_LINES=1');
+  const sizes = [2, 4, 8, 16];
+  for (const size of sizes) seedLayer(w, size, 16 / size);
+  assert.equal((await wake(w.ctx)).text, summaryLine('0-15'));
+  await failSync(t, w.log, 2);
+  await assert.rejects(forget(w.ctx, { block: '0-1' }), { code: 'EIO' });
+  const counts = sizes.map(size => statSync(join(w.tree, String(size))).size / TREE_REC);
+  let state = await nap(w.ctx);
+  while (!state.done) {
+    const block = state.nap.block;
+    state = await nap(w.ctx, { block, summary: '重建 ' + block });
+  }
+  assert.equal((await wake(w.ctx)).text, '#0-15 重建 0-15');
+  assert.deepEqual(counts, [8, 4, 0, 0]);
 });
 
 test('wake、recall、zoom 和无参 nap 对空仓、已有树及残尾保持整个目录快照', async t => {

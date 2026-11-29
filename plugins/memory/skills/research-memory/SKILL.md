@@ -18,7 +18,7 @@ description: 研究仓的零依赖 OptMem 研究记忆用法：会话开场先 w
 
 会话开工前先调 `memory_engine_wake`，读出全景记忆再动手：
 
-1. 结果的 `awake` 为 `false` 且带 `next` 时，把 `next` 里的 `part` 与 `snapshot` 原样传回，再调一次；一直重复，直到 `awake` 为 `true`。分页的各片按同一个 `snapshot` 渲染，两片之间有人写入也不会漂移。
+1. 结果的 `awake` 为 `false` 且带 `next` 时，把其中的 `part`、`snapshot`、`digest` 原样传回，再调一次，直到 `awake` 为 `true`。各片按首片的记忆条数渲染。如果提示翻页期间记忆有变，不带参数重新 `wake`。
 2. `awake` 为 `false` 且带 `blocked`，说明要显示的某一块还没压缩，读不出来：先按结果里的 `nap` 提示用 `memory_engine_nap` 逐块压完，再重新调 `wake`（从头开始，不带 `part` 与 `snapshot`）。
 3. 空库时 `wake` 只返回初始提示，不建任何文件，这是正常的。
 4. 最后一片可能带 `nap` 提示，收到就立刻压缩（见下）。
@@ -59,6 +59,6 @@ description: 研究仓的零依赖 OptMem 研究记忆用法：会话开场先 w
 
 ## 不能手工编辑
 
-`LOG.txt` 与 `TREE/` 靠**行尾空格**把每条记录补到固定宽度，位置就是编号，所以**不能手工编辑**：编辑器的「保存时去行尾空格」会把它们破坏掉。坏了的结果是工具报 `store_corrupt` 并保持文件不动，不是静默错位。要改摘要走 `forget` 加 `nap`，要补记走 `note`。
+`LOG.txt` 与 `TREE/` 靠**行尾空格**把每条记录补到固定宽度，位置就是编号，所以**不能手工编辑**。编辑器保存时删去行尾空格后，读日志会报 `store_corrupt`，读摘要会报 `summary_corrupt`，原文件保留。要改摘要走 `forget` 加 `nap`，要补记走 `note`。
 
 记忆跟着工作树走：两个分支各自追加会在合并时冲突，所以研究仓的记忆只在一条分支上写。

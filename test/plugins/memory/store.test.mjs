@@ -9,6 +9,7 @@ import test from 'node:test';
 import { CONFIG_FILE, DEFAULT_MEMORY_DIR, KNOBS, LOG_FILE, LOG_REC, TREE_DIR, TREE_REC } from '../../../plugins/memory/lib/definitions.mjs';
 import { encodeLog, encodeTree } from '../../../plugins/memory/lib/optmem.mjs';
 import { withProjectLock } from '../../../plugins/memory/lib/queue.mjs';
+import { wake } from '../../../plugins/memory/lib/service.mjs';
 import {
   logAppend, logCount, logScan, logSlice, openStore, treeCount, treeDrop, treeGet, treePut,
 } from '../../../plugins/memory/lib/store.mjs';
@@ -156,8 +157,15 @@ test('320 宽、编号错位、编辑器删行尾空格均报损坏，修复候�
   for (const bytes of cases) {
     writeFileSync(w.log, bytes);
     const before = snapshot(w.repo);
-    const count = await logCount(store);
-    assert.equal(count, Math.floor(bytes.length / LOG_REC));
+    await assert.rejects(wake({ repoDir: w.repo, settings: { memoryDir: DEFAULT_MEMORY_DIR } }), corrupt);
+    const prefixCount = Math.floor(bytes.length / LOG_REC);
+    if (bytes.subarray(prefixCount * LOG_REC).includes(0x0a)) {
+      await assert.rejects(logCount(store), corrupt);
+      for (const count of new Set([0, prefixCount])) {
+        await assert.rejects(logSlice(store, 0, count), corrupt);
+        await assert.rejects(Array.fromAsync(logScan(store, count)), corrupt);
+      }
+    }
     await assert.rejects(logSlice(store, 0, Math.ceil(bytes.length / LOG_REC)), corrupt);
     await assert.rejects(w.locked(lock => logAppend(store, lock, date, '新记录')), corrupt);
     assert.deepEqual(snapshot(w.repo), before);
@@ -205,6 +213,27 @@ test('坏摘要报块号与 forget 补救方式，仍可丢弃和重建', async 
       assert.equal(await treePut(store, lock, second, '重建'), true);
     });
     assert.equal(await treeGet(store, second), '重建');
+  }
+});
+
+test('树层含换行的短记录使读取、追加和级联丢弃报损坏，保留各层原字节', async t => {
+  const w = workspace(t), store = await w.open();
+  mkdirSync(w.tree, { recursive: true });
+  writeFileSync(join(w.tree, '2'), encodeTree('子块'));
+  const layer = join(w.tree, '4'), prefix = encodeTree('父块');
+  const badTail = Buffer.from('被删掉行尾空格的摘要\n');
+  for (const count of [0, 1]) {
+    writeFileSync(layer, count ? Buffer.concat([prefix, badTail]) : badTail);
+    const before = snapshot(w.repo), block = { lo: 4 * count, hi: 4 * count + 4 };
+    const damaged = error => ['summary_corrupt', 'store_corrupt'].includes(error.code);
+    await assert.rejects(treeCount(store, 4), damaged);
+    await assert.rejects(treeGet(store, block), damaged);
+    await assert.rejects(treeGet(store, { lo: 0, hi: 4 }), damaged);
+    await w.locked(async lock => {
+      await assert.rejects(treePut(store, lock, block, '新摘要'), damaged);
+      await assert.rejects(treeDrop(store, lock, first, 8), damaged);
+    });
+    assert.deepEqual(snapshot(w.repo), before);
   }
 });
 
@@ -278,7 +307,7 @@ test('仓内链接可读写，Store 保留用户选择的路径；链接改指�
   symlinkSync(w.repo, repoAlias, 'dir');
   symlinkSync(inner, w.dir, 'dir');
   const rel = DEFAULT_MEMORY_DIR + '/nested';
-  const store = await openStore(repoAlias, rel + '//', {});
+  const store = await openStore(repoAlias, rel, {});
   assert.equal(store.rel, rel);
   assert.equal(store.dir, join(repoAlias, rel));
   assert.equal(existsSync(join(inner, 'nested')), false);

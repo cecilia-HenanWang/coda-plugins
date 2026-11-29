@@ -18,7 +18,7 @@
 //      B ≥ 53 时对所有安全整数严格不超过 B。
 //
 // 这里的函数失败时抛 fail(code, message)，消息一律中文；各函数会抛哪些 code 写在各自的说明里。
-import { ENTRY_MAX, KNOBS, LOG_REC, TREE_REC, fail } from './definitions.mjs';
+import { ENTRY_MAX, KNOBS, LOG_REC, PART_CHARS_MAX, PART_LINES_MAX, RAW_MAX, RESULT_BYTES_MAX, TREE_REC, WAKE_LINES_MAX, fail } from './definitions.mjs';
 
 /**
  * 一个块：半开区间 [lo, hi)。size = hi - lo 是 2 的幂，lo % size === 0。size 为 1 的块就是一条记忆。
@@ -249,9 +249,13 @@ export function decodeTree(buf) {
   return text;
 }
 
+// 末片可能带 RAW_MAX 条定宽原文的压缩提示。每字节最多转义为六字节，另留 2 KiB 给字段名、块号及固定指令。
+// 按最大提示留位使分片边界与翻页期间新产生的压缩任务无关。
+const PAGE_JSON_TEXT_MAX = RESULT_BYTES_MAX - 6 * RAW_MAX * LOG_REC - 2048;
+
 /**
- * 把若干行分成片，每片都放得进任何宿主的输出上限。一片满了才开下一片：当前片已有 partLines 行，
- * 或再加这一行就超过 partChars 字节（每行按 UTF-8 字节数加 1 个换行计）。每片至少 1 行，哪怕这一行自己就超过 partChars。
+ * 把若干行分成片，每片受 partLines、partChars 和宿主的 JSON 字节预算约束。每行按 UTF-8 字节数加 1 个换行计入 partChars。
+ * 每片至少 1 行，哪怕单条定宽记录自己就超过 partChars。
  * 各片按顺序拼起来恰好是 lines；lines 为空时返回 []。
  * @param {string[]} lines
  * @param {{partChars: number, partLines: number}} sizes  两个都是正整数
@@ -259,20 +263,26 @@ export function decodeTree(buf) {
  */
 export function paginate(lines, { partChars, partLines }) {
   const pages = [];
-  let page = [], bytes = 0;
+  let page = [], bytes = 0, jsonBytes = 0;
   for (const line of lines) {
     const cost = Buffer.byteLength(line) + 1;
-    if (page.length && (page.length >= partLines || bytes + cost > partChars)) {
+    // 每行 JSON 字符串的两个引号，恰好抵消连接各行的 \n 转义与整段字符串的引号。
+    const jsonCost = Buffer.byteLength(JSON.stringify(line));
+    if (page.length && (page.length >= partLines || bytes + cost > partChars || jsonBytes + jsonCost > PAGE_JSON_TEXT_MAX)) {
       pages.push(page);
       page = [];
       bytes = 0;
+      jsonBytes = 0;
     }
     page.push(line);
     bytes += cost;
+    jsonBytes += jsonCost;
   }
   if (page.length) pages.push(page);
   return pages;
 }
+
+const configMax = { WAKE_LINES: WAKE_LINES_MAX, ENTRY_CHARS: ENTRY_MAX, PART_CHARS: PART_CHARS_MAX, PART_LINES: PART_LINES_MAX };
 
 /**
  * 解析记忆目录里 config 文件的内容，返回它覆盖了哪些尺寸。写法与上游相同：逐行，`#` 起到行尾是注释，
@@ -281,7 +291,7 @@ export function paginate(lines, { partChars, partLines }) {
  * @param {string} text   文件内容
  * @param {string} where  给人看的文件位置（如 ".memory/config"），出错时与行号（从 1 起）一起写进消息
  * @returns {{WAKE_LINES?: number, ENTRY_CHARS?: number, PART_CHARS?: number, PART_LINES?: number}}  只含文件里写了的键，键名与 KNOBS 相同
- * @throws config_invalid  键不在 KNOBS 里、值不是正整数、ENTRY_CHARS 大于 ENTRY_MAX；消息带 where 与行号
+ * @throws config_invalid  键不在 KNOBS 里、值不是正整数或超出该项的上限；消息带 where 与行号
  */
 export function parseConfig(text, where) {
   const config = {};
@@ -297,8 +307,8 @@ export function parseConfig(text, where) {
     if (!/^\d+$/.test(value) || !Number.isSafeInteger(number) || number < 1) {
       throw fail('config_invalid', `${at} 的 ${key} 必须是安全范围内的正整数`);
     }
-    if (key === 'ENTRY_CHARS' && number > ENTRY_MAX) {
-      throw fail('config_invalid', `${at} 的 ENTRY_CHARS 不能超过 ${ENTRY_MAX} 字节`);
+    if (number > configMax[key]) {
+      throw fail('config_invalid', `${at} 的 ${key} 不能超过 ${configMax[key]}`);
     }
     config[key] = number;
   }

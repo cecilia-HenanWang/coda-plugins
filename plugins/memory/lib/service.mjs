@@ -17,7 +17,8 @@
 //
 // 每个操作都可能抛：memory_dir_invalid、memory_dir_outside、config_invalid、store_corrupt（见 store.mjs 的 openStore）；
 // 写操作另可能抛 lock_timeout。各操作自己的错误码写在各自的说明里。错误都是 definitions.mjs 的 fail(code, message)。
-import { PATTERN_MAX, RAW_MAX, RECALL_LIMIT_MAX, fail } from './definitions.mjs';
+import { createHash } from 'node:crypto';
+import { PATTERN_MAX, RAW_MAX, RECALL_LIMIT_MAX, RESULT_BYTES_MAX, fail } from './definitions.mjs';
 import { blockLabel, checkText, cover, paginate, parseBlock, pendingBlocks, pendingCount } from './optmem.mjs';
 import { withProjectLock } from './queue.mjs';
 import { logAppend, logCount, logScan, logSlice, openStore, treeCount, treeDrop, treeGet, treePut } from './store.mjs';
@@ -95,14 +96,26 @@ async function nextNap(store, total) {
   } };
 }
 
-// 存储确认写入后立即记下事实。组装下一条提示或释放项目锁失败时，调用方也能知道哪一步已经生效。
+function describeWrite({ id, block, from, forgotten }) {
+  if (id !== undefined) return `已记为 #${id}，不要重记`;
+  if (block !== undefined) return `摘要 ${block} 已写入，不要重提`;
+  return `已从 ${from} 丢弃 ${forgotten} 条摘要`;
+}
+
+// 在释放项目锁前保留已写入的标识，包括整条写完但同步失败的情形。
 async function lockedWrite(ctx, write) {
   let committed;
-  const markCommitted = message => { committed = message; };
+  const markCommitted = receipt => { committed = receipt; };
   try {
-    return await withProjectLock(ctx.stateDir, ctx.projectId, lock => write(lock, markCommitted));
+    return await withProjectLock(ctx.stateDir, ctx.projectId, lock => write(lock, markCommitted).catch(error => {
+      committed ??= error.written;
+      throw error;
+    }));
   } catch (error) {
-    if (committed) error.message = `${committed}。${error.message}`;
+    if (committed) {
+      error.written = committed;
+      error.message = `${describeWrite(committed)}。${error.message}`;
+    }
     throw error;
   }
 }
@@ -113,40 +126,53 @@ function localDate(now = new Date()) {
   return `${year}-${month}-${String(now.getDate()).padStart(2, '0')}`;
 }
 
+function wakeDigest(total, { partChars, partLines, wakeLines }, lines) {
+  const view = JSON.stringify([total, partChars, partLines, wakeLines, lines.join('\n')]);
+  return createHash('sha256').update(view).digest('hex').slice(0, 16);
+}
+
 /**
  * 读出近清远粗的全景记忆。只读。
  *
  * 取 T = snapshot ?? 当前条数，按 cover(T, sizes.wakeLines) 渲染：size 为 1 的块给原文，更大的块给摘要；
- * 全部行按 paginate 分片，返回第 part 片。之后每一片都用同一个 T 渲染，所以两片之间插进来的 note 不会让分界漂移。
+ * 全部行按 paginate 分片，返回第 part 片。续页校验 T、预算和全部渲染行的 digest。
  *
  * 三种结果：
  *   空库（T 为 0）  { awake: true, total: 0, text }
  *                   text 是初始提示，写明记忆目录在哪、用 memory_engine_note 记第一条。不建目录；此时不检查 part 的范围。
  *                   只在没给 snapshot 且日志为空时出现（给了 snapshot 时它不小于 1，大于当前条数即报错）。
  *   被阻塞          { awake: false, blocked: { block, pending }, nap }
- *                   覆盖里有块还没有摘要。blocked.block 是其中最靠前（最旧）的那一块，blocked.pending 是按 T 算的待压缩总块数，
+ *                   覆盖里有块还没有摘要。blocked.block 是其中最靠前（最旧）的那一块，blocked.pending 是按当前条数算的待压缩总块数，
  *                   nap 是下一个该压的块（最小的优先，不一定就是 blocked.block）。压完再 wake。
  *   正常            { awake, part, parts, snapshot, total, text, next?, nap? }
  *                   awake 当且仅当这是最后一片；part、parts 是第几片、共几片；snapshot 是渲染用的 T；total 是此刻日志的条数（不小于 snapshot）；
- *                   text 是这一片的行。不是最后一片时带 next: { part: part + 1, snapshot }，照着再调一次。
- *                   最后一片且按 T 还有待压缩的块时带 nap。
+ *                   text 是这一片的行。不是最后一片时带 next: { part: part + 1, snapshot, digest }，照着再调一次。
+ *                   最后一片按当前条数返回 nap。
  * awake: true 只出现在最后一片（或空库）；nap 只随最后一片或被阻塞的结果出现。
  *
  * @param {Context} ctx
- * @param {{part?: number, snapshot?: number}} input  part 从 1 起，缺省 1；snapshot 缺省取当前条数
+ * @param {{part?: number, snapshot?: number, digest?: string}} input  part 从 1 起，缺省 1；续页照抄 next
  * @returns {Promise<object>}
  * @throws invalid_argument  part 不是正整数或超过片数；snapshot 不是正整数或大于当前条数
  * @throws summary_corrupt   覆盖里某一块的摘要坏了
  */
 export async function wake(ctx, { part = 1, snapshot } = {}) {
-  checkFields(arguments[1], 'part', 'snapshot');
+  const input = arguments[1];
+  checkFields(input, 'part', 'snapshot', 'digest');
+  const digest = input?.digest;
   if (!Number.isSafeInteger(part) || part < 1) throw fail('invalid_argument', 'part 必须是正整数');
   if (snapshot !== undefined && (!Number.isSafeInteger(snapshot) || snapshot < 1)) throw fail('invalid_argument', 'snapshot 必须是正整数');
+  if (digest !== undefined && (typeof digest !== 'string' || !/^[0-9a-f]{16}$/.test(digest))) {
+    throw fail('invalid_argument', 'digest 必须是 16 位小写十六进制字符串');
+  }
   const store = await storeOf(ctx);
   const total = await logCount(store);
   const T = snapshot ?? total;
   if (T > total) throw fail('invalid_argument', `snapshot 超过当前记忆条数 ${total}`);
   if (T === 0) return { awake: true, total, text: `${store.rel}/ 里还没有记忆。用 memory_engine_note 记下第一条有长期价值的发现。` };
+  if (part > 1 && (snapshot === undefined || digest === undefined)) {
+    throw fail('invalid_argument', '续页须带回 next 中的 snapshot 和 digest，请从第 1 页重新 wake');
+  }
 
   const summaries = [];
   let firstRaw = T;
@@ -155,19 +181,24 @@ export async function wake(ctx, { part = 1, snapshot } = {}) {
     if (block.hi - block.lo === 1) { firstRaw = block.lo; break; }
     let line = await summaryLine(store, block);
     while (line === null) {
-      const { nap } = await nextNap(store, T);
+      const { nap } = await nextNap(store, total);
       if (nap) return { awake: false, blocked: { block: blockLabel(block), pending: nap.remaining + 1 }, nap };
       // 无锁读取期间最后一块刚被补齐，直接重读这一行。
       line = await summaryLine(store, block);
     }
     summaries.push(line);
   }
-  const pages = paginate(summaries.concat(await rawLines(store, firstRaw, T)), store.sizes);
+  const lines = summaries.concat(await rawLines(store, firstRaw, T));
+  const pages = paginate(lines, store.sizes);
+  const currentDigest = pages.length > 1 || digest !== undefined ? wakeDigest(T, store.sizes, lines) : undefined;
+  if (digest !== undefined && digest !== currentDigest) {
+    throw fail('invalid_argument', '记忆在翻页期间变了，请不带 part/snapshot 从第 1 页重新 wake');
+  }
   if (part > pages.length) throw fail('invalid_argument', `part 超过总片数 ${pages.length}`);
   const awake = part === pages.length;
   return {
     awake, part, parts: pages.length, snapshot: T, total, text: pages[part - 1].join('\n'),
-    ...(awake ? await nextNap(store, T) : { next: { part: part + 1, snapshot: T } }),
+    ...(awake ? await nextNap(store, total) : { next: { part: part + 1, snapshot: T, digest: currentDigest } }),
   };
 }
 
@@ -189,7 +220,7 @@ export async function note(ctx, { text } = {}) {
     const entry = checkText(text, store.sizes.entryChars);
     const date = localDate(ctx.now);
     const id = await logAppend(store, lock, date, entry);
-    markCommitted(`已记为 #${id}，不要重记`);
+    markCommitted({ id });
     const total = id + 1;
     return { id, date, total, ...await nextNap(store, total) };
   });
@@ -232,7 +263,7 @@ export async function nap(ctx, { block, summary } = {}) {
     if (next && target.lo === next.lo && target.hi === next.hi) {
       const entry = checkText(summary, store.sizes.entryChars);
       status = await treePut(store, lock, target, entry) ? 'saved' : 'raced';
-      if (status === 'saved') markCommitted(`已保存块 ${block} 的摘要`);
+      if (status === 'saved') markCommitted({ block: blockLabel(target) });
     } else if (await treeGet(store, target) !== null) {
       status = 'already_settled';
     } else {
@@ -287,7 +318,8 @@ export async function recall(ctx, { pattern, limit } = {}) {
 /**
  * 把一个块展开成左右两半，供逐层下钻。只读。
  * 两半各按 wake 的样子渲染成一行：size 为 1 的半边给原文；更大的半边给摘要，还没压缩的写「#a-b 尚未压缩」；
- * 整个落在现有记忆之后的半边（lo ≥ T）跳过。结果 { block, text }，block 原样回显，text 是一行或两行。
+ * 整个落在现有记忆之后的半边（lo ≥ T）跳过。结果 { block, text }，text 是一行或两行。
+ * block 原样回显，只有前导零使整个结果超限时才改为规范块号。
  * @param {Context} ctx
  * @param {{block: string}} input
  * @returns {Promise<{block: string, text: string}>}
@@ -301,14 +333,18 @@ export async function zoom(ctx, { block } = {}) {
   const store = await storeOf(ctx);
   const total = await logCount(store);
   if (target.lo >= total) throw fail('out_of_range', `块 ${block} 超出当前记忆范围（共 ${total} 条）`);
-  if (target.hi - target.lo === 2) {
-    return { block, text: (await rawLines(store, target.lo, Math.min(target.hi, total))).join('\n') };
-  }
   const lines = [];
-  for (const half of halves(target)) {
-    if (half.lo < total) lines.push(await summaryLine(store, half) ?? `#${blockLabel(half)} 尚未压缩`);
+  if (target.hi - target.lo === 2) {
+    lines.push(...await rawLines(store, target.lo, Math.min(target.hi, total)));
+  } else {
+    for (const half of halves(target)) {
+      if (half.lo < total) lines.push(await summaryLine(store, half) ?? `#${blockLabel(half)} 尚未压缩`);
+    }
   }
-  return { block, text: lines.join('\n') };
+  const text = lines.join('\n');
+  // 合法块号只含 ASCII 数字和连字符，可精确计入字节数，无须再复制一份可能很长的前导零。
+  const bytes = block.length + Buffer.byteLength(JSON.stringify({ block: '', text }));
+  return { block: bytes < RESULT_BYTES_MAX ? block : blockLabel(target), text };
 }
 
 /**
@@ -330,7 +366,7 @@ export async function forget(ctx, { block } = {}) {
     const dropped = await treeDrop(store, lock, target, total);
     if (!dropped.length) throw fail('not_found', `块 ${block} 没有可丢弃的摘要`);
     const from = blockLabel(dropped[0]);
-    markCommitted(`已从 ${from} 丢弃 ${dropped.length} 条摘要`);
+    markCommitted({ from, forgotten: dropped.length });
     return { forgotten: dropped.length, from, ...await nextNap(store, total) };
   });
 }

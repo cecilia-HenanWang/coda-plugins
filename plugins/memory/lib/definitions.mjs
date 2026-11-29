@@ -22,6 +22,8 @@ export const LOG_REC = 600, TREE_REC = 568, RAW_MAX = 16;          // 物理布�
 export const ENTRY_MAX = Math.min(TREE_REC - 8, LOG_REC - 40);     // 560
 export const KNOBS = { WAKE_LINES: 96, ENTRY_CHARS: 560, PART_CHARS: 20000, PART_LINES: 500 };
 export const WAKE_LINES_MIN = 8, WAKE_LINES_MAX = 1000, DEFAULT_MEMORY_DIR = '.memory';
+export const PART_CHARS_MAX = 200_000, PART_LINES_MAX = 2000;
+export const RESULT_BYTES_MAX = 1024 * 1024; // 整个工具结果的 JSON 必须小于 1 MiB。
 export const LOG_FILE = 'LOG.txt', TREE_DIR = 'TREE', CONFIG_FILE = 'config';
 export const OPERATIONS = ['wake', 'note', 'nap', 'recall', 'zoom', 'forget'];
 export const READ_ONLY = ['wake', 'recall', 'zoom'];               // 清单里标 safe: true 的恰是这三个

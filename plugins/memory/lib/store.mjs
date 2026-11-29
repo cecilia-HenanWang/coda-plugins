@@ -10,14 +10,14 @@
 //      它的 realpath 必须落在 realpath(repoDir) 之内，否则 memory_dir_outside。
 //      LOG.txt、config、TREE/<size> 必须是普通文件，TREE 必须是目录（都用 lstat 判断，符号链接一律拒绝）。
 //   I6 读零写：openStore、logCount、logSlice、logScan、treeCount、treeGet 不创建、不修改、不截断任何东西；
-//      日志的残尾由 floor 自然忽略，读不满一条的树记录当作未建。
+//      日志和树都只忽略不含换行的短残尾，残尾里出现换行即报损坏。
 //   I7 写必持锁：三个写函数的第一行是 assert(lock?.held)。凭证只来自 queue.mjs 的项目锁，由 service.mjs 在锁内传进来；
 //      锁释放后凭证的 held 变成 false。
 //   I8 追加协议（日志的追加，锁内）：第一次写才建记忆目录 → 文件长度不是 LOG_REC 的整数倍时，残尾不含 \n 才截掉（崩溃残留），
 //      含 \n 即 store_corrupt（异构文件）→ 对最后一条完整记录跑 decodeLog → id = 长度 / LOG_REC → 单次 write 写下整条记录 → fsync。
 //      LOG.txt 除此之外没有任何写入路径。
-//   I9 树是稠密前缀缓存：建树只在该层条数恰为 lo / size 时追加一条（先截残尾）；丢弃从 size 起逐层把文件截到 floor(lo / size) 条，
-//      直到 size > T。TREE/ 整个删掉后可由 nap 重建，LOG.txt 的字节不变。
+//   I9 树是稠密前缀缓存：建树只在该层条数恰为 lo / size 时追加一条（先截残尾）；丢弃先截最高的祖先层，
+//      每层截到 floor(lo / size) 条并同步后才处理子层。TREE/ 可由 nap 重建，LOG.txt 的字节不变。
 //
 // 尺寸的优先级：记忆目录里的 config > 插件设置 memory.wakeLines > KNOBS 的默认值。
 //
@@ -31,7 +31,7 @@
 import assert from 'node:assert/strict';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, realpath, stat } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, sep, win32 } from 'node:path';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { CONFIG_FILE, KNOBS, LOG_FILE, LOG_REC, TREE_DIR, TREE_REC, fail } from './definitions.mjs';
 import { blockLabel, checkText, decodeLog, decodeTree, encodeLog, encodeTree, parseConfig } from './optmem.mjs';
 import { normalizeMemoryDir } from './settings.mjs';
@@ -139,6 +139,43 @@ async function readAt(handle, start, length) {
   return buf.subarray(0, bytesRead);
 }
 
+function checkTail(bytes, file, width) {
+  if (bytes.includes(0x0a)) {
+    throw fail(width === LOG_REC ? 'store_corrupt' : 'summary_corrupt', `${file.rel} 残尾含换行`);
+  }
+}
+
+// 读写共用同一判据。未对齐时最多读一条记录的残尾，不扫描完整前缀。
+async function recordLayout(file, handle, width) {
+  const length = handle ? (await handle.stat()).size : 0;
+  const count = Math.floor(length / width), remainder = length % width;
+  if (remainder) {
+    const tail = await readAt(handle, count * width, remainder);
+    if (tail.length !== remainder) {
+      // 无锁读树期间允许 forget 截短该层，按句柄的新长度重新判定。
+      if ((await handle.stat()).size < length) return recordLayout(file, handle, width);
+      throw fail('store_corrupt', `${file.rel} 末尾短读`);
+    }
+    checkTail(tail, file, width);
+  }
+  return { length, count };
+}
+
+async function fileCount(file, width) {
+  const length = file.info?.size ?? 0;
+  if (length % width === 0) return length / width;
+  await using handle = await openExisting(file);
+  return (await recordLayout(file, handle, width)).count;
+}
+
+async function openLogRange(store, lo, hi) {
+  const file = await logFile(store);
+  const count = await fileCount(file, LOG_REC);
+  if (lo === hi) return null;
+  if (hi > count) throw fail('store_corrupt', `日志读不满 #${lo} 至 #${hi - 1}`);
+  return openExisting(file);
+}
+
 async function readLogs(handle, lo, hi) {
   const length = (hi - lo) * LOG_REC;
   const buf = handle && await readAt(handle, lo * LOG_REC, length);
@@ -151,14 +188,19 @@ async function readLogs(handle, lo, hi) {
 }
 
 // 调用方已校验记录、完整前缀与残尾。首次追加才建目录、独占建文件。
-async function appendRecord(file, existing, length, offset, record) {
+async function appendRecord(file, existing, length, offset, record, written) {
   if (!existing) await mkdir(dirname(file.path), { recursive: true });
   await using created = existing ? null : await open(file.path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW);
   const handle = existing ?? created;
   if (length !== offset) await handle.truncate(offset);
   const { bytesWritten } = await handle.write(record, 0, record.length, offset);
   if (bytesWritten !== record.length) throw new Error(`${file.rel} 写入不完整，仅写入 ${bytesWritten} 字节`);
-  await handle.sync();
+  try {
+    await handle.sync();
+  } catch (error) {
+    error.written = written;
+    throw error;
+  }
 }
 
 /**
@@ -170,21 +212,13 @@ async function appendRecord(file, existing, length, offset, record) {
  * @param {string} memoryDir   设置里的记忆目录，原样传入
  * @param {{wakeLines: number}} options  wakeLines 是插件设置层的值（readSettings 已保证是 WAKE_LINES_MIN–WAKE_LINES_MAX 的整数）
  * @returns {Promise<Store>}
- * @throws memory_dir_invalid  normalizeMemoryDir 不接受（它抛的 Error 没有 code，这里转成这个 code，消息照用）
+ * @throws memory_dir_invalid  normalizeMemoryDir 拒绝了目录写法
  * @throws memory_dir_outside  最深的已存在路径的 realpath 不在仓库内，或它是悬空的符号链接
  * @throws store_corrupt       记忆目录、LOG.txt、config、TREE 的类型不对
  * @throws config_invalid      config 不是合法 UTF-8，或 parseConfig 不接受
  */
 export async function openStore(repoDir, memoryDir, { wakeLines }) {
-  let rel;
-  try {
-    rel = normalizeMemoryDir(memoryDir);
-  } catch (error) {
-    throw fail('memory_dir_invalid', error.message);
-  }
-  if (!rel || win32.isAbsolute(rel) || rel.includes('\0') || memoryDir.trim().split('/').includes('..')) {
-    throw fail('memory_dir_invalid', `memoryDir 必须是仓库内的相对目录：${JSON.stringify(memoryDir)}`);
-  }
+  const rel = normalizeMemoryDir(memoryDir);
   const root = await realpath(repoDir);
   const memory = await memoryDirectory(root, rel);
   await entry(memory, LOG_FILE);
@@ -217,14 +251,14 @@ export async function openStore(repoDir, memoryDir, { wakeLines }) {
 }
 
 /**
- * 日志里完整记录的条数：floor(LOG.txt 的字节数 / LOG_REC)；文件或目录不存在为 0。只看长度，不解码。
+ * 日志里完整记录的条数。文件或目录不存在为 0；非整宽时验证残尾。
  * @param {Store} store
  * @returns {Promise<number>}
- * @throws store_corrupt  LOG.txt 不是普通文件
+ * @throws store_corrupt  LOG.txt 不是普通文件或残尾含换行
  */
 export async function logCount(store) {
   const file = await logFile(store);
-  return Math.floor((file.info?.size ?? 0) / LOG_REC);
+  return fileCount(file, LOG_REC);
 }
 
 /**
@@ -237,12 +271,8 @@ export async function logCount(store) {
  * @throws store_corrupt  读不满 hi - lo 条完整记录（日志比快照短），或任何一条解码失败
  */
 export async function logSlice(store, lo, hi) {
+  await using handle = await openLogRange(store, lo, hi);
   if (lo === hi) return [];
-  const file = await logFile(store);
-  if (hi > Math.floor((file.info?.size ?? 0) / LOG_REC)) {
-    throw fail('store_corrupt', `日志读不满 #${lo} 至 #${hi - 1}`);
-  }
-  await using handle = await openExisting(file);
   return await readLogs(handle, lo, hi);
 }
 
@@ -255,27 +285,27 @@ export async function logSlice(store, lo, hi) {
  * @throws store_corrupt  读不满 T 条完整记录，或任何一条解码失败
  */
 export async function* logScan(store, T) {
-  if (T === 0) return;
-  await using handle = await openExisting(await logFile(store));
+  await using handle = await openLogRange(store, 0, T);
   for (let lo = 0; lo < T; lo += SCAN_RECORDS) {
     yield* await readLogs(handle, lo, Math.min(T, lo + SCAN_RECORDS));
   }
 }
 
 /**
- * size 那一层已建的摘要条数：floor(TREE/<size> 的字节数 / TREE_REC)；文件或 TREE 目录不存在为 0。只看长度，不解码。
+ * size 那一层已建的摘要条数。文件或 TREE 目录不存在为 0；非整宽时验证残尾。
  * @param {Store} store
  * @param {number} size  块大小，不小于 2 的 2 的幂
  * @returns {Promise<number>}
  * @throws store_corrupt  TREE 不是目录，或 TREE/<size> 不是普通文件
+ * @throws summary_corrupt  该层的短记录含换行
  */
 export async function treeCount(store, size) {
   const file = await layerFile(await treeDirectory(store), size);
-  return Math.floor((file.info?.size ?? 0) / TREE_REC);
+  return fileCount(file, TREE_REC);
 }
 
 /**
- * 块 [lo, hi) 的摘要，一次 seek 一次读。未建（文件不存在，或读不满一条记录）返回 null。
+ * 块 [lo, hi) 的摘要。文件、记录不存在或只留下不含换行的残尾时返回 null。
  * @param {Store} store
  * @param {Block} block  size 不小于 2
  * @returns {Promise<string | null>}
@@ -286,11 +316,14 @@ export async function treeGet(store, block) {
   const size = block.hi - block.lo;
   const file = await layerFile(await treeDirectory(store), size);
   const index = block.lo / size;
-  if (index >= Math.floor((file.info?.size ?? 0) / TREE_REC)) return null;
+  if (index >= await fileCount(file, TREE_REC)) return null;
   await using handle = await openExisting(file);
   if (!handle) return null;
   const buf = await readAt(handle, index * TREE_REC, TREE_REC);
-  if (buf.length < TREE_REC) return null;
+  if (buf.length < TREE_REC) {
+    checkTail(buf, file, TREE_REC);
+    return null;
+  }
   try {
     return decodeTree(buf);
   } catch (error) {
@@ -317,18 +350,10 @@ export async function logAppend(store, lock, date, text) {
   checkText(text, store.sizes.entryChars);
   const file = await logFile(store);
   await using handle = await openExisting(file, O_RDWR);
-  const length = handle ? (await handle.stat()).size : 0;
-  const id = Math.floor(length / LOG_REC), offset = id * LOG_REC;
+  const { length, count: id } = await recordLayout(file, handle, LOG_REC);
   const record = encodeLog(id, date, text);
-  if (length) {
-    // 一次读出最后的完整记录和所有残尾；两者都过校验后才允许截尾。
-    const start = Math.max(0, offset - LOG_REC);
-    const end = await readAt(handle, start, length - start);
-    if (end.length !== length - start) throw fail('store_corrupt', `${file.rel} 末尾短读`);
-    if (end.subarray(offset - start).includes(0x0a)) throw fail('store_corrupt', `${file.rel} 残尾含换行`);
-    if (id > 0) decodeLog(end.subarray(0, LOG_REC), id - 1);
-  }
-  await appendRecord(file, handle, length, offset, record);
+  if (id > 0) decodeLog(await readAt(handle, (id - 1) * LOG_REC, LOG_REC), id - 1);
+  await appendRecord(file, handle, length, id * LOG_REC, record, { id });
   return id;
 }
 
@@ -352,18 +377,17 @@ export async function treePut(store, lock, block, text) {
   const size = block.hi - block.lo;
   const file = await layerFile(await treeDirectory(store), size);
   const index = block.lo / size;
-  if (Math.floor((file.info?.size ?? 0) / TREE_REC) !== index) return false;
+  if (await fileCount(file, TREE_REC) !== index) return false;
   await using handle = await openExisting(file, O_RDWR);
-  const length = handle ? (await handle.stat()).size : 0;
-  const count = Math.floor(length / TREE_REC);
+  const { length, count } = await recordLayout(file, handle, TREE_REC);
   if (count !== index) return false;
-  await appendRecord(file, handle, length, count * TREE_REC, record);
+  await appendRecord(file, handle, length, count * TREE_REC, record, { block: blockLabel(block) });
   return true;
 }
 
 /**
  * 忘掉块 [lo, hi) 的摘要和一切由它建出来的摘要（I9）；第一行 assert(lock?.held)（I7）。
- * 从 size = hi - lo 起逐层翻倍，直到 size > T：这一层的条数 n 大于 k = floor(lo / size) 时，把文件截到 k 条，
+ * 从 size = hi - lo 起逐层翻倍检查，再从最高层向下实际截断：这一层的条数 n 大于 k = floor(lo / size) 时，把文件截到 k 条，
  * 被截掉的块 [i·size, (i+1)·size)（i = k … n-1）记入结果；n ≤ k 的层不动。同层在它之后的块一并丢掉，之后由 nap 重建。
  * 不碰 LOG.txt。
  * @param {Store} store
@@ -376,23 +400,23 @@ export async function treePut(store, lock, block, text) {
 export async function treeDrop(store, lock, block, T) {
   assert(lock?.held);
   const tree = await treeDirectory(store);
-  const cuts = [];
+  const cuts = [], dropped = [];
   await using handles = new AsyncDisposableStack();
   for (let size = block.hi - block.lo; size <= T; size *= 2) {
     const file = await layerFile(tree, size);
     const keep = Math.floor(block.lo / size);
-    if (Math.floor((file.info?.size ?? 0) / TREE_REC) <= keep) continue;
+    if (await fileCount(file, TREE_REC) <= keep) continue;
     const handle = handles.use(await openExisting(file, O_RDWR));
     if (!handle) continue;
-    const count = Math.floor((await handle.stat()).size / TREE_REC);
-    if (count > keep) cuts.push({ handle, size, keep, count });
+    const { count } = await recordLayout(file, handle, TREE_REC);
+    if (count <= keep) continue;
+    cuts.push({ handle, keep });
+    for (let i = keep; i < count; i++) dropped.push({ lo: i * size, hi: (i + 1) * size });
   }
-  // 所有相关层都已校验，实际截断也用同一批句柄。
-  const dropped = [];
-  for (const { handle, size, keep, count } of cuts) {
+  // 先让父层的截断持久化，再动子层。中途失败时剩余层仍可按 nap 的顺序重建。
+  for (const { handle, keep } of cuts.reverse()) {
     await handle.truncate(keep * TREE_REC);
     await handle.sync();
-    for (let i = keep; i < count; i++) dropped.push({ lo: i * size, hi: (i + 1) * size });
   }
   return dropped;
 }
