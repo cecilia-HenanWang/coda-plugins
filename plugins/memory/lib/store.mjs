@@ -1,21 +1,24 @@
-// 一个记忆目录的全部磁盘读写：路径边界、定宽 seek、追加、修尾、建树、截断。引擎碰研究仓只经过这个文件。
+// 一个记忆目录的全部磁盘读写：路径边界、定宽 seek、追加、修尾、建树、截断，以及旧仓内记忆的一次性导入。引擎碰磁盘只经过这个文件。
 //
-//   <repoDir>/<memoryDir>/LOG.txt       只追加、永不编辑的日志，每条 LOG_REC 字节
-//   <repoDir>/<memoryDir>/TREE/<size>   块大小为 size（2、4、8…）那一层的摘要，每条 TREE_REC 字节
-//   <repoDir>/<memoryDir>/config        可选，手写的尺寸覆盖；本引擎从不生成、从不改写它
+// 记忆在插件状态目录里，按项目存放（memoryDir 是 queue.mjs 的 memoryRel(projectId)，即 projects/<项目>/memory）：
+//   <stateDir>/<memoryDir>/LOG.txt       只追加、永不编辑的日志，每条 LOG_REC 字节
+//   <stateDir>/<memoryDir>/TREE/<size>   块大小为 size（2、4、8…）那一层的摘要，每条 TREE_REC 字节
+//   <stateDir>/<memoryDir>/config        可选，手写的尺寸覆盖；本引擎从不生成、从不改写它
+// 旧版（0.2.x）把同样的三样放在研究仓检出目录的 <repoDir>/<设置里的 memoryDir>/；它们只在项目级 LOG.txt 还不存在时被读一次、
+// 原样复制进项目级目录（importLegacy），之后不再碰，也从不写研究仓。
 //
 // 不变式（I1–I4 在 optmem.mjs）：
-//   I5 路径边界：openStore 先用 settings.mjs 的 normalizeMemoryDir 校验写法（仓内相对目录，拒绝绝对路径、..、\），
-//      再从 <repoDir>/<memoryDir> 起逐级向上找到最深的已存在路径（按 lstat 判断，悬空的符号链接也算存在），
-//      它的 realpath 必须落在 realpath(repoDir) 之内，否则 memory_dir_outside。
+//   I5 路径边界：openStore 先用 settings.mjs 的 normalizeMemoryDir 校验写法（相对目录，拒绝绝对路径、..、\），
+//      再从 <root>/<memoryDir> 起逐级向上找到最深的已存在路径（按 lstat 判断，悬空的符号链接也算存在），
+//      它的 realpath 必须落在 realpath(root) 之内，否则 memory_dir_outside。root 是状态目录；读旧仓内记忆时是研究仓检出目录。
 //      LOG.txt、config、TREE/<size> 必须是普通文件，TREE 必须是目录（都用 lstat 判断，符号链接一律拒绝）。
 //   I6 读零写：openStore、logCount、logSlice、logScan、treeCount、treeGet 不创建、不修改、不截断任何东西；
 //      日志和树都只忽略不含换行的短残尾，残尾里出现换行即报损坏。
-//   I7 写必持锁：三个写函数的第一行是 assert(lock?.held)。凭证只来自 queue.mjs 的项目锁，由 service.mjs 在锁内传进来；
+//   I7 写必持锁：logAppend、treePut、treeDrop、importLegacy 的第一行是 assert(lock?.held)。凭证只来自 queue.mjs 的项目锁，由 service.mjs 在锁内传进来；
 //      锁释放后凭证的 held 变成 false。
 //   I8 追加协议（日志的追加，锁内）：第一次写才建记忆目录 → 文件长度不是 LOG_REC 的整数倍时，残尾不含 \n 才截掉（崩溃残留），
 //      含 \n 即 store_corrupt（异构文件）→ 对最后一条完整记录跑 decodeLog → id = 长度 / LOG_REC → 单次 write 写下整条记录 → fsync。
-//      LOG.txt 除此之外没有任何写入路径。
+//      LOG.txt 除此之外只有 importLegacy 一条写入路径：它在锁内、项目级 LOG.txt 不存在时整份复制，经暂存目录一次 rename 发布。
 //   I9 树是稠密前缀缓存：建树只在该层条数恰为 lo / size 时追加一条（先截残尾）；丢弃先截最高的祖先层，
 //      每层截到 floor(lo / size) 条并同步后才处理子层。TREE/ 可由 nap 重建，LOG.txt 的字节不变。
 //
@@ -27,10 +30,13 @@
 //   · 记忆目录里的条目类型不对（该是普通文件的是符号链接、目录或别的；TREE 不是真目录；记忆目录本身不是目录）→ store_corrupt，
 //     消息写明是哪个路径（相对仓库）。
 //   · 没有列在说明里的文件系统错误（EACCES、ENOSPC、EIO…）原样抛出，不吞、不改写。
+//   · importLegacy 先校验旧记忆（类型、config、日志逐条解码）再复制，复制先落在项目目录里的暂存目录（与记忆目录同一文件系统），
+//     全部就绪后一次 rename 成记忆目录；任何一步出错都删掉暂存目录，记忆目录保持不存在，下一次调用从头重导。
 //   · 写函数拿不到有效凭证是调用方的 bug：assert 失败抛 AssertionError，不带 code。
 import assert from 'node:assert/strict';
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, realpath, stat } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { copyFile, lstat, mkdir, open, readdir, realpath, rename, rm, rmdir, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { CONFIG_FILE, KNOBS, LOG_FILE, LOG_REC, TREE_DIR, TREE_REC, fail } from './definitions.mjs';
 import { blockLabel, checkText, decodeLog, decodeTree, encodeLog, encodeTree, parseConfig } from './optmem.mjs';
@@ -38,8 +44,8 @@ import { normalizeMemoryDir } from './settings.mjs';
 
 /**
  * 一个打开的记忆目录。只由 openStore 构造，是冻结的普通对象（sizes 一并冻结）；别处不要自己拼。
- *   dir    记忆目录的绝对路径，恰为 path.join(repoDir, rel)（不取 realpath）
- *   rel    规范化后的记忆目录（相对仓库，如 ".memory"），给消息用
+ *   dir    记忆目录的绝对路径，恰为 path.join(root, rel)（不取 realpath）
+ *   rel    规范化后的记忆目录（相对 root，如 "projects/research/memory"），给消息用
  *   sizes  这个目录此刻生效的尺寸
  * @typedef {{dir: string, rel: string, sizes: {wakeLines: number, entryChars: number, partChars: number, partLines: number}}} Store
  */
@@ -50,8 +56,8 @@ import { normalizeMemoryDir } from './settings.mjs';
  * @typedef {{readonly held: boolean}} ProjectLock               锁凭证，见 queue.mjs
  */
 
-// Store 对外保留用户选择的路径。每次访问都以打开时的真实仓根重新验证记忆目录，
-// 避免在两次调用之间被改指到仓外的链接仍能读写。
+// Store 对外保留调用方给的路径。每次访问都以打开时的真实根目录重新验证记忆目录，
+// 避免在两次调用之间被改指到根目录之外的链接仍能读写。
 const repoRoots = new WeakMap();
 const SCAN_RECORDS = 256;
 const { O_RDONLY, O_RDWR, O_CREAT, O_EXCL, O_NOFOLLOW, O_NONBLOCK } = constants;
@@ -82,7 +88,7 @@ async function memoryDirectory(root, rel) {
     }
     const fromRoot = relative(root, real);
     if (isAbsolute(fromRoot) || fromRoot === '..' || fromRoot.startsWith(`..${sep}`)) {
-      throw fail('memory_dir_outside', `记忆目录 ${rel} 指向仓库之外`);
+      throw fail('memory_dir_outside', `记忆目录 ${rel} 指向 ${root} 之外`);
     }
     if (info.isSymbolicLink()) info = await stat(real);
     if (!info.isDirectory()) throw wrongType(relative(root, probe), true);
@@ -208,19 +214,19 @@ async function appendRecord(file, existing, length, offset, record, written) {
  * sizes = { wakeLines: config 的 WAKE_LINES ?? wakeLines, entryChars: ENTRY_CHARS ?? KNOBS.ENTRY_CHARS,
  *           partChars: PART_CHARS ?? KNOBS.PART_CHARS, partLines: PART_LINES ?? KNOBS.PART_LINES }。
  * config 按 UTF-8 读，交给 optmem.mjs 的 parseConfig，where 传 `<rel>/config`。
- * @param {string} repoDir     研究仓检出目录的绝对路径（必须存在）
- * @param {string} memoryDir   设置里的记忆目录，原样传入
+ * @param {string} root        根目录的绝对路径（必须存在）：项目记忆是插件状态目录，旧仓内记忆是研究仓检出目录
+ * @param {string} memoryDir   root 下的记忆目录，原样传入
  * @param {{wakeLines: number}} options  wakeLines 是插件设置层的值（readSettings 已保证是 WAKE_LINES_MIN–WAKE_LINES_MAX 的整数）
  * @returns {Promise<Store>}
  * @throws memory_dir_invalid  normalizeMemoryDir 拒绝了目录写法
- * @throws memory_dir_outside  最深的已存在路径的 realpath 不在仓库内，或它是悬空的符号链接
+ * @throws memory_dir_outside  最深的已存在路径的 realpath 不在 root 内，或它是悬空的符号链接
  * @throws store_corrupt       记忆目录、LOG.txt、config、TREE 的类型不对
  * @throws config_invalid      config 不是合法 UTF-8，或 parseConfig 不接受
  */
-export async function openStore(repoDir, memoryDir, { wakeLines }) {
+export async function openStore(root, memoryDir, { wakeLines }) {
   const rel = normalizeMemoryDir(memoryDir);
-  const root = await realpath(repoDir);
-  const memory = await memoryDirectory(root, rel);
+  const real = await realpath(root);
+  const memory = await memoryDirectory(real, rel);
   await entry(memory, LOG_FILE);
   await entry(memory, TREE_DIR, true);
   const config = await entry(memory, CONFIG_FILE);
@@ -237,7 +243,7 @@ export async function openStore(repoDir, memoryDir, { wakeLines }) {
     sizes = parseConfig(text, config.rel);
   }
   const store = Object.freeze({
-    dir: join(repoDir, rel),
+    dir: join(root, rel),
     rel,
     sizes: Object.freeze({
       wakeLines: sizes.WAKE_LINES ?? wakeLines ?? KNOBS.WAKE_LINES,
@@ -246,7 +252,7 @@ export async function openStore(repoDir, memoryDir, { wakeLines }) {
       partLines: sizes.PART_LINES ?? KNOBS.PART_LINES,
     }),
   });
-  repoRoots.set(store, root);
+  repoRoots.set(store, real);
   return store;
 }
 
@@ -453,4 +459,62 @@ export async function treeDrop(store, lock, block, T) {
     await handle.sync();
   }
   return dropped;
+}
+
+/**
+ * 旧仓内记忆（<repoDir>/<memoryDir>/）是否有待导入：项目级 LOG.txt 还不存在、而旧目录里有 LOG.txt。只读，不创建任何东西。
+ * @param {Store} store        项目级记忆目录
+ * @param {string} repoDir     研究仓检出目录的绝对路径（必须存在）
+ * @param {string} memoryDir   设置里的旧仓内记忆目录
+ * @returns {Promise<boolean>}
+ * @throws memory_dir_invalid  normalizeMemoryDir 拒绝了目录写法
+ * @throws memory_dir_outside  旧记忆目录经符号链接指到了仓库之外
+ * @throws store_corrupt       两边的 LOG.txt 不是普通文件
+ */
+export async function legacyPending(store, repoDir, memoryDir) {
+  if ((await logFile(store)).info) return false;
+  const legacy = await memoryDirectory(await realpath(repoDir), normalizeMemoryDir(memoryDir));
+  return !!(await entry(legacy, LOG_FILE)).info;
+}
+
+/**
+ * 把旧仓内记忆的 LOG.txt、TREE/、config 原样复制进项目级记忆目录；第一行 assert(lock?.held)（I7）。
+ * 没有待导入的（项目级 LOG.txt 已在，或旧目录没有 LOG.txt）返回 false，什么都不改；导入了返回 true。
+ * 不写、不删研究仓里的任何东西。
+ * @param {Store} store
+ * @param {ProjectLock} lock
+ * @param {string} repoDir
+ * @param {string} memoryDir
+ * @returns {Promise<boolean>}
+ * @throws store_corrupt   旧记忆里的条目类型不对，或日志不是本引擎写出的形状
+ * @throws config_invalid  旧记忆的 config 写错了
+ * @throws memory_dir_not_empty  项目级记忆目录里已有文件（但没有 LOG.txt）：不动它，也不导入
+ * @throws memory_dir_*    同 legacyPending
+ */
+export async function importLegacy(store, lock, repoDir, memoryDir) {
+  assert(lock?.held);
+  if (!await legacyPending(store, repoDir, memoryDir)) return false;
+  const old = await openStore(repoDir, memoryDir, { wakeLines: KNOBS.WAKE_LINES });
+  for await (const _ of logScan(old, await logCount(old))) { /* 逐条解码：损坏的日志不带进项目级目录 */ }
+  const source = await memoryDirectory(repoRoots.get(old), old.rel), tree = await entry(source, TREE_DIR, true);
+  const target = await memoryDirectory(repoRoots.get(store), store.rel), stage = `${target.path}.import-${randomBytes(4).toString('hex')}`;
+  try {
+    await mkdir(stage, { recursive: true });
+    if (tree.info) {
+      await mkdir(join(stage, TREE_DIR));
+      for (const name of await readdir(tree.path)) await copyFile((await entry(tree, name)).path, join(stage, TREE_DIR, name));
+    }
+    for (const name of [CONFIG_FILE, LOG_FILE]) {
+      if ((await entry(source, name)).info) await copyFile(join(source.path, name), join(stage, name));
+    }
+    // 记忆目录不存在或是空目录才发布；里面已有任何东西（如手写的 config）就不动它，也不导入。
+    await rmdir(target.path).catch(error => {
+      if (error.code === 'ENOTEMPTY' || error.code === 'EEXIST') throw fail('memory_dir_not_empty', `${store.rel} 里已有文件但没有 LOG.txt，无法导入旧记忆；请手工处理（移走或删掉这些文件）后再调用`);
+      if (error.code !== 'ENOENT') throw error;
+    });
+    await rename(stage, target.path);
+  } finally {
+    await rm(stage, { recursive: true, force: true });
+  }
+  return true;
 }

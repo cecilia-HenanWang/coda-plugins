@@ -2,9 +2,9 @@
   "name": "@coda-console/memory",
   "id": "memory",
   "displayName": "研究记忆",
-  "description": "研究仓的长期记忆：零依赖的 OptMem 引擎，记忆是随仓库版本管理的定宽文本日志，唤醒时近处原文、远处摘要，落在行数预算内（预算极小时可能超出几行）",
+  "description": "研究仓的长期记忆：零依赖的 OptMem 引擎，记忆是按项目存在本机插件状态目录里的定宽文本日志，同项目的会话共用，唤醒时近处原文、远处摘要，落在行数预算内（预算极小时可能超出几行）",
   "icon": { "symbol": "brain", "color": "purple" },
-  "version": "0.2.0",
+  "version": "0.3.0",
   "coda": { "channels": ["stable", "preview"] },
   "categories": ["Skills 与工具"],
   "type": "module",
@@ -15,16 +15,16 @@
     "configuration": {
       "title": "研究记忆",
       "properties": {
-        "memory.enabled": { "title": "启用研究记忆", "type": "boolean", "order": 0, "default": false, "description": "默认关闭，防止安装后打扰代码仓；在需要长期记忆的研究仓开启，或配合插件 Tag（如 research）只对研究仓生效。可按目录覆盖：控制该目录的会话开场是否带上记忆指令。它不拦工具：工具在任何目录都能调，第一次记录就会建出记忆目录。" },
-        "memory.wakeLines": { "title": "唤醒行数", "type": "integer", "order": 1, "default": 96, "minimum": 8, "maximum": 1000, "description": "每次唤醒（wake）输出的记忆行数预算，默认 96 行，约 8k tokens。记忆条数的二进制写法里 1 的个数多于预算时会超出几行（如预算 8、511 条记忆时输出 9 行）。记忆目录里的 config 文件写了 WAKE_LINES 时以它为准。以本机插件设置层为准，目录覆盖对它不生效。" },
-        "memory.memoryDir": { "title": "记忆目录", "type": "string", "order": 2, "default": ".memory", "description": "研究仓内存放记忆文件的相对目录：日志在其下的 LOG.txt，摘要在 TREE/。以本机插件设置层为准，目录覆盖对它不生效。" }
+        "memory.enabled": { "title": "启用研究记忆", "type": "boolean", "order": 0, "default": false, "description": "默认关闭，防止安装后打扰代码仓；在需要长期记忆的研究仓开启，或配合插件 Tag（如 research）只对研究仓生效。可按目录覆盖：控制该目录的会话开场是否带上记忆指令。它不拦工具：工具在任何目录都能调，第一次记录就会写进该项目的记忆。" },
+        "memory.wakeLines": { "title": "唤醒行数", "type": "integer", "order": 1, "default": 96, "minimum": 8, "maximum": 1000, "description": "每次唤醒（wake）输出的记忆行数预算，默认 96 行，约 8k tokens。记忆条数的二进制写法里 1 的个数多于预算时会超出几行（如预算 8、511 条记忆时输出 9 行）。项目记忆目录里的 config 文件写了 WAKE_LINES 时以它为准。以本机插件设置层为准，目录覆盖对它不生效。" },
+        "memory.memoryDir": { "title": "记忆目录", "type": "string", "order": 2, "default": ".memory", "description": "旧版仓内记忆目录，只用于首次导入：0.2.x 把记忆写在研究仓里的这个相对目录（日志在其下的 LOG.txt，摘要在 TREE/），现在记忆按项目存在本机插件状态目录里；项目还没有记忆而这里有旧记忆时，导入一次，之后不再读写它。以本机插件设置层为准，目录覆盖对它不生效。" }
       }
     },
     "protocols": [
       {
         "name": "memory/engine@1",
         "title": "研究记忆引擎",
-        "description": "一台机器上的研究记忆引擎：记忆是研究仓里只追加的定宽文本日志，外加一棵按 2 的幂分层的摘要树；会话通过它唤醒、记录、压缩、检索、下钻与重建摘要。",
+        "description": "一台机器上的研究记忆引擎：记忆是按项目存在本机插件状态目录里（同项目的会话共用）、只追加的定宽文本日志，外加一棵按 2 的幂分层的摘要树；会话通过它唤醒、记录、压缩、检索、下钻与重建摘要。",
         "spec": {
           "type": "object",
           "properties": {
@@ -46,7 +46,7 @@
         "resource": { "columns": ["name", "status", "projects"], "symbol": "brain" },
         "operations": {
           "wake": {
-            "description": "读出当前研究仓的全景记忆：近处逐条原文，远处折叠成摘要（以 #a-b 开头的行是记忆 a 到 b 的一行摘要），总行数落在预算内（预算极小时可能超出几行）。每个会话开工前先调用。awake 为 false 且带 next 时，把结果里的 next 对象原样传回（含 part、snapshot、digest），直到 awake 为 true。awake 为 false 且带 blocked 时，要显示的某一块还没压缩：按 nap 的提示用 memory_engine_nap 逐个压完，再重新调用。最后一片可能带 nap（压缩提示），收到就立刻压缩。还没有记忆时返回初始提示，不创建任何文件。只读。",
+            "description": "读出当前研究仓的全景记忆：近处逐条原文，远处折叠成摘要（以 #a-b 开头的行是记忆 a 到 b 的一行摘要），总行数落在预算内（预算极小时可能超出几行）。每个会话开工前先调用。awake 为 false 且带 next 时，把结果里的 next 对象原样传回（含 part、snapshot、digest），直到 awake 为 true。awake 为 false 且带 blocked 时，要显示的某一块还没压缩：按 nap 的提示用 memory_engine_nap 逐个压完，再重新调用。最后一片可能带 nap（压缩提示），收到就立刻压缩。还没有记忆时返回初始提示，不在仓库里建文件；项目第一次使用时可能先导入旧版留在仓库里的记忆。只读。",
             "input": {
               "type": "object",
               "properties": {
@@ -259,7 +259,7 @@
           }
         },
         "permissions": {
-          "use": { "title": "读写当前研究仓里的记忆文件", "sessions": true, "operations": ["wake", "note", "nap", "recall", "zoom", "forget"] }
+          "use": { "title": "读写当前项目的研究记忆", "sessions": true, "operations": ["wake", "note", "nap", "recall", "zoom", "forget"] }
         }
       }
     ],

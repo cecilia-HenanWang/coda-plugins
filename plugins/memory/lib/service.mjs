@@ -2,9 +2,11 @@
 // 这个文件不碰文件系统：磁盘读写只经 store.mjs，算法只用 optmem.mjs，项目锁只用 queue.mjs。
 //
 // 读写纪律
-//   · wake、recall、zoom 是只读操作，不拿项目锁，前后整个研究仓逐字节不变（I6），记忆目录不存在时也不创建它。
+//   · wake、recall、zoom 是只读操作，不拿项目锁，前后记忆目录逐字节不变（I6），记忆目录不存在时也不创建它；研究仓从不被写。
 //   · note、nap（带参数）、forget 是写操作：从打开记忆目录、取条数、算下一个待压缩块、比对，到调用 store.mjs 的写函数，
 //     整体在同一把项目锁里，凭证原样传给写函数（I7）。nap 不带参数时只读，不拿锁。
+//   · 旧版（0.2.x）的仓内记忆在项目第一次调用任一工具时导入一次（storeOf）：只读检出目录，只写状态目录；
+//     只读操作也会为此取锁，但只在确有旧记忆待导入时。导入后不再读写仓内文件。
 //   · 插件自己从不调用模型，也没有后台任务：摘要由宿主会话里的 Agent 写，这里只把要压缩的原文或两半摘要交出去（NapPrompt）。
 //   · 写操作在磁盘改动已经生效之后才发现的问题（组装下一条压缩提示时读到坏的摘要或坏的日志记录）照常抛出，
 //     但消息必须先说清已经生效的部分（note 以「已记为 #<id>，不要重记」开头），免得调用方把同一件事再做一遍。
@@ -20,15 +22,15 @@
 import { createHash } from 'node:crypto';
 import { PATTERN_MAX, RAW_MAX, RECALL_LIMIT_MAX, RESULT_BYTES_MAX, fail } from './definitions.mjs';
 import { blockLabel, checkText, cover, paginate, parseBlock, pendingBlocks, pendingCount } from './optmem.mjs';
-import { withProjectLock } from './queue.mjs';
-import { logAppend, logCount, logScan, logSlice, openStore, treeCount, treeDrop, treeGet, treePut } from './store.mjs';
+import { memoryRel, withProjectLock } from './queue.mjs';
+import { importLegacy, legacyPending, logAppend, logCount, logScan, logSlice, openStore, treeCount, treeDrop, treeGet, treePut } from './store.mjs';
 
 /**
  * 一次调用的上下文，由 main.mjs 按会话的工作区拼出。
  *   projectId  项目 ID，项目锁按它分
- *   repoDir    研究仓检出目录的绝对路径（可以是 worktree）
- *   stateDir   插件状态目录，锁目录在它下面
- *   settings   settings.mjs 的 readSettings 的结果；这里用 memoryDir 与 wakeLines
+ *   repoDir    研究仓检出目录的绝对路径（可以是 worktree）：只读，只用来找旧版的仓内记忆做一次性导入
+ *   stateDir   插件状态目录，记忆（projects/<项目>/memory/）与锁目录都在它下面
+ *   settings   settings.mjs 的 readSettings 的结果；这里用 memoryDir（旧仓内记忆目录，只用于导入）与 wakeLines
  *   now        取日期用的时刻，缺省为调用时的 new Date()；测试用它固定日期
  * @typedef {{projectId: string, repoDir: string, stateDir: string, settings: {enabled: boolean, wakeLines: number, memoryDir: string}, now?: Date}} Context
  */
@@ -51,7 +53,16 @@ function checkFields(input = {}, ...allowed) {
   }
 }
 
-const storeOf = ({ repoDir, settings }) => openStore(repoDir, settings.memoryDir, settings);
+// 记忆按项目放在插件状态目录里。项目级 LOG.txt 还不存在、而检出目录里有旧版的仓内记忆时，先导入一次（见 store.mjs 的 importLegacy）：
+// 写操作已在锁内，把凭证传进来；只读操作只在确有待导入的旧记忆时才取锁，没有旧记忆就什么都不创建。
+async function storeOf({ projectId, repoDir, stateDir, settings }, lock) {
+  const open = () => openStore(stateDir, memoryRel(projectId), settings);
+  const store = await open();
+  if (!await legacyPending(store, repoDir, settings.memoryDir)) return store;
+  if (lock) await importLegacy(store, lock, repoDir, settings.memoryDir);
+  else await withProjectLock(stateDir, projectId, held => importLegacy(store, held, repoDir, settings.memoryDir));
+  return open(); // 导入带进来的 config 会改变尺寸，重新打开；别的会话抢先导入了也一样
+}
 const logLine = ({ id, date, text }) => `#${id} ${date} ${text}`;
 const rawLines = async (store, lo, hi) => (await logSlice(store, lo, hi)).map(logLine);
 
@@ -139,7 +150,7 @@ function wakeDigest(total, { partChars, partLines, wakeLines }, lines) {
  *
  * 三种结果：
  *   空库（T 为 0）  { awake: true, total: 0, text }
- *                   text 是初始提示，写明记忆目录在哪、用 memory_engine_note 记第一条。不建目录；此时不检查 part 的范围。
+ *                   text 是初始提示，提示用 memory_engine_note 记第一条。不建目录；此时不检查 part 的范围。
  *                   只在没给 snapshot 且日志为空时出现（给了 snapshot 时它不小于 1，大于当前条数即报错）。
  *   被阻塞          { awake: false, blocked: { block, pending }, nap }
  *                   覆盖里有块还没有摘要。blocked.block 是其中最靠前（最旧）的那一块，blocked.pending 是按当前条数算的待压缩总块数，
@@ -169,7 +180,7 @@ export async function wake(ctx, { part = 1, snapshot } = {}) {
   const total = await logCount(store);
   const T = snapshot ?? total;
   if (T > total) throw fail('invalid_argument', `snapshot 超过当前记忆条数 ${total}`);
-  if (T === 0) return { awake: true, total, text: `${store.rel}/ 里还没有记忆。用 memory_engine_note 记下第一条有长期价值的发现。` };
+  if (T === 0) return { awake: true, total, text: `这个项目还没有记忆。用 memory_engine_note 记下第一条有长期价值的发现。` };
   if (part > 1 && (snapshot === undefined || digest === undefined)) {
     throw fail('invalid_argument', '续页须带回 next 中的 snapshot 和 digest，请从第 1 页重新 wake');
   }
@@ -216,7 +227,7 @@ export async function wake(ctx, { part = 1, snapshot } = {}) {
 export async function note(ctx, { text } = {}) {
   checkFields(arguments[1], 'text');
   return lockedWrite(ctx, async (lock, markCommitted) => {
-    const store = await storeOf(ctx);
+    const store = await storeOf(ctx, lock);
     const entry = checkText(text, store.sizes.entryChars);
     const date = localDate(ctx.now);
     const id = await logAppend(store, lock, date, entry);
@@ -256,7 +267,7 @@ export async function nap(ctx, { block, summary } = {}) {
   }
   return lockedWrite(ctx, async (lock, markCommitted) => {
     const target = parseBlock(block);
-    const store = await storeOf(ctx);
+    const store = await storeOf(ctx, lock);
     const total = await logCount(store);
     const { next } = await compressionPlan(store, total);
     let status;
@@ -361,7 +372,7 @@ export async function forget(ctx, { block } = {}) {
   checkFields(arguments[1], 'block');
   return lockedWrite(ctx, async (lock, markCommitted) => {
     const target = parseBlock(block);
-    const store = await storeOf(ctx);
+    const store = await storeOf(ctx, lock);
     const total = await logCount(store);
     const dropped = await treeDrop(store, lock, target, total);
     if (!dropped.length) throw fail('not_found', `块 ${block} 没有可丢弃的摘要`);

@@ -1,4 +1,4 @@
-// 研究记忆：在本机登记一条 memory/engine@1 记录，处理六个工具；工具只允许本机的会话调用，按会话的工作区定位研究仓。
+// 研究记忆：在本机登记一条 memory/engine@1 记录，处理六个工具；工具只允许本机的会话调用，按会话工作区的项目 ID 定位记忆（存在插件状态目录里，同一项目的会话共用）。
 // 这里只做宿主适配：发布记录、本机来源校验、工作区解析、把六个工具路由到 lib/service.mjs。不碰文件系统，不订阅任何事件。
 import { hostname } from 'node:os';
 import { isAbsolute } from 'node:path';

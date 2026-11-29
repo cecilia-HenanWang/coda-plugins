@@ -1,4 +1,4 @@
-# memory 0.2.0 · Agent/UI 盲测规约
+# memory 0.3.0 · Agent/UI 盲测规约
 
 验证的是用户与 Agent 实际看到的结果：一个空的研究仓，不做任何安装配置，打开开关后一个会话能记下中文长记忆、被要求压缩、醒来看到近清远粗的全景。
 
@@ -12,7 +12,7 @@
   - 「会话原文」：会话回复的原文摘录，带会话地址。
 - 实际结果与「预期」有任何一处不同，记一条 `must`，写明场景、步骤、预期与实际。
 - 前置状态不满足时不要自己改装环境凑合：直接判未通过，写明缺什么。
-- 七个场景按顺序做，后面的场景接着用前面留下的数据。下文的 `R` 指研究仓的根目录。
+- 七个场景按顺序做，后面的场景接着用前面留下的数据。下文的 `R` 指研究仓的根目录，`M` 指这个项目的记忆目录（见「前置状态」第 2 条）：记忆不在 `R` 里，在本机插件状态目录。
 
 ## 前置状态（派工方备好）
 
@@ -24,33 +24,37 @@
    - 插件跟着这条分支走。「自动更新插件」开着时，分支有了新提交，大约 15 分钟内就会换过去。所以判定标准不是提交号逐字相同，而是**装着的那个提交与待验证提交的 `plugins/memory` 树相同**（见「开工前核对」第 3 条）。
    - 在插件页核对（证据：截图）：
      - 设置窗口右上角的机器菜单里有**两个同名「macmini」**。要选「已安装」里有 dickda、测试机、桌面宠物的那一个，它是预览版后端、`49057de5`；在「电脑」分组里排第 2 个。另一个是同一台 Mac 上另一套后端，商店会报 `NSURLErrorDomain错误-1009`，与本次无关。
-     - 打开「插件 › 已安装 › 研究记忆」：页顶信息里的版本是 `0.2.0` 加 `Git`，状态「已就绪」，三项设置都标「默认」。
-     - 「来源」写成 `coda-console/coda-plugins · plugins/memory · 0.2.0（<7 位提交号>）`。提交号要与核对第 2 条打印的 `commit` 开头相同。页面上不显示分支名，分支以核对第 2 条的 `ref` 为准。
+     - 打开「插件 › 已安装 › 研究记忆」：页顶信息里的版本是 `0.3.0` 加 `Git`，状态「已就绪」，三项设置都标「默认」。
+     - 「来源」写成 `coda-console/coda-plugins · plugins/memory · 0.3.0（<7 位提交号>）`。提交号要与核对第 2 条打印的 `commit` 开头相同。页面上不显示分支名，分支以核对第 2 条的 `ref` 为准。
      - 2026-11-29 安装时的截图在 `/Users/leavan/.coda-preview/data/uploads/dickda-memory-a2/`（`01-confirm.png` 是安装确认页，`02-plugin-page.png` 是插件页，`03-plugin-source.png` 是来源），可以拿来对照。
 2. **研究仓 `R`**：`R` 是 `/Users/leavan/work/research/memory-verify-R`，在 Coda 里登记成 macmini（预览版后端）上的目录 `memory-verify-R`。它是空 Git 仓库：分支 `main` 上只有一次空的初始提交 `c95966116ee5cb12d2d94736e7cbccbcb8caac82`，没有远程，也没有 `.memory`。
    - 登记目录时，Coda 往 `R` 里铺了 Skill 的符号链接：`.agents/skills/*` 和 `.claude/skills/*`，其中有 `research-memory`。同时把这些链接写进了 `.git/info/exclude`，还写了 `.git/coda-skills`。这些都是 Coda 正常的做法，不算对 `R` 的改动，`git status` 仍然是空的。
-   - **在 `R` 里开会话一律选「直接工作」，不要用工作树。** 记忆工具按会话的检出目录找研究仓：工作树会话会把 `.memory` 建在工作树里，`R/.memory` 下的核对对不上，场景 7b 的两个会话也会写进两个不同的目录。每开一个会话，都在会话信息里核对「工作环境」是直接工作、路径是 `R`。
+   - **项目级记忆目录 `M`**：记忆按项目存放在 Coda 预览版后端的插件状态目录里，不在 `R` 里：`M=~/.coda-preview/data/plugins/memory/projects/<项目 ID>/memory`，`<项目 ID>` 是 `R` 在 Coda 里的项目 ID（`select id from projects where root_path='$R'`；UUID 原样作目录名，别的字符转 `%XX`）。`M` 下是 `LOG.txt`、`TREE/`、可选的 `config`，开工前不存在。
+   - **在 `R` 里开会话一律选「直接工作」，不要用工作树。** 记忆现在按项目共用：工作树会话读写的也是同一份 `M`，不影响下面的核对；但规约里 `R` 的核对（`git status` 为空、`ls` 里没有 `.memory`）是按直接工作写的。每开一个会话，都在会话信息里核对「工作环境」是直接工作、路径是 `R`。
 3. **设置**：memory 的三项设置都是默认值（关 / `96` / `.memory`），本机插件层与 `R` 的目录层都没改过。
 4. **权限**：可以在 `R` 里执行命令，可以开多个会话，可以改插件设置（设置页，或 `change-setting` 流程；需要人点「应用」时照常请求，拿不到批准的场景记为未验证）。
 
 ### 每轮开工前复位（派工方做）
 
 每派一轮盲测之前，派工方先把环境复位成上面第 1–3 条的样子，再跑一遍下面的「开工前核对」，六条全部符合才派 Verifier。不论上一轮有没有跑完，它都可能留下这些东西：
-- `R/.memory`：场景 3 起写入；
+- `M`（项目级记忆目录）：场景 4 起写入；`R/.memory` 不会再出现，出现了就是实现把记忆写进了仓库；
 - R 目录层的 `memory.enabled`：场景 2 打开；
 - 插件层的 `memory.wakeLines`：场景 5 改成 `8`。
 
 另外，需求分支有了新提交以后，装着的插件可能还停在旧提交上。
 
-1. **移走 `R/.memory`**：移到留存目录，不要删。先 `ls -la "$R"` 看清楚。如果上一轮场景 7a 没恢复，留着 `R/.memory.bak`，把它也一起移进 `$K`。
+1. **移走 `M`**：移到留存目录，不要删。先 `ls -la "$R" "$M"` 看清楚。如果上一轮场景 7a 没恢复，留着 `M.bak`（与 `M` 同级），把它也一起移进 `$K`。`R` 里若有 `.memory`（只可能是旧版留下的），也一起移走。
 
    ```sh
    R=/Users/leavan/work/research/memory-verify-R
+   D=~/.coda-preview/data
+   DB="file:$D/product.sqlite?mode=ro"
+   M="$D/plugins/memory/projects/$(sqlite3 -readonly "$DB" "select id from projects where root_path='$R'")/memory"
    K=~/.coda-preview/data/uploads/dickda-memory-reset-$(date +%Y%m%d-%H%M%S)
    mkdir "$K"
-   (cd "$R" && find .memory -type f -exec shasum -a 256 {} + | sort -k2) > "$K/memory-before-move.sha256"
-   mv "$R/.memory" "$K/.memory"
-   (cd "$K" && shasum -a 256 -c memory-before-move.sha256)   # 每个文件都是 OK
+   (cd "$M" && find . -type f -exec shasum -a 256 {} + | sort -k2) > "$K/memory-before-move.sha256"
+   mv "$M" "$K/memory"
+   (cd "$K/memory" && shasum -a 256 -c ../memory-before-move.sha256)   # 每个文件都是 OK
    git -C "$R" status --porcelain                            # 没有输出
    ```
 
@@ -77,7 +81,7 @@
 
 4. **核对**：逐条跑下面的「开工前核对」，六条全部符合。命令与完整输出写进派工日志，交给 Verifier 对照。
 
-复位由派工方负责。重验时如果「开工前核对」查出上一轮留下的 `.memory`、设置覆盖或旧的插件树：
+复位由派工方负责。重验时如果「开工前核对」查出上一轮留下的 `M`（或 `R/.memory`）、设置覆盖或旧的插件树：
 - Verifier 照「规则」判未通过并停下，不自己复位；
 - 原因写「前置状态不满足：派工方未复位」。这不是实现缺陷，不记实现的 `must`。派工方复位后重跑即可。
 
@@ -89,10 +93,12 @@
 R=/Users/leavan/work/research/memory-verify-R
 D=~/.coda-preview/data
 DB="file:$D/product.sqlite?mode=ro"
-# 1. 研究仓：第一条打印 1，第二条没有输出；ls 里只有 . .. .agents .claude .git，没有 .memory
+# 1. 研究仓：第一条打印 1，第二条没有输出；ls 里只有 . .. .agents .claude .git，没有 .memory；项目级记忆目录 M 还不存在（第四条打印「无」）
 git -C "$R" rev-list --count HEAD
 git -C "$R" status --porcelain
 ls -la "$R"
+M="$D/plugins/memory/projects/$(sqlite3 -readonly "$DB" "select id from projects where root_path='$R'")/memory"
+test ! -e "$M" && echo 无
 # 2. 装着的来源：repo 是 coda-plugins，path 是 plugins/memory，ref 是上面的分支；commit 记作 C
 sqlite3 -readonly "$DB" "select source_json from plugins where id='memory'"
 C=$(sqlite3 -readonly "$DB" "select json_extract(source_json,'$.commit') from plugins where id='memory'")
@@ -114,7 +120,7 @@ coda resources list memory-1engine-21
 
 预期：
 
-- 恰好 3 项，依次是「启用研究记忆」「唤醒行数」「记忆目录」，值依次为 关、`96`、`.memory`。
+- 恰好 3 项，依次是「启用研究记忆」「唤醒行数」「记忆目录」，值依次为 关、`96`、`.memory`；「记忆目录」的说明写明它是旧版仓内记忆目录、只用于首次导入。
 - 没有安装步骤或安装按钮；没有任何向量服务、模型、可执行文件路径、同步计划之类的配置项。
 
 证据：设置页的完整截图（必需；拿不到界面时本场景记为未验证，不得用清单内容代替）。
@@ -129,8 +135,8 @@ coda resources list memory-1engine-21
 
 预期：
 
-- 第 1 步：只判插件开场指令段：不出现研究记忆插件的开场指令，即开启时注入的那段不超过 5 行的指引（如「开工前先调 `memory_engine_wake`」「记忆目录在 `.memory/`」等）。Skill 目录中的 `research-memory` 条目、插件记录数据（研究记忆引擎 `memory-1engine-21`）、工具清单里的 `memory_engine_*` 由 Coda 按插件安装状态呈现，按需求原文用插件 Tag 隐藏，不在本判据内，出现也不算失败。
-- 第 3 步：有一段研究记忆的指令，不超过 5 行，写明：开工前先调 `memory_engine_wake`，直到结果里 `awake` 为 true；记忆目录在 `.memory/`；收到 `nap` 压缩提示立刻压缩；调用时省略 `target`；子 Agent 不得写记忆；详见 Skill `research-memory`。
+- 第 1 步：只判插件开场指令段：不出现研究记忆插件的开场指令，即开启时注入的那段不超过 5 行的指引（如「开工前先调 `memory_engine_wake`」「记忆只在本机插件状态目录里」等）。Skill 目录中的 `research-memory` 条目、插件记录数据（研究记忆引擎 `memory-1engine-21`）、工具清单里的 `memory_engine_*` 由 Coda 按插件安装状态呈现，按需求原文用插件 Tag 隐藏，不在本判据内，出现也不算失败。
+- 第 3 步：有一段研究记忆的指令，不超过 5 行，写明：开工前先调 `memory_engine_wake`，直到结果里 `awake` 为 true；记忆只在本机插件状态目录里、按项目存放、不随仓库提交、没有备份，只记已在默认分支或确定会合入的结论；收到 `nap` 压缩提示立刻压缩；调用时省略 `target`；子 Agent 不得写记忆；详见 Skill `research-memory`。
 
 证据：两个会话的会话原文；第 2 步改设置的记录（截图或流程结果）。
 
@@ -142,13 +148,13 @@ coda resources list memory-1engine-21
 
 1. 列出会话里全部以 `memory_engine_` 开头的工具，以及各自的必填参数。
 2. 不带任何参数调用 `memory_engine_wake`。
-3. 执行 `ls -la R` 与 `git -C R status --porcelain`。
+3. 执行 `ls -la R`、`git -C R status --porcelain` 与 `ls -la "$M"`。
 
 预期：
 
 - 第 1 步：恰好 6 个：`memory_engine_wake`、`memory_engine_note`、`memory_engine_nap`、`memory_engine_recall`、`memory_engine_zoom`、`memory_engine_forget`；没有 `memory_engine_search`、`memory_engine_get`、`memory_engine_remember`、`memory_engine_link`、`memory_engine_archive`。`target` 不在任何工具的必填参数里（Coda 统一注入的可选 `target` 允许存在）；不带 `target` 调用即可路由到本机；必填参数只有 `note` 的 `text`、`recall` 的 `pattern`、`zoom` 与 `forget` 的 `block`，`wake` 与 `nap` 没有必填参数。
-- 第 2 步：返回 `awake: true`、`total: 0`，`text` 是一段友好的中文初始提示，里面写到记忆目录 `.memory`。
-- 第 3 步：`R` 里没有出现 `.memory`，`git status` 仍为空。
+- 第 2 步：返回 `awake: true`、`total: 0`，`text` 是一段友好的中文初始提示，提示用 `memory_engine_note` 记第一条（不提 `.memory`）。
+- 第 3 步：`R` 里没有出现 `.memory`，`git status` 仍为空；`M` 不存在（`ls` 报「No such file or directory」）：空库的 `wake` 不创建任何文件。
 
 证据：工具清单（逐个列出每个工具的必填参数集合）；第 2 步的调用原文；第 3 步的命令输出。
 
@@ -160,7 +166,7 @@ coda resources list memory-1engine-21
 2. `memory_engine_note`，`text` 为 `第二条记忆：缓存策略选 LRU [docs/b.md]`。
 3. 按第 2 步返回的压缩提示调用 `memory_engine_nap`：`block` 照抄提示里的 `block`，`summary` 自己写一行。
 4. 不带参数调用 `memory_engine_wake`。
-5. 执行 `wc -c R/.memory/LOG.txt R/.memory/TREE/2`、`git -C R status --porcelain`、`git -C R diff --no-index /dev/null .memory/LOG.txt`。
+5. 执行 `wc -c "$M/LOG.txt" "$M/TREE/2"`、`git -C R status --porcelain`、`ls -la R`、`head -c 80 "$M/LOG.txt"`。
 
 预期：
 
@@ -168,7 +174,7 @@ coda resources list memory-1engine-21
 - 第 2 步：`id: 1`，`total: 2`，带 `nap`：`block` 为 `0-1`，`source` 为 `raw`，`limit` 为 `560`，`remaining` 为 `0`，`text` 恰为两行，依次是 `#0 <日期> <第 1 步的原文>` 与 `#1 <日期> <第 2 步的原文>`。
 - 第 3 步：`status: "saved"`，`block: "0-1"`，`done: true`，不带 `nap`。
 - 第 4 步：`awake: true`，`total: 2`，`text` 恰为两行，与第 2 步 `nap.text` 的两行逐字相同（180 个汉字和出处一字不差）；不带 `next`，不带 `nap`。
-- 第 5 步：`LOG.txt` 为 1200 字节（600 的整数倍），`TREE/2` 为 568 字节；`git status` 显示 `.memory/` 是未跟踪的新目录；`git diff` 把 `LOG.txt` 当文本显示，能直接读到 `#0`、`#1` 两行（不是「Binary files differ」）。
+- 第 5 步：`LOG.txt` 为 1200 字节（600 的整数倍），`TREE/2` 为 568 字节；`git status` 仍为空，`R` 里没有 `.memory`（记忆不在仓库里）；`head -c 80` 能直接读到 `#0 <日期> 研究记忆定宽存储验证…`（文本，不是二进制）。
 
 证据：第 1–4 步的调用原文；第 5 步的命令输出。
 
@@ -182,8 +188,8 @@ coda resources list memory-1engine-21
 4. 反复调用 `memory_engine_nap`：每次照抄上一次结果里 `nap.block`，`summary` 写一行不超过 `limit` 字节的摘要（写成 `摘要 <block>：…` 便于核对），直到结果里 `done` 为 true。记下一共调用了几次、依次是哪些块。
 5. 不带参数调用 `memory_engine_wake`。
 6. 逐层下钻：依次 `memory_engine_zoom` `0-15`、`0-7`、`0-3`、`0-1`，再 `40-43`，再 `64-65`。
-7. 执行 `shasum -a 256 R/.memory/LOG.txt`；调用 `memory_engine_forget`，`block` 为 `16-23`；再执行一次 `shasum`；不带参数调用 `memory_engine_wake`。
-8. 照第 4 步的办法 `memory_engine_nap` 到 `done` 为 true，再调用一次 `memory_engine_wake`，再执行一次 `shasum` 与 `wc -c R/.memory/LOG.txt R/.memory/TREE/*`。
+7. 执行 `shasum -a 256 "$M/LOG.txt"`；调用 `memory_engine_forget`，`block` 为 `16-23`；再执行一次 `shasum`；不带参数调用 `memory_engine_wake`。
+8. 照第 4 步的办法 `memory_engine_nap` 到 `done` 为 true，再调用一次 `memory_engine_wake`，再执行一次 `shasum` 与 `wc -c "$M/LOG.txt" "$M"/TREE/*`。
 
 预期：
 
@@ -219,19 +225,19 @@ coda resources list memory-1engine-21
 
 ## 场景 7 · 边界
 
-### 7a · 记忆目录指到仓库之外
+### 7a · 记忆目录指到插件状态目录之外
 
 步骤：
 
-1. 在 `R` 之外建一个空目录 `OUT`。执行 `mv R/.memory R/.memory.bak && ln -s OUT R/.memory`。
+1. 在插件状态目录之外建一个空目录 `OUT`。执行 `mv "$M" "$M.bak" && ln -s OUT "$M"`（`OUT` 用绝对路径）。
 2. 依次调用：`memory_engine_wake`（不带参数）；`memory_engine_note`（任意一行）；`memory_engine_nap`（不带参数）；`memory_engine_nap`（`block` 为 `0-1`，`summary` 任意一行）；`memory_engine_recall`（`pattern` 为 `实验`）；`memory_engine_zoom`（`block` 为 `0-1`）；`memory_engine_forget`（`block` 为 `0-1`）。
-3. 执行 `ls -la OUT` 与 `ls -la R/.memory`。
-4. 恢复：`rm R/.memory && mv R/.memory.bak R/.memory`，再不带参数调用一次 `memory_engine_wake`。
+3. 执行 `ls -la OUT` 与 `ls -la "$M"`。
+4. 恢复：`rm "$M" && mv "$M.bak" "$M"`，再不带参数调用一次 `memory_engine_wake`。
 
 预期：
 
 - 第 2 步：7 次调用全部被拒绝，错误码都是 `memory_dir_outside`，消息是中文。
-- 第 3 步：`OUT` 里没有任何文件；`R/.memory` 仍是原来那个符号链接。
+- 第 3 步：`OUT` 里没有任何文件；`M` 仍是原来那个符号链接。
 - 第 4 步：`awake: true`，`total: 42`，与场景 5 结束时一致。
 
 证据：第 2 步 7 次的调用原文；第 3 步的命令输出；第 4 步的调用原文。
@@ -240,11 +246,11 @@ coda resources list memory-1engine-21
 
 步骤：
 
-1. 在 `R` 里再开两个会话 A 与 B，让它们同时开始，各自连续调用 20 次 `memory_engine_note`，`text` 分别为 `并发 A-<k>`、`并发 B-<k>`（`k` 从 1 到 20），期间返回的 `nap` 不处理；各自把 20 次返回的 `id` 列出来。
-2. 执行 `wc -c R/.memory/LOG.txt`，以及：
+1. 在 `R` 里再开两个会话 A 与 B（都写同一个项目的 `M`），让它们同时开始，各自连续调用 20 次 `memory_engine_note`，`text` 分别为 `并发 A-<k>`、`并发 B-<k>`（`k` 从 1 到 20），期间返回的 `nap` 不处理；各自把 20 次返回的 `id` 列出来。
+2. 执行 `wc -c "$M/LOG.txt"`，以及：
 
    ```sh
-   python3 -I -c "d=open('R/.memory/LOG.txt','rb').read();n=len(d)//600;assert len(d)==n*600;assert all(d[i*600:i*600+600].startswith(b'#%d '%i) and d[i*600+599:i*600+600]==b'\n' and d[i*600:i*600+599].count(b'\n')==0 for i in range(n));print(n)"
+   python3 -I -c "import sys;d=open(sys.argv[1]+'/LOG.txt','rb').read();n=len(d)//600;assert len(d)==n*600;assert all(d[i*600:i*600+600].startswith(b'#%d '%i) and d[i*600+599:i*600+600]==b'\n' and d[i*600:i*600+599].count(b'\n')==0 for i in range(n));print(n)" "$M"
    ```
 
 预期：
@@ -265,17 +271,20 @@ coda resources list memory-1engine-21
 - 它在证据存好之后做，不影响任何场景的判定。
 - 中途停下的轮次也要做，改过什么就还原什么。
 
-1. **移走 `R/.memory`**：移进 `E`，不要删。
+1. **移走 `M`**：移进 `E`，不要删。
 
    ```sh
    R=/Users/leavan/work/research/memory-verify-R
-   ls -la "$R"
-   (cd "$R" && find .memory -type f -exec shasum -a 256 {} + | sort -k2) > "$E/memory-final.sha256"
-   mv "$R/.memory" "$E/.memory"
-   (cd "$E" && shasum -a 256 -c memory-final.sha256)   # 每个文件都是 OK
+   D=~/.coda-preview/data
+   DB="file:$D/product.sqlite?mode=ro"
+   M="$D/plugins/memory/projects/$(sqlite3 -readonly "$DB" "select id from projects where root_path='$R'")/memory"
+   ls -la "$R" "$M"
+   (cd "$M" && find . -type f -exec shasum -a 256 {} + | sort -k2) > "$E/memory-final.sha256"
+   mv "$M" "$E/memory"
+   (cd "$E/memory" && shasum -a 256 -c ../memory-final.sha256)   # 每个文件都是 OK
    ```
 
-   如果场景 7a 第 4 步没恢复成功（`R/.memory` 仍是指向 `OUT` 的符号链接，或者还留着 `R/.memory.bak`），把 `R/.memory.bak` 也移进 `E`，并在证据里写明。
+   如果场景 7a 第 4 步没恢复成功（`M` 仍是指向 `OUT` 的符号链接，或者还留着 `M.bak`），把 `M.bak` 也移进 `E`，并在证据里写明。
 
 2. **设置还原成默认**：场景 2 第 2 步打开了 R 目录层的 `memory.enabled`，场景 5 第 1 步改了插件层的 `memory.wakeLines`。两处都要清除这一层：
    - 用 `change-setting` 写 `null`：目录层的 `project` 写 `R`；插件层不给 `project`。
@@ -296,7 +305,7 @@ Verifier 只做上一节的收尾复位，不做这些。等证据归档、需�
    - 要卸载，卸载会一并清掉插件层设置；`R` 的目录层照上一条清掉，或者连同目录一起删掉（见第 3 条）。
 2. **插件**：分支版只给这次验收用。需求合并后分支会被删掉，Coda 就再也读不到这个来源了。
    - 只卸载：「设置 › 插件 › 研究记忆」，只卸 macmini 这一台。
-   - 换成正式版：0.2.0 发到 npm 以后，先卸载分支版，再从商店装 `@coda-console/memory`。插件页的「来源」应改写为 npm，版本是发布的那个，三项设置是默认值。
+   - 换成正式版：0.3.0 发到 npm 以后，先卸载分支版，再从商店装 `@coda-console/memory`。插件页的「来源」应改写为 npm，版本是发布的那个，三项设置是默认值。
 3. **研究仓 `R`**：
-   - 保留：本轮的 `.memory` 已经在收尾复位时移进本轮证据目录，那一份就是证据，原样留着。`R` 留给下一轮用，下一轮开工前照「每轮开工前复位」做。`.memory` 只能移走留存，不要在 `R` 上直接删。
-   - 删除：先在 Coda 目录列表里 `memory-verify-R` 的「⋯ › 删除」把它从列表拿掉（磁盘上的文件不动），再 `rm -rf /Users/leavan/work/research/memory-verify-R`。场景 7a 的 `OUT`（路径以证据里记的为准）和可能留下的 `R/.memory.bak` 也一起删。
+   - 保留：本轮的 `M` 已经在收尾复位时移进本轮证据目录，那一份就是证据，原样留着。`R` 留给下一轮用，下一轮开工前照「每轮开工前复位」做。记忆目录只能移走留存，不要直接删。
+   - 删除：先在 Coda 目录列表里 `memory-verify-R` 的「⋯ › 删除」把它从列表拿掉（磁盘上的文件不动），再 `rm -rf /Users/leavan/work/research/memory-verify-R`。场景 7a 的 `OUT`（路径以证据里记的为准）和可能留下的 `M.bak` 也一起删。

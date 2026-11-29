@@ -11,7 +11,7 @@ import { encodeLog, encodeTree } from '../../../plugins/memory/lib/optmem.mjs';
 import { withProjectLock } from '../../../plugins/memory/lib/queue.mjs';
 import { wake } from '../../../plugins/memory/lib/service.mjs';
 import {
-  logAppend, logCount, logScan, logSlice, openStore, treeCount, treeDrop, treeGet, treePut,
+  importLegacy, logAppend, logCount, logScan, logSlice, openStore, treeCount, treeDrop, treeGet, treePut,
 } from '../../../plugins/memory/lib/store.mjs';
 
 const date = '2026-11-29';
@@ -23,8 +23,9 @@ function workspace(t) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'repo'), dir = join(repo, DEFAULT_MEMORY_DIR), state = join(root, 'state');
   mkdirSync(repo);
+  mkdirSync(state);
   return {
-    root, repo, dir, log: join(dir, LOG_FILE), tree: join(dir, TREE_DIR), config: join(dir, CONFIG_FILE),
+    root, repo, state, dir, log: join(dir, LOG_FILE), tree: join(dir, TREE_DIR), config: join(dir, CONFIG_FILE),
     open: (rel = DEFAULT_MEMORY_DIR, options = {}) => openStore(repo, rel, options),
     locked: fn => withProjectLock(state, 'research', fn),
   };
@@ -157,7 +158,9 @@ test('320 宽、编号错位、编辑器删行尾空格均报损坏，修复候�
   for (const bytes of cases) {
     writeFileSync(w.log, bytes);
     const before = snapshot(w.repo);
-    await assert.rejects(wake({ repoDir: w.repo, settings: { memoryDir: DEFAULT_MEMORY_DIR } }), corrupt);
+    // 旧仓内记忆损坏：首次导入就报错，什么都不进项目级记忆。
+    await assert.rejects(wake({ projectId: 'research', repoDir: w.repo, stateDir: w.state, settings: { memoryDir: DEFAULT_MEMORY_DIR } }), corrupt);
+    assert.equal(existsSync(join(w.state, 'projects', 'research', 'memory')), false);
     const prefixCount = Math.floor(bytes.length / LOG_REC);
     if (bytes.subarray(prefixCount * LOG_REC).includes(0x0a)) {
       await assert.rejects(logCount(store), corrupt);
@@ -408,12 +411,12 @@ test('读写时再次 lstat 日志、TREE 和树层，链接目标的字节保�
   assert.deepEqual(snapshot(outside), before);
 });
 
-test('三个写入口首先断言锁凭证；未获锁、锁已释放或输入无效都不建库', async t => {
+test('四个写入口首先断言锁凭证；未获锁、锁已释放或输入无效都不建库', async t => {
   const w = workspace(t), store = await w.open(), before = snapshot(w.repo);
   const released = await w.locked(lock => lock);
   for (const lock of [undefined, null, { held: false }, released]) {
     for (const call of [() => logAppend(null, lock, '', ''), () => treePut(null, lock, null, ''),
-      () => treeDrop(null, lock, null, 2)]) {
+      () => treeDrop(null, lock, null, 2), () => importLegacy(null, lock, '', '')]) {
       await assert.rejects(call, { name: 'AssertionError' });
     }
   }

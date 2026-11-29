@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { projectDir, safeProjectId, withProjectLock } from '../../../plugins/memory/lib/queue.mjs';
+import { memoryRel, projectDir, safeProjectId, withProjectLock } from '../../../plugins/memory/lib/queue.mjs';
 
 const CHILD = fileURLToPath(new URL('./queue-child.mjs', import.meta.url));
 const tmp = t => {
@@ -21,6 +21,8 @@ test('safeProjectId 编码成单层目录名，不会路径穿越也不会撞名
   assert.equal(safeProjectId('../a'), '%2E%2E%2Fa');
   assert.notEqual(safeProjectId('a/b'), safeProjectId('a%2Fb'));
   assert.equal(projectDir('/s', '../../x'), '/s/projects/%2E%2E%2F%2E%2E%2Fx');
+  assert.equal(memoryRel('../a'), 'projects/%2E%2E%2Fa/memory');
+  assert.equal(join('/s', memoryRel('p')), join(projectDir('/s', 'p'), 'memory'));
   assert.throws(() => safeProjectId(''), /projectId/);
   assert.throws(() => safeProjectId('a'.repeat(201)), /太长/);
 });
