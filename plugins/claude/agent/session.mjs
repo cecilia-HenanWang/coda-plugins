@@ -46,11 +46,11 @@ const interrupted = m => ['interrupt', 'cancelled'].includes(m.stop_reason) || [
 const errorText = m => (m.errors?.length ? m.errors : [m.result || m.subtype]).join('\n');
 // The inputs a result names as taken in by its turn.
 const takenIn = m => m.user_message_uuids ?? (m.user_message_uuid ? [m.user_message_uuid] : []);
-// What a turn of the main thread says of itself in conversation: what Claude says, its tools' results, what it was woken by.
-// A compaction says none of it, nor does a subagent going on beside it, so that while one goes only these tell that a turn of
-// Claude's own has begun.
-const conversing = m => !m.parent_tool_use_id && (['assistant', 'stream_event'].includes(m.type)
-  || (m.type === 'user' && (!!m.origin || (Array.isArray(m.message?.content) && m.message.content.some(block => block?.type === 'tool_result')))));
+// What only a turn of the main thread that is not a compaction has: what it was woken by, its tools' results. A compaction
+// has neither, nor does a subagent going on beside it, so that while one goes only these tell that a turn of Claude's own
+// has begun. What Claude says can be either's (receive).
+const conversing = m => !m.parent_tool_use_id && m.type === 'user'
+  && (!!m.origin || (Array.isArray(m.message?.content) && m.message.content.some(block => block?.type === 'tool_result')));
 const failure = (message, code = -32603) => new RequestError(code, message);
 // A request for a session not running, with why (what ended it, `endReason`).
 const notRunning = reason => failure(`Claude 会话未在运行${reason ? `：${reason}` : ''}`, -32001);
@@ -87,7 +87,7 @@ class InputStream {
 
 export class ClaudeSession {
   // `env`: what the SDK's process is started with; `onEnded`: the query ended without being closed; `now`: the clock what is
-  // told of the main thread's cache is read by.
+  // told of the main thread's cache, and of its wakeups' times, is read by.
   constructor({ sdk, env = process.env, environment = sdkEnvironment, initializationTimeoutMs = 60_000, onEnded = () => {}, now }) {
     Object.assign(this, { sdk, env, environment, initializationTimeoutMs, onEnded });
     this.phase = 'new'; this.input = new InputStream(); this.prompts = new Map(); this.withdrawals = new Set();
@@ -104,11 +104,16 @@ export class ClaudeSession {
     // Streamed text by API message, so that the complete message adds only what was not streamed; tool calls said.
     this.streams = new Map(); this.streamed = new Map(); this.tools = new ToolCallCache(); this.children = new Set(); this.early = new Map(); this.compaction = null;
     this.waits = new ClaudeWaits({ say: (params, sessionId = this.sessionId) => this.notify('_coda/wait', { sessionId, ...params }),
-      going: () => this.prompts.size > 0 || this.waits.handling, registered: sessionId => this.registered(sessionId) });
+      going: () => this.prompts.size > 0 || this.waits.handling, registered: sessionId => this.registered(sessionId), now });
     // What is told of the main thread's cache (compaction.mjs); while a compaction Coda asked for goes, its input and answer; and
     // what the native turn going said of compacting (its boundary, its failure, its command's output), the compaction's once
     // that turn's result names its input.
     this.cacheUse = new CacheUse({ now }); this.compacting = null; this.turnCompaction = {};
+    // What the main thread said in a turn opened while that compaction goes, until it is told whose the turn is (receive).
+    this.aside = [];
+    // The native loop's state as the SDK last said it (session_state_changed: running, requires_action, idle), never as the
+    // waits would have it; null where not known: before it says, in a query started or moved to, once the session ends.
+    this.execution = null;
     // What the prompts use, from the SDK's cumulative modelUsage (usage.mjs): told in the prompt's response as `usage`.
     this.usage = new PromptUsage();
     this.unrecognized = new Unrecognized(params => this.notify('_coda/unrecognized', { sessionId: this.sessionId, ...params }));
@@ -237,10 +242,10 @@ export class ClaudeSession {
       ...(entry ? serviceSettings(service, entry.model) : {}) };
     // On a service its usage says the service and the model asked, when its address gives a reference (providers.mjs).
     const reference = service && serviceReference(service.url);
-    this.serviceModel = entry ? model : null; this.cacheUse.restarted();
+    this.serviceModel = entry ? model : null; this.cacheUse.restarted(); this.execution = null;
     this.usage.restarted(!!at.resume, service ? reference ? { service: reference, asked: entry.model } : {} : null);
     // A compaction in the query moved off ends with it.
-    this.compacting?.answer({ compacted: false, reason: '会话换到另一个模型，压缩没有做完' }); this.compacting = null;
+    this.compacting?.answer({ compacted: false, reason: '会话换到另一个模型，压缩没有做完' }); this.compacting = null; this.aside = [];
     this.query = this.sdk.query({ prompt: this.input, options: { ...this.launch, ...at, settings,
       ...(this.phase === 'running' ? { permissionMode: this.current.mode, model: entry ? entry.model : this.current.model } : {}) } });
     this.pump = this.consume(this.query);
@@ -469,7 +474,8 @@ export class ClaudeSession {
     if (!intended) process.stderr.write(`Claude 会话结束：${this.endReason}\n`);
     const held = this.held, compacting = this.compacting;
     this.phase = 'ended'; this.input.close(); this.steering.clear(); this.held = null; this.ending = null;
-    this.compacting?.answer({ compacted: false, reason: error?.message ?? 'Claude 会话已结束' }); this.compacting = null;
+    this.compacting?.answer({ compacted: false, reason: error?.message ?? 'Claude 会话已结束' }); this.compacting = null; this.aside = [];
+    this.execution = null;
     for (const withdrawn of this.withdrawals) withdrawn.abort();
     // Each prompt says whether the native session had its input, where that is known: the one a native turn of Coda's is running
     // (or whose turn ended with messages left to take) was taken, those queued behind it never ran. With no such turn going, an
@@ -489,10 +495,14 @@ export class ClaudeSession {
   }
   receive(m) {
     const parent = m.parent_tool_use_id ?? null;
-    // While a compaction Coda asked for goes, a turn opened then (its init) is Claude's own once it converses, or ends with a
-    // result not the compaction's; the compaction's once its result names the compaction's input (result).
+    // While a compaction Coda asked for goes, a turn opened then (its init) is Claude's own once it converses, asks (permission,
+    // elicitation) or ends with a result not the compaction's; the compaction's once its result names the compaction's input
+    // (result). What its main thread says until then may be either's (a compaction's failure is said as Claude's): kept, and
+    // said in its order once the turn is Claude's own (begin), else dropped.
+    if (this.compacting && this.opening && !parent && ['assistant', 'stream_event'].includes(m.type)) { this.aside.push(m); return; }
     const compacting = this.compacting && (m.type === 'result' ? takenIn(m).includes(this.compacting.id) : !conversing(m));
-    if (!compacting) this.begin(m.type === 'user' && !parent && m.origin ? { origin: m.origin, text: text(m.message?.content) } : {});
+    // Idle opens nothing: the loop has exited (idle).
+    if (!compacting && !(m.type === 'system' && m.subtype === 'session_state_changed' && m.state === 'idle')) this.begin(m.type === 'user' && !parent && m.origin ? { origin: m.origin, text: text(m.message?.content) } : {});
     const name = messageName(m);
     if (!Object.hasOwn(MESSAGES, name)) this.unlisted(`sdk:${name}`, m, parent ?? this.sessionId, m.uuid, WHOLE.has(m.type));
     switch (m.type) {
@@ -540,8 +550,9 @@ export class ClaudeSession {
           void this.title.refresh();
         }
         // Every native turn opens with an init. One no prompt of Coda's began, and no handling already holds, is Claude's own,
-        // unless it is a compaction Coda asked for (receive, result).
-        if (!this.prompts.size && !this.waits.handling) this.opening = m;
+        // unless it is a compaction Coda asked for (receive, result). While one goes no prompt's turn begins: those given come
+        // after it (compact).
+        if ((this.compacting || !this.prompts.size) && !this.waits.handling) this.opening = m;
         else this.announce(m);
         return;
       }
@@ -564,7 +575,7 @@ export class ClaudeSession {
           this.cacheUse.compacted(m.compact_metadata?.post_tokens);
           Object.assign(this.turnCompaction, { before: m.compact_metadata?.pre_tokens, after: m.compact_metadata?.post_tokens, done: true });
         }
-        if (m.compact_result === 'failed') this.turnCompaction.error = m.compact_error || '压缩失败';
+        if (m.compact_result === 'failed') { this.turnCompaction.failed = true; if (m.compact_error) this.turnCompaction.error = m.compact_error; }
         return;
       }
       case 'local_command_output':
@@ -572,7 +583,10 @@ export class ClaudeSession {
         // did not compact, and is not said; any other turn's is said then (result).
         if (this.compacting) { (this.turnCompaction.outputs ??= []).push(m); return; }
         return this.commandOutput(m);
-      case 'session_state_changed': if (m.state === 'idle') this.waits.settled(); return;
+      case 'session_state_changed':
+        this.execution = m.state;
+        if (m.state === 'idle') this.idle();
+        return;
       case 'task_started': return this.waits.started(m, { start: true });
       case 'task_updated': {
         if (m.patch?.is_backgrounded === true) this.waits.backgrounded(m.task_id);
@@ -602,6 +616,32 @@ export class ClaudeSession {
     const init = this.opening; this.opening = null;
     this.waits.takeUp(opening);
     this.announce(init);
+    // What it said while it could have been a compaction's.
+    const aside = this.aside;
+    this.aside = [];
+    for (const m of aside) this.receive(m);
+  }
+  // The native loop idle, which the SDK says once it has wholly exited: what ended since the last turn is not to wake Claude.
+  // With no turn of Coda's, no compaction and nothing asked going, no native turn goes, one opened included, and nothing of
+  // the main session is handled any more (waits.idle).
+  idle() {
+    this.waits.settled();
+    if (this.prompts.size || this.compacting || this.withdrawals.size) return;
+    this.opening = null; this.turning = false;
+    this.waits.idle();
+  }
+  // What the main thread said aside (receive): each message's complete text, or what streamed of one whose complete form did not
+  // come.
+  asideText() {
+    const said = new Map();
+    let streaming;
+    for (const { type, message, event, uuid } of this.aside) {
+      if (type === 'assistant') said.set(message?.id ?? uuid, text(message?.content));
+      else if (event?.type === 'message_start') streaming = event.message?.id;
+      else if (event?.type === 'content_block_start' && event.content_block?.type === 'text') said.set(streaming, (said.get(streaming) ?? '') + (event.content_block.text ?? ''));
+      else if (event?.type === 'content_block_delta' && event.delta?.type === 'text_delta') said.set(streaming, (said.get(streaming) ?? '') + (event.delta.text ?? ''));
+    }
+    return [...said.values()].join('\n').trim().slice(0, 1000);
   }
   // What a turn's init says: the settings the session runs with, and its commands.
   announce(init) {
@@ -709,12 +749,15 @@ export class ClaudeSession {
     this.turning = false;
     // The compaction's: Coda is answered, and nothing is taken up.
     if (compaction) {
-      const { answer } = compaction, { done, error, outputs = [] } = turn, before = turn.before ?? compaction.before, after = turn.after;
+      const { answer } = compaction, { done, failed: compactFailed, error, outputs = [] } = turn, before = turn.before ?? compaction.before, after = turn.after;
       const said = outputs.map(output => output.content ?? output.stdout).filter(text => typeof text === 'string').join('\n').trim();
-      // Its init, which opened no turn of Claude's own.
-      this.compacting = null; this.turnError = null; this.turnLimits = null; this.opening = null;
-      const failed = interrupted(m) ? '压缩被停止' : error ?? (m.is_error || m.subtype !== 'success' ? errorText(m) : done ? null
-        : said ? said.slice(0, 1000) : '没有压缩');
+      // Why it did not compact: its stop, the error it says, the result's, the command's output, what its main thread said (an
+      // API error, as a limit's), and only then that it failed or did nothing.
+      const aside = this.asideText(), errored = m.is_error || m.subtype !== 'success';
+      // Its init, which opened no turn of Claude's own, and what it said, which is not.
+      this.compacting = null; this.turnError = null; this.turnLimits = null; this.opening = null; this.aside = [];
+      const failed = interrupted(m) ? '压缩被停止' : error ?? (errored && (m.errors?.length || m.result) ? errorText(m)
+        : done && !errored && !compactFailed ? null : said.slice(0, 1000) || aside || (compactFailed ? '压缩失败' : errored ? errorText(m) : '没有压缩'));
       answer(failed ? { compacted: false, reason: failed } : { compacted: true, ...(Number.isFinite(before) ? { before } : {}), ...(Number.isFinite(after) ? { after } : {}) });
       return;
     }

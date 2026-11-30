@@ -1587,6 +1587,220 @@ test('a subagent going on while the session compacts opens no turn of Claude\'s 
   assert.ok(!c.waits().some(w => w.waitId.startsWith('turn-')), 'no turn of no cause');
 });
 
+// A compaction Coda asks for whose turn the test says (compactManual): asked, its input taken, its init said.
+async function manualCompaction(c) {
+  c.query.compactManual = true;
+  const asked = c.ask();
+  await until(() => c.session.compacting && c.query.inputId === c.session.compacting.id);
+  return { asked, id: c.session.compacting.id };
+}
+// As a compaction Coda asked for went on a session idle, when the account's weekly limit was used up: Claude Code says the
+// limit as Claude's, streamed and complete, then the result that names the compaction's input, and goes idle.
+const WEEKLY = 'You\'ve hit your weekly limit · resets Dec 3, 9am';
+const limited = id => [
+  system('status', { status: 'compacting' }),
+  { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', rateLimitType: 'seven_day', utilization: 1, resetsAt: 4102444800 } },
+  system('status', { status: null, compact_result: 'failed', compact_error: WEEKLY }),
+  { type: 'stream_event', event: { type: 'message_start', message: { id: 'limit-said' } } },
+  { type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } },
+  { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: WEEKLY } } },
+  { type: 'assistant', error: 'rate_limit', message: { id: 'limit-said', model: '<synthetic>', content: [{ type: 'text', text: WEEKLY }] } },
+  { type: 'result', subtype: 'success', is_error: true, result: WEEKLY, user_message_uuid: id, user_message_uuids: [id], usage: {}, modelUsage: {}, total_cost_usd: 0 },
+  system('session_state_changed', { state: 'idle' }),
+];
+
+test('a compaction Coda asked for that fails on a limit opens no turn of Claude\'s own: nothing handled, its error not said, and it answers why', async t => {
+  await t.test('as it went', async t => {
+    const c = await compactable(t);
+    await c.prompt('hello');
+    const { asked, id } = await manualCompaction(c);
+    await c.emit(...limited(id));
+    const { result } = await asked;
+    assert.equal(result.compacted, false);
+    assert.match(result.reason, /weekly limit/);
+    assert.deepEqual(c.waits(), [], 'no turn of Claude\'s own');
+    assert.deepEqual(c.said(), ['hello']);
+    assert.deepEqual(c.compactions(), ['in_progress', 'failed']);
+    assert.equal(c.session.execution, 'idle');
+    assert.deepEqual((await c.prompt('after')).result, { stopReason: 'end_turn' });
+    assert.deepEqual(c.said(), ['hello', 'after']);
+    assert.deepEqual(c.waits(), []);
+  });
+  await t.test('only what it said says why', async t => {
+    const c = await compactable(t);
+    await c.prompt('hello');
+    const { asked, id } = await manualCompaction(c);
+    await c.emit(system('status', { status: 'compacting' }),
+      { type: 'assistant', error: 'rate_limit', message: { id: 'limit-said', content: [{ type: 'text', text: WEEKLY }] } },
+      { type: 'result', subtype: 'success', is_error: true, user_message_uuid: id, user_message_uuids: [id], usage: {} },
+      system('session_state_changed', { state: 'idle' }));
+    assert.deepEqual((await asked).result, { compacted: false, reason: WEEKLY });
+    assert.deepEqual(c.waits(), []);
+    assert.deepEqual(c.said(), ['hello']);
+  });
+});
+
+test('a compaction failing on a limit takes up neither a task that ended nor a wakeup due', async t => {
+  const c = await compactable(t);
+  await c.prompt('hello');
+  await c.emit(system('task_started', { task_id: 'bg-done', run_id: 'run-done', task_type: 'local_bash', description: '后台', is_backgrounded: true }),
+    system('task_notification', { task_id: 'bg-done', status: 'completed' }));
+  await c.query.stop([{ id: 'cron-due', schedule: '* * * * *', recurring: true, prompt: '每分钟看看' }]);
+  const { asked, id } = await manualCompaction(c);
+  await c.emit(...limited(id));
+  assert.equal((await asked).result.compacted, false);
+  assert.deepEqual(wait(c, 'bg-done').map(w => w.state), ['waiting', 'done'], 'let go as the session idles, never handled');
+  assert.deepEqual(wait(c, 'cron-due').map(w => w.state), ['waiting']);
+  assert.ok(!c.waits().some(w => w.waitId.startsWith('turn-')), 'no turn of no cause');
+  assert.deepEqual(c.said(), ['hello']);
+});
+
+test('what a subagent says while a compaction fails is said in its session at once', async t => {
+  const c = await compactable(t);
+  await c.prompt('hello');
+  await c.emit(system('task_started', { task_id: 'sub-1', tool_use_id: 'tool-sub', task_type: 'local_agent', description: '子 Agent', is_backgrounded: true }));
+  const { asked, id } = await manualCompaction(c);
+  const messages = limited(id);
+  await c.emit(...messages.slice(0, -2), { type: 'assistant', parent_tool_use_id: 'tool-sub', message: { id: 'sub-said', content: [{ type: 'text', text: '子 Agent 进展' }] } });
+  assert.deepEqual(c.said('tool-sub'), ['子 Agent 进展'], 'before the compaction\'s result');
+  await c.emit(...messages.slice(-2));
+  assert.equal((await asked).result.compacted, false);
+  assert.deepEqual(wait(c, 'sub-1').map(w => w.state), ['waiting']);
+  assert.ok(!c.waits().some(w => w.waitId.startsWith('turn-')), 'no turn of no cause');
+  assert.deepEqual(c.said(), ['hello']);
+});
+
+test('a turn of Claude\'s own that runs ahead of a compaction is its own, said in order, whether or not it first says what woke it', async t => {
+  for (const woken of [true, false]) await t.test(woken ? 'woken by a notice' : 'saying first', async t => {
+    const c = await compactable(t);
+    await c.prompt('hello');
+    await c.emit(system('task_started', { task_id: 'bg-own', run_id: 'run-own', task_type: 'local_bash', description: '后台', is_backgrounded: true }),
+      system('task_notification', { task_id: 'bg-own', status: 'completed' }));
+    // Not read yet when Coda asks: the compaction runs after it.
+    const release = c.query.hold();
+    c.query.init();
+    if (woken) c.query.emit({ type: 'user', message: { role: 'user', content: '<task-notification>' }, origin: { kind: 'task-notification', runId: 'run-own' } });
+    c.query.emit({ type: 'stream_event', event: { type: 'message_start', message: { id: 'own-turn' } } });
+    c.query.emit({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } });
+    c.query.emit({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '后台结果' } } });
+    c.query.emit({ type: 'assistant', message: { id: 'own-turn', content: [{ type: 'text', text: '后台结果看过了' }] } });
+    c.query.emit({ type: 'result', subtype: 'success', is_error: false });
+    const asked = c.ask();
+    await until(() => c.query.received.some(m => m.message.content === '/compact'));
+    release();
+    assert.deepEqual((await asked).result, { compacted: true, before: 180000, after: 9000 });
+    assert.deepEqual(wait(c, 'bg-own').map(w => w.state), ['waiting', 'handling', 'done']);
+    assert.deepEqual(c.said(), ['hello', '后台结果', '看过了']);
+    const handling = c.out.findIndex(m => m.method === '_coda/wait' && m.params.state === 'handling');
+    assert.ok(handling < c.out.findIndex(m => m.method === 'session/update' && m.params.update.content?.text === '后台结果'), 'what it handles comes first');
+    assert.ok(!c.waits().some(w => w.waitId.startsWith('turn-')), 'no turn of no cause');
+  });
+});
+
+test('as the native loop goes idle, what the main session still handles leaves it: as it ended, back to waiting, or as not known', async t => {
+  const c = await compactable(t);
+  // Wakeups' times are read by the session's clock: the next minute is known.
+  c.time.at = new Date(2026, 10, 30, 10, 15, 30).getTime();
+  await c.prompt('hello');
+  // What goes on in the background throughout, and is not touched.
+  await c.emit(system('task_started', { task_id: 'bg-run', task_type: 'local_bash', description: '一直在跑', is_backgrounded: true }),
+    system('task_started', { task_id: 'sub-run', tool_use_id: 'tool-sub-run', task_type: 'local_agent', description: '子 Agent', is_backgrounded: true }));
+  // Each turn of Claude's own misses its result, and the loop says idle.
+  const leftOver = (...messages) => { c.query.init(); return c.emit(...messages, system('session_state_changed', { state: 'idle' })); };
+  // A turn of no cause that said something.
+  await leftOver({ type: 'assistant', message: { id: 'own-1', content: [{ type: 'text', text: '自己继续' }] } });
+  // A task that ended, failed.
+  await c.emit(system('task_started', { task_id: 'bg-failed', task_type: 'local_bash', description: '失败的', is_backgrounded: true }),
+    system('task_notification', { task_id: 'bg-failed', status: 'failed' }));
+  await leftOver({ type: 'assistant', message: { id: 'own-2', content: [{ type: 'text', text: '看失败' }] } });
+  // A task named by the notice that woke it, whose end is not known.
+  await c.emit(system('task_started', { task_id: 'bg-live', run_id: 'run-live', task_type: 'local_bash', description: '结果不明', is_backgrounded: true }));
+  await leftOver({ type: 'user', message: { role: 'user', content: '<task-notification>' }, origin: { kind: 'task-notification', runId: 'run-live' } });
+  // A recurring wakeup due.
+  await c.query.stop([{ id: 'cron-r', schedule: '* * * * *', recurring: true, prompt: '每分钟看看' }]);
+  await leftOver({ type: 'assistant', message: { id: 'own-3', content: [{ type: 'text', text: '定时到了' }] } });
+  assert.deepEqual(wait(c, 'turn-1').map(w => w.state), ['handling'], 'told nothing it did not know');
+  assert.deepEqual(wait(c, 'bg-failed').map(w => w.state), ['waiting', 'handling', 'failed']);
+  assert.deepEqual(wait(c, 'bg-live').map(w => w.state), ['waiting', 'handling']);
+  const cron = wait(c, 'cron-r');
+  assert.deepEqual(cron.map(w => w.state), ['waiting', 'handling', 'waiting']);
+  assert.equal(cron.at(-1).at, new Date(2026, 10, 30, 10, 16).toISOString());
+  assert.deepEqual(wait(c, 'bg-run').map(w => w.state), ['waiting']);
+  assert.deepEqual(wait(c, 'sub-run').map(w => w.state), ['waiting']);
+  assert.equal(c.session.waits.handling, false);
+  assert.deepEqual([...c.session.waits.exited], ['turn-1', 'bg-live']);
+  assert.equal(c.session.execution, 'idle');
+  // That a task not known left the list says nothing of how it went; its end, told later, does.
+  await c.emit(system('background_tasks_changed', { tasks: [{ task_id: 'bg-run', task_type: 'local_bash', description: '一直在跑' }] }));
+  assert.deepEqual(wait(c, 'bg-live').map(w => w.state), ['waiting', 'handling']);
+  await c.emit(system('task_notification', { task_id: 'bg-live', status: 'failed' }));
+  assert.deepEqual(wait(c, 'bg-live').map(w => w.state), ['waiting', 'handling', 'failed']);
+  assert.deepEqual([...c.session.waits.exited], ['turn-1']);
+  assert.deepEqual(wait(c, 'bg-run').map(w => w.state), ['waiting']);
+  // No turn is left going: the session compacts, and takes a prompt.
+  assert.deepEqual((await c.ask()).result, { compacted: true, before: 180000, after: 9000 });
+  assert.deepEqual((await c.prompt('after')).result, { stopReason: 'end_turn' });
+  assert.equal(c.session.execution, 'idle');
+});
+
+test('a prompt given while a compaction goes is told nothing the compaction said, whether it came before its init was read or after', async t => {
+  for (const before of [true, false]) await t.test(before ? 'before the init' : 'after the init', async t => {
+    const c = await compactable(t);
+    await c.prompt('hello');
+    const release = before ? c.query.hold() : null;
+    const { asked, id } = await manualCompaction(c);
+    if (!before) await c.emit();
+    // What is given waits behind the compaction, as Claude Code runs it after.
+    const resume = c.query.pause();
+    const after = c.prompt('after');
+    await until(() => c.query.received.length === 3);
+    release?.();
+    await c.emit(...limited(id));
+    assert.equal((await asked).result.compacted, false);
+    assert.deepEqual(c.said(), ['hello']);
+    resume();
+    assert.deepEqual((await after).result, { stopReason: 'end_turn' });
+    assert.deepEqual(c.said(), ['hello', 'after']);
+    assert.deepEqual(c.waits(), []);
+  });
+});
+
+test('a turn that opens and says nothing before the loop goes idle takes up nothing, and leaves no turn going', async t => {
+  const c = await compactable(t);
+  await c.prompt('hello');
+  await c.emit(system('task_started', { task_id: 'bg-idle', task_type: 'local_bash', description: '后台', is_backgrounded: true }),
+    system('task_notification', { task_id: 'bg-idle', status: 'completed' }));
+  await c.query.stop([{ id: 'cron-once', schedule: '47 11 23 9 *', recurring: false, prompt: '以后看看' }]);
+  for (let i = 0; i < 2; i++) { c.query.init(); await c.emit(system('session_state_changed', { state: 'idle' })); }
+  assert.deepEqual(wait(c, 'bg-idle').map(w => w.state), ['waiting', 'done'], 'let go as the session idles, never handled');
+  assert.deepEqual(wait(c, 'cron-once').map(w => w.state), ['waiting']);
+  assert.ok(!c.waits().some(w => w.waitId.startsWith('turn-')), 'no turn of no cause');
+  assert.deepEqual((await c.ask()).result, { compacted: true, before: 180000, after: 9000 });
+});
+
+test('a compaction that fails says why by what its main thread said, streamed or whole, before only that it failed', async t => {
+  const fails = async (t, ...said) => {
+    const c = await compactable(t);
+    await c.prompt('hello');
+    const { asked, id } = await manualCompaction(c);
+    await c.emit(system('status', { status: 'compacting' }), system('status', { status: null, compact_result: 'failed' }), ...said,
+      { type: 'result', subtype: 'success', is_error: false, user_message_uuid: id, user_message_uuids: [id], usage: {} },
+      system('session_state_changed', { state: 'idle' }));
+    const { result } = await asked;
+    assert.deepEqual(c.said(), ['hello']);
+    assert.deepEqual(c.waits(), []);
+    return result;
+  };
+  const streamed = [{ type: 'stream_event', event: { type: 'message_start', message: { id: 'limit-said' } } },
+    { type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } },
+    { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: WEEKLY.slice(0, 10) } } },
+    { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: WEEKLY.slice(10) } } }];
+  await t.test('streamed only', async t => assert.deepEqual(await fails(t, ...streamed), { compacted: false, reason: WEEKLY }));
+  await t.test('streamed and whole, said once', async t => assert.deepEqual(await fails(t, ...streamed,
+    { type: 'assistant', error: 'rate_limit', message: { id: 'limit-said', content: [{ type: 'text', text: WEEKLY }] } }), { compacted: false, reason: WEEKLY }));
+  await t.test('nothing said', async t => assert.deepEqual(await fails(t), { compacted: false, reason: '压缩失败' }));
+});
+
 test('a session that cannot compact now, or whose compaction fails or compacts nothing, says why', async t => {
   await t.test('a turn going', async t => {
     const c = await compactable(t);
