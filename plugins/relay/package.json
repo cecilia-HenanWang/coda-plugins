@@ -4,16 +4,27 @@
   "displayName": "跨机器 Agent",
   "description": "在空间里一台机器的会话里用另一台机器上已装的 Agent",
   "icon": { "symbol": "arrow.left.arrow.right", "color": "purple" },
-  "version": "0.1.0",
+  "version": "0.2.0",
   "coda": { "channels": ["preview"] },
   "categories": ["机器与资源"],
   "type": "module",
   "main": "main.mjs",
   "activationEvents": ["onStartupFinished"],
   "uses": {
-    "coda/plugin@1": ["spawn-agent"]
+    "coda/plugin@1": ["spawn-agent"],
+    "coda/agent@1": ["read"],
+    "coda/machine@1": ["read"]
   },
   "contributes": {
+    "agents": [
+      {
+        "id": "relay",
+        "displayName": "别台的 Agent",
+        "command": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/agent/entry.mjs\"",
+        "modes": { "manual": null, "auto": null, "full": null },
+        "setupHint": "模型列表里是空间里别的机器上的 Agent：那台要在线、也装了 relay，才列得出来。"
+      }
+    ],
     "protocols": [
       {
         "name": "relay/host@1",
@@ -66,5 +77,5 @@
     "directory": "plugins/relay"
   },
   "publishConfig": { "access": "public" },
-  "files": ["main.mjs", "lib"]
+  "files": ["main.mjs", "lib", "agent"]
 }
