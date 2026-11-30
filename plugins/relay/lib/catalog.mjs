@@ -8,7 +8,7 @@ export const MAX_MODEL = 200;
 // Coda 对配置项 ID 的上限：加了前缀超过它的选项不列出（应答与设置都只认列出的）。
 export const MAX_OPTION = 100;
 // 对方 relay 的 out 只收这样的 Agent ID（relay/host@1 的流参数）。
-const AGENT_ID = /^[a-z][a-z0-9-]{0,39}$/;
+export const AGENT_ID = /^[a-z][a-z0-9-]{0,39}$/;
 // 强度与选择型配置项里「交给对方 Agent 自己的默认」那一项（_meta.coda.default）的取值：Coda 没选时切回它。
 // 用空串：Agent 记录里的取值至少一个字符，所以它不会与对方的真实取值相同（Codex 速度的「标准」就是 `default`）。
 export const OWN_DEFAULT = '';

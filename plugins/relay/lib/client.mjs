@@ -1,20 +1,25 @@
 // 「用的那台」：Agent `relay` 的入口进程（agent/entry.mjs）连上这里开的 Unix socket，一条连接是一个会话的一次进程生命，
 // 上面按行说 ACP（JSON-RPC）。握手、开会话、模型列表与设模型在本机回答；第一次 session/prompt 才连上所选机器的真 Agent
 // （lib/remote.mjs），由模块代它握手、落实已选的模型与选项，之后两个方向转发，换算会话 ID、路径与配置项（lib/peer.mjs）。
-// 连接坏了（out 结束、in 失败、握手被拒）：等着的请求各得一个错误，中止 out，关掉到入口的连接（入口以非零退出）。不恢复。
+// 连接坏了（out 结束、in 失败、握手被拒）：等着的请求各得一个错误，中止 out，关掉到入口的连接（入口以非零退出）。
+// 恢复：真会话建成后，对应关系（目标机器、Agent、对方的会话 ID 与目录、模型与已选的）存进状态目录的 links/<会话 ID>.json；
+// 新的入口发 session/load 时凭它连回去，让真 Agent 按原来的会话 ID 与目录 session/load，没有对应关系的在本机当新会话回答。
 // socket 在一个短的、0700 的私有目录里（状态目录可能太长，放不下 socket 的路径），状态目录里的 ADDRESS 文件写着它的路径；
 // 每一代模块用自己的目录，退出时只删自己的，ADDRESS 由下一代整个换掉，不删（删了可能删掉新一代刚写的）。
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { borrowable, configOptions, modelValue, optionId, OWN_DEFAULT, parseModel } from './catalog.mjs';
+import { AGENT_ID, borrowable, configOptions, modelValue, optionId, OWN_DEFAULT, parseModel } from './catalog.mjs';
 import { HOST } from './host.mjs';
 import { down, echo, flat, INSTRUCTIONS, instructionsBlock, isCommand, isDefault, mapping, peerEffort, peerModel, peerOthers, systemPrompt, up } from './peer.mjs';
 import { Remote } from './remote.mjs';
 
 export const ADDRESS = 'agent-socket';
+// 对应关系的目录（状态目录下），一个会话一个文件 `<会话 ID>.json`。会话 ID 也是对方那台的会话键，只收这些字符。
+export const LINKS = 'links';
+const SESSION_ID = /^[a-z0-9_-]{1,64}$/;
 // JSON-RPC 与 ACP 的错误码。
 const INVALID_PARAMS = -32602, NOT_FOUND = -32002, NO_METHOD = -32601, INTERNAL = -32603;
 const failure = (code, message) => Object.assign(new Error(message), { rpc: code });
@@ -26,8 +31,8 @@ const record = value => value && typeof value === 'object' && !Array.isArray(val
 export const HANDSHAKE_MS = 60_000;
 const timer = expire => { const at = setTimeout(expire, HANDSHAKE_MS); return () => clearTimeout(at); };
 
-// 固定的最小能力：接受配置探测与会话指令（systemPrompt，只留讲显示的那段交给对方），不收图片等额外输入，不恢复会话。
-const INITIALIZED = { protocolVersion: 1, agentCapabilities: { loadSession: false, sessionCapabilities: { systemPrompt: {} }, _meta: { coda: { probe: {} } } }, authMethods: [] };
+// 固定的最小能力：接受配置探测与会话指令（systemPrompt，只留讲显示的那段交给对方），不收图片等额外输入，能恢复会话。
+const INITIALIZED = { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { systemPrompt: {} }, _meta: { coda: { probe: {} } } }, authMethods: [] };
 
 export class RelayClient {
   // `deadline(expire)`：握手的期限，到了调 `expire`，返回的函数撤掉它；测试换成自己按的。
@@ -47,16 +52,17 @@ export class RelayClient {
     if (this.server?.listening) await new Promise(resolve => this.server.close(resolve));
     if (this.dir) await rm(this.dir, { recursive: true, force: true });
   }
-  // 一条连接：按到达的先后逐条处理。没以换行结束的半条（连接断在一行中间）不处理。会话的状态只在这条连接上，连接断了就都没有了。
+  // 一条连接：按到达的先后逐条处理。没以换行结束的半条（连接断在一行中间）不处理。会话的状态在这条连接上，连接断了只留存盘的对应关系（`save`）。
   // 停止不排队：一到就对这个会话那一轮生效（见 `cancel`）。一轮（`turn`）在它的提示一到就有，排队时就能被停止。
   serve(connection) {
     this.connections.add(connection);
     // `init`：后端这次 initialize 的参数；`sessions`：会话 ID → `{ id, probe, params?, groups, model, chosen, … }`（`chosen.options` 按对方的原 ID），
     // 连上之后另有 `remote`、`target`（`{ machine, agent }`）、`peer`（对方的会话 ID 与配置项）、`way`（ID 与路径的对应）、`ready`；
     // `turn`：最近到的那一轮 `{ cancelled, sent, remote }`（`remote`：这一轮正在建的连接）。
-    // `waiting`：后端发来、转给了对方还没回答的请求；`asked`：对方发来、交给了后端还没回答的请求（→ 它的会话）。
+    // `waiting`：后端发来、转给了对方还没回答的请求；`asked`：对方发来、交给了后端还没回答的请求（→ 它的会话）；
+    // `loading`：一到就登记的恢复（会话 ID → 它那一轮），到它结束为止，停止对它生效。
     const write = text => { if (connection.writable) connection.write(text); };
-    const link = { init: null, sessions: new Map(), waiting: new Map(), asked: new Map(), gone: false, connection,
+    const link = { init: null, sessions: new Map(), waiting: new Map(), asked: new Map(), loading: new Map(), gone: false, connection,
       say: message => write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`), raw: line => write(`${line}\n`) };
     let buffer = '', queue = Promise.resolve();
     connection.setEncoding('utf8');
@@ -69,7 +75,8 @@ export class RelayClient {
         try { message = JSON.parse(line); } catch { continue; }
         if (!record(message)) continue;
         if (message.method === 'session/cancel') { this.cancel(link, message); continue; }
-        const turn = message.method === 'session/prompt' ? this.arrived(link, message.params) : undefined;
+        const turn = message.method === 'session/prompt' ? this.arrived(link, message.params)
+          : message.method === 'session/load' ? this.arrivedLoad(link, message.params) : undefined;
         queue = queue.then(() => this.message(link, message, turn));
       }
     });
@@ -91,9 +98,17 @@ export class RelayClient {
     const { method } = message, params = message.params ?? {};
     if (method === 'initialize') { link.init = params; return INITIALIZED; }
     if (method === 'session/new') return this.open(link, params);
+    if (method === 'session/load') return this.load(link, params, turn);
     if (method === 'session/set_config_option') {
       const session = this.session(link, params);
-      return session.ready ? this.setRemote(session, params) : this.set(session, params);
+      if (params.value === undefined) throw failure(INVALID_PARAMS, `${params.configId} 没给要设的值`);
+      if (!session.ready) return this.set(session, params);
+      const result = await this.setRemote(session, params);
+      // 对方已经设上、盘上却还是旧的：这条连接不再用，走连接坏了的路（这次设置也在等着的里面，得到原因），下次恢复的是盘上那份。
+      link.waiting.set(key(message.id), { id: message.id, session, method });
+      if (!await this.saved(link, session)) return FORWARDED;
+      link.waiting.delete(key(message.id));
+      return result;
     }
     if (method === 'session/prompt') return this.prompt(link, this.session(link, params), message, turn);
     const session = link.sessions.get(params.sessionId);
@@ -108,6 +123,78 @@ export class RelayClient {
     const sessionId = randomUUID(), model = groups[0].models[0].value;
     link.sessions.set(sessionId, { id: sessionId, probe: probe === true, ...(probe ? {} : { params }), groups, model, chosen: { options: {} } });
     return { sessionId, configOptions: configOptions(groups, model, { options: {} }) };
+  }
+  // 恢复：有对应关系就连回那台，让真 Agent 按存着的会话 ID 与目录 session/load（重放的更新照常换算后转给后端），
+  // 再按存着的落实模型与选项，它的回答换算后作为这次的回答；恢复不了（连不上、它找不到、目录对不上、握手没成、停止了）带原因失败，
+  // 会话不留，入口照常，后端可以再试。没有对应关系（文件不存在：没发过第一句）：在本机当刚开的会话回答，第一次提示时再连。
+  // 文件在却读不了、认不出，也是恢复不了：原来有上下文，不在本机顶一个新的，也不动那个文件。
+  // 停止从请求一到就管用（`turn` 一到就登记在 `link.loading`）：当场以停止了结束，查询与读盘回来后不再登记会话、不再开流。
+  async load(link, params, turn) {
+    const { sessionId } = params;
+    if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) throw failure(INVALID_PARAMS, `会话 ID ${JSON.stringify(sessionId)} 不合`);
+    let session;
+    try {
+      const reading = Promise.all([borrowable(this.coda), this.kept(sessionId)]);
+      reading.catch(() => {});
+      const [groups, kept] = await Promise.race([reading, turn.stopped]);
+      if (!kept) {
+        if (!groups.length) throw failure(NOT_FOUND, '空间里没有能借用的 Agent：要有另一台在线的机器装着 relay 和 Agent');
+        const model = groups[0].models[0].value;
+        link.sessions.set(sessionId, { id: sessionId, probe: false, params, groups, model, chosen: { options: {} } });
+        return { configOptions: configOptions(groups, model, { options: {} }) };
+      }
+      session = { id: sessionId, probe: false, params, groups, model: modelValue(kept.machine, kept.agent, kept.model), chosen: kept.chosen, turn };
+      link.sessions.set(sessionId, session);
+      const connecting = this.connect(link, session, turn, kept);
+      connecting.catch(() => {});
+      const loaded = await Promise.race([connecting, turn.stopped]);
+      // 模型、强度与选项按本插件的写法（与设置的回答一样），对方的旧式模型列表与模式不报。
+      const { models, modes, configOptions: _, ...rest } = down({ result: loaded ?? {} }, session.way.down).result;
+      return { ...rest, configOptions: this.echo(session) };
+    } catch (error) {
+      if (session && link.sessions.get(sessionId) === session) link.sessions.delete(sessionId);
+      throw failure(error === CANCELLED ? INTERNAL : error.rpc ?? INTERNAL, `恢复不了这个会话：${error === CANCELLED ? '停止了' : error.message}`);
+    } finally {
+      if (session?.turn === turn) session.turn = null;
+      if (link.loading.get(sessionId) === turn) link.loading.delete(sessionId);
+    }
+  }
+  // 存着的对应关系；文件不存在是 null。读不了、认不出（坏的 JSON、版本或字段不对）都是错误。来自磁盘：每样都校验，
+  // 选项放进没有原型的对象，原值放进 Map。`natives`（各模型各选项替用户设之前的原值）与 `pending`（会话指令还没发）旧记录里可以没有。
+  async kept(sessionId) {
+    let text;
+    try { text = await readFile(this.file(sessionId), 'utf8'); } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      throw new Error(`对应关系的文件读不了：${error.message}`);
+    }
+    let value;
+    try { value = JSON.parse(text); } catch { value = null; }
+    const filled = one => typeof one === 'string' && one.length > 0, scalar = one => typeof one === 'string' || typeof one === 'boolean';
+    const pairs = (list, check) => Array.isArray(list) && list.every(one => Array.isArray(one) && one.length === 2 && typeof one[0] === 'string' && check(one[1]));
+    const { version, machine, agent, session, cwd, model, effort, options, natives = [], pending = false } = record(value) ? value : {};
+    if (version !== 1 || !filled(machine) || machine.includes('/') || typeof agent !== 'string' || !AGENT_ID.test(agent) || !filled(session)
+      || !filled(cwd) || !cwd.startsWith('/') || !filled(model) || (effort !== undefined && !filled(effort))
+      || !record(options) || !Object.values(options).every(scalar) || !pairs(natives, values => pairs(values, scalar)) || typeof pending !== 'boolean')
+      throw new Error('对应关系的文件认不出（坏了，或是不认识的版本与字段）');
+    return { machine, agent, session, cwd, model, pending, natives: new Map(natives.map(([one, values]) => [one, new Map(values)])),
+      chosen: { ...(effort === undefined ? {} : { effort }), options: Object.assign(Object.create(null), options) } };
+  }
+  // 真会话建成之后、落实了选择之后、设好之后、带会话指令的提示送达之后写：整个换上，不会读到写了一半的。
+  async save(session) {
+    const { machine, agent, model } = parseModel(session.model), { effort, options } = session.chosen;
+    const file = this.file(session.id), written = `${file}.${randomBytes(6).toString('hex')}`;
+    await mkdir(join(this.coda.plugin.state, LINKS), { recursive: true });
+    await writeFile(written, JSON.stringify({ version: 1, machine, agent, session: session.peer.id, cwd: session.peer.cwd, model, ...(effort === undefined ? {} : { effort }), options,
+      natives: [...session.peer.natives].map(([one, values]) => [one, [...values]]), pending: session.peer.pending !== null }));
+    await rename(written, file);
+  }
+  // 连着时存：存不下就算连接坏了（对方与盘上不一致，不再用这条连接），回 false。
+  async saved(link, session) {
+    try { await this.save(session); return true; } catch (error) { session.remote.fail(`存不下对应关系：${error.message}`); return false; }
+  }
+  file(sessionId) {
+    if (!SESSION_ID.test(sessionId)) throw new Error(`会话 ID ${JSON.stringify(sessionId)} 不合`);
+    return join(this.coda.plugin.state, LINKS, `${sessionId}.json`);
   }
   session(link, { sessionId }) {
     const session = link.sessions.get(sessionId);
@@ -195,24 +282,34 @@ export class RelayClient {
       if (error === CANCELLED) return { stopReason: 'cancelled' };
       throw error;
     }
+    // 从上面确认没被停止到发出去，中间不等任何东西。
     let { prompt } = message.params;
-    if (session.peer.pending && Array.isArray(prompt) && !isCommand(prompt)) {
-      prompt = [instructionsBlock(session.peer.pending), ...prompt];
-      session.peer.pending = null;
-    }
-    session.remote.send(up({ ...message, params: { ...message.params, prompt } }, session.way.up));
+    const instructed = session.peer.pending && Array.isArray(prompt) && !isCommand(prompt);
+    if (instructed) { prompt = [instructionsBlock(session.peer.pending), ...prompt]; session.peer.pending = null; }
+    const delivered = session.remote.send(up({ ...message, params: { ...message.params, prompt } }, session.way.up));
     turn.sent = true;
+    // 对方收下了这条（这次 in 成功）才在盘上记下指令已发：没送达的，恢复后第一条普通提示再带上。之后存不下按连接坏了收尾。
+    if (instructed) delivered.then(done => done && this.saved(link, session));
     return FORWARDED;
   }
   // 一轮的提示到了（还没排到）：它就是这个会话此刻的那一轮。
   arrived(link, params) {
     const session = link.sessions.get(params?.sessionId);
-    if (!session) return undefined;
+    return session && (session.turn = this.turn());
+  }
+  // 一次恢复到了（还没排到）：登记成这个会话 ID 此刻的恢复，停止从这时起就管用。
+  arrivedLoad(link, params) {
+    const turn = this.turn();
+    if (typeof params?.sessionId === 'string') link.loading.set(params.sessionId, turn);
+    return turn;
+  }
+  // 一轮（一次恢复也算）：`stop()` 让它当场按被停止结束。
+  turn() {
     let stop;
-    session.turn = { cancelled: false, sent: false, remote: null, stopped: new Promise((_, reject) => { stop = reject; }) };
-    session.turn.stopped.catch(() => {});
-    session.turn.stop = () => stop(CANCELLED);
-    return session.turn;
+    const turn = { cancelled: false, sent: false, remote: null, stopped: new Promise((_, reject) => { stop = reject; }) };
+    turn.stopped.catch(() => {});
+    turn.stop = () => stop(CANCELLED);
+    return turn;
   }
   forward(link, session, message) {
     if (message.id !== undefined && message.id !== null) link.waiting.set(key(message.id), { id: message.id, session, method: message.method });
@@ -228,14 +325,15 @@ export class RelayClient {
   }
   // 停止：那一轮的提示还没转出去（排着队、在连、在握手），就让它按被停止结束、放弃正在建的连接；已经转出去了（或两轮之间）且连着，转给对方。
   cancel(link, message) {
-    const session = link.sessions.get(message.params?.sessionId), turn = session?.turn;
+    const session = link.sessions.get(message.params?.sessionId), turn = link.loading.get(message.params?.sessionId) ?? session?.turn;
     if (turn && !turn.sent) { turn.cancelled = true; turn.stop(); turn.remote?.close('停止了'); return; }
     if (session?.ready) session.remote.send(up(message, session.way.up));
   }
 
   // 连上会话当前模型所在的机器与 Agent，握手。连不上（没装、离线、Agent 起不来）只让这一轮失败；连上之后握手没成（含问候不对、过了期限）算连接坏了。
+  // 恢复（`kept`：存着的对应关系）时握手没成也只让这次恢复失败，到建成为止连接坏了都不关入口；回答 session/load 的结果。
   // 这一轮被停止或入口断了，这次尝试就作废：查询回来之后、打开 out 之前、握手的每一步之前都看一眼。
-  async connect(link, session, turn) {
+  async connect(link, session, turn, kept) {
     const { machine, agent, model } = parseModel(session.model);
     const live = () => { if (turn.cancelled) throw CANCELLED; if (link.gone) throw new Error('relay 的入口断了'); };
     session.target = { machine, agent };
@@ -245,7 +343,7 @@ export class RelayClient {
       live();
       if (!host) throw new Error('那台没有装 relay');
       const remote = turn.remote = session.remote = new Remote(this.coda, { host: { kind: HOST, id: host.id }, session: session.id, agent,
-        onMessage: (message, line) => this.down(link, session, message, line), onBroken: reason => this.broken(link, reason) });
+        onMessage: (message, line) => this.down(link, session, message, line), onBroken: reason => { if (!kept || session.ready) this.broken(link, reason); } });
       // 期限从开流算起：openStream 要等到第一个字节才回来。还没打开就到期：中止 out，只让这一轮失败；打开之后到期算连接坏了。
       const late = `连接与握手 ${HANDSHAKE_MS / 1000} 秒还没做完`;
       cancel = this.deadline(() => opened ? remote.fail(late) : remote.close(late));
@@ -253,53 +351,75 @@ export class RelayClient {
       opened = true;
       live();
       await remote.greet();
-      await this.handshake(link, session, remote, model, live);
+      const loaded = await this.handshake(link, session, remote, model, live, kept);
       session.ready = true;
+      return loaded;
     } catch (error) {
       const { remote } = turn;
       // 这一轮已当场停止时，会话可能已在下一轮另建连接：只清自己的。
       if (session.remote === remote) { session.remote = null; session.peer = null; session.way = null; }
       if (turn.cancelled) { remote?.close('停止了'); throw CANCELLED; }
       if (!opened) { const reason = remote?.ended || error.message; remote?.close(reason); throw failure(INTERNAL, `连不上${this.named(session)}：${reason}`); }
+      if (kept) { remote.close(error.message); throw failure(error.rpc ?? INTERNAL, `和${this.named(session)}握手没成：${error.message}`); }
       remote.fail(`和${this.named(session)}握手没成：${error.message}`);
       throw error;
     } finally { cancel(); turn.remote = null; }
   }
   // 由模块代发，一条等上一条的回答：initialize（后端那次的参数）、session/new（对方的目录、不给 MCP 与附加目录、只留显示的那段说明），
-  // 再把用户选了的模型、强度与选项按真 Agent 自己声明的方式设上；设不上的就是握手没成。
+  // 建成就存下对应关系；再把用户选了的模型、强度与选项按真 Agent 自己声明的方式设上；设不上的就是握手没成。
+  // 恢复时 session/new 换成 session/load（存着的对方会话 ID，目录得是原来那个，会话指令照新会话的做法），它恢复出来的与存着的不一致就按存着的设。
   // `live()` 在每一步之前：这次尝试作废了就不再发。
-  async handshake(link, session, remote, model, live) {
+  async handshake(link, session, remote, model, live, kept) {
+    if (kept && remote.cwd !== kept.cwd) throw new Error(`那台的会话目录对不上：存的是 ${kept.cwd}，现在是 ${remote.cwd}`);
     live();
     const init = await remote.request('initialize', link.init);
     const takes = init?.agentCapabilities?.sessionCapabilities?.systemPrompt != null;
+    const instructions = takes ? { systemPrompt: systemPrompt(INSTRUCTIONS) } : {};
     live();
-    await remote.request('session/new', { cwd: remote.cwd, mcpServers: [], ...(takes ? { systemPrompt: systemPrompt(INSTRUCTIONS) } : {}) }, result => {
-      session.peer = { id: result?.sessionId, options: result?.configOptions, models: result?.models, pending: takes ? null : INSTRUCTIONS, natives: new Map() };
-      session.way = mapping({ sessions: [session.id, result?.sessionId], dirs: [session.params.cwd, remote.cwd] });
-    });
-    if (typeof session.peer.id !== 'string') throw new Error('对方的 Agent 没有给会话 ID');
+    let loaded;
+    if (kept) {
+      // 重放的更新在回答之前到，先备好换算。
+      session.peer = { id: kept.session, cwd: remote.cwd, pending: kept.pending ? INSTRUCTIONS : null, natives: kept.natives };
+      session.way = mapping({ sessions: [session.id, kept.session], dirs: [session.params.cwd, remote.cwd] });
+      loaded = await remote.request('session/load', { sessionId: kept.session, cwd: remote.cwd, mcpServers: [], ...instructions });
+      Object.assign(session.peer, { options: loaded?.configOptions, models: loaded?.models });
+    } else {
+      await remote.request('session/new', { cwd: remote.cwd, mcpServers: [], ...instructions }, result => {
+        session.peer = { id: result?.sessionId, cwd: remote.cwd, options: result?.configOptions, models: result?.models, pending: takes ? null : INSTRUCTIONS, natives: new Map() };
+        session.way = mapping({ sessions: [session.id, result?.sessionId], dirs: [session.params.cwd, remote.cwd] });
+      });
+      if (typeof session.peer.id !== 'string') throw new Error('对方的 Agent 没有给会话 ID');
+      live();
+      await this.save(session);
+    }
+    // 恢复时对方报的不是原值（可能就是用户选的那一档）：原值只认存着的，不另记。
+    const remember = !kept;
     live();
-    if (peerModel(session.peer) !== model) await this.setModel(session, model);
+    if (peerModel(session.peer) !== model) await this.setModel(session, model, remember);
     live();
-    if (session.chosen.effort !== undefined) await this.setOption(session, peerEffort(session.peer), session.chosen.effort, '推理强度');
+    if (session.chosen.effort !== undefined) await this.setOption(session, peerEffort(session.peer), session.chosen.effort, '推理强度', remember);
     for (const [id, value] of Object.entries(session.chosen.options)) {
       live();
-      await this.setOption(session, peerOthers(session.peer).find(one => one.id === id), value, id);
+      await this.setOption(session, peerOthers(session.peer).find(one => one.id === id), value, id, remember);
     }
+    // 落实时记下的原值一并存下。
+    if (!kept) { live(); await this.save(session); }
+    return loaded;
   }
   // 对方有模型配置项就设它，只报旧式模型列表的用 session/set_model；都没有就设不上。
-  async setModel(session, model) {
+  async setModel(session, model, remember = true) {
     const option = session.peer.options?.find(one => one.category === 'model');
-    if (option) return this.setOption(session, option, model, '模型');
+    if (option) return this.setOption(session, option, model, '模型', remember);
     if (!session.peer.models) throw failure(INVALID_PARAMS, `对方的 Agent 不能选模型，设不成 ${model}`);
     await session.remote.request('session/set_model', { sessionId: session.peer.id, modelId: model });
     session.peer.models = { ...session.peer.models, currentModelId: model };
   }
-  // 设一项，回答里它得真是这个值，不然就是设不上。这个模型上第一次替用户设它之前，先记下对方的原值（清掉选择时设回它）。
-  async setOption(session, option, value, what = option?.id) {
+  // 设一项，回答里它得真是这个值，不然就是设不上。这个模型上第一次替用户设它之前，先记下对方的原值（清掉选择时设回它）；
+  // `remember` 为假（恢复时按存着的落实）不记。
+  async setOption(session, option, value, what = option?.id, remember = true) {
     if (!option) throw failure(INVALID_PARAMS, `对方的 Agent 没有「${what}」这一项`);
     const natives = this.natives(session);
-    if (!natives.has(option.id)) natives.set(option.id, option.currentValue);
+    if (remember && !natives.has(option.id)) natives.set(option.id, option.currentValue);
     if (option.currentValue === value) return;
     const result = await session.remote.request('session/set_config_option',
       { sessionId: session.peer.id, configId: option.id, ...(option.type === 'boolean' ? { type: 'boolean' } : {}), value });

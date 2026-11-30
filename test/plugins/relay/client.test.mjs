@@ -164,7 +164,7 @@ test('initialize answers a fixed, minimal set of capabilities: probes, session i
   const { init } = await initialized(state);
   valid(schemas.zInitializeResponse, init);
   assert.equal(agentCapabilitiesProblem(init.agentCapabilities._meta), null);
-  assert.deepEqual(init.agentCapabilities, { loadSession: false, sessionCapabilities: { systemPrompt: {} }, _meta: { coda: { probe: {} } } });
+  assert.deepEqual(init.agentCapabilities, { loadSession: true, sessionCapabilities: { systemPrompt: {} }, _meta: { coda: { probe: {} } } });
 });
 
 test('session/new lists the agents of other machines that are online and have relay, grouped as "machine · agent"', async t => {

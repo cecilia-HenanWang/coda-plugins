@@ -68,13 +68,13 @@ export class Remote {
       this.send({ jsonrpc: '2.0', id, method, params });
     });
   }
-  // 排在上一条之后发；上一条失败了（连接已坏）就不发。
+  // 排在上一条之后发；上一条失败了（连接已坏）就不发。返回的在这一条写进去了（in 成功）时为真，没写成为假，不会 reject。
   send(message) {
     const body = `${JSON.stringify(message)}\n`;
-    this.writing = this.writing.then(async () => {
-      if (this.ended) return;
-      try { await this.coda.openStream(this.host, 'in', { search: `?session=${this.session}`, body, signal: this.stop.signal }); }
-      catch (error) { this.fail(`写给对方的 Agent 失败：${error.message}`); }
+    return this.writing = this.writing.then(async () => {
+      if (this.ended) return false;
+      try { await this.coda.openStream(this.host, 'in', { search: `?session=${this.session}`, body, signal: this.stop.signal }); return true; }
+      catch (error) { this.fail(`写给对方的 Agent 失败：${error.message}`); return false; }
     });
   }
   fail(reason) {

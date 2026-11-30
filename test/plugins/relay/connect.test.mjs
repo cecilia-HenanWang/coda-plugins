@@ -2,7 +2,7 @@
 // →（用的那台的 createMockCoda 的 openStream 接到同进程里另一个 mock 上的 RelayHost）→ 假的真 Agent（fake-acp-agent.mjs，收到的都记进文件）。
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { Duplex } from 'node:stream';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,7 +13,7 @@ import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { pluginDir } from '../plugin.mjs';
 import { HOST, RelayHost } from '../../../plugins/relay/lib/host.mjs';
 import { AGENT, MACHINE, modelValue } from '../../../plugins/relay/lib/catalog.mjs';
-import { HANDSHAKE_MS, RelayClient } from '../../../plugins/relay/lib/client.mjs';
+import { HANDSHAKE_MS, LINKS, RelayClient } from '../../../plugins/relay/lib/client.mjs';
 import { INSTRUCTIONS } from '../../../plugins/relay/lib/peer.mjs';
 
 const manifest = JSON.parse(readFileSync(join(pluginDir('relay'), 'package.json'), 'utf8'));
@@ -23,7 +23,8 @@ const machine = (owner, name) => ({ kind: MACHINE, id: owner, owner, location: n
 const agent = (owner, id, title, models, defaultModel = models[0]?.id ?? '') =>
   ({ kind: AGENT, id: `${owner}-${id}`, owner, spec: { agent: id, title, plugin: id, defaultModel, models, modes: [] } });
 // `turbo`: in the record, not an option of the agent's.
-const GPT = { id: 'gpt-5', efforts: [{ id: 'low' }, { id: 'high' }], options: [{ id: 'fast', type: 'boolean' }, { id: 'tier', type: 'select', choices: [{ id: 'a' }] }, { id: 'turbo', type: 'boolean' }] };
+const GPT = { id: 'gpt-5', efforts: [{ id: 'low' }, { id: 'high' }], options: [{ id: 'fast', type: 'boolean' }, { id: 'tier', type: 'select', choices: [{ id: 'a' }] }, { id: 'turbo', type: 'boolean' },
+  { id: 'speed', type: 'select', choices: [{ id: 'default' }, { id: 'priority' }] }] };
 const MINI = { id: 'gpt-5-mini', efforts: [], options: [] }, CTOR = { id: 'constructor', efforts: [], options: [] };
 // Air · Kimi comes first in the list: the default.
 const records = agents => [
@@ -48,7 +49,7 @@ const LOCAL = '/work/app';
 
 // `flags`：Agent ID → 假 Agent 的参数（每个都还记日志；null 是目录里有、那台却没装的）。`offline`：打开这些记录的流时那台离线。
 // `stale`：这些记录的 out 是旧版的 relay（先写一个空行，再等）；`mute`：这些记录的 out 一直不回答（`wire.muted` 在开流时兑现，中止了记 `wire.muteLeft`）。`hold(kind)`：用的那台列这类记录时挂住，返回 `{ reached, release }`。
-// 握手的期限由测试按：`wire.expire()`。
+// 握手的期限由测试按：`wire.expire()`。`restart()`：模块停掉（入口随之断开）再起一代，同一个状态目录。
 async function setup(t, { flags = {}, offline = new Set(), stale = new Set(), mute = new Set() } = {}) {
   const state = mkdtempSync(join(tmpdir(), 'relay-use-')), there = mkdtempSync(join(tmpdir(), 'relay-there-')), log = join(there, 'agent.log');
   const argv = extra => [process.execPath, FAKE, '--log', log, ...extra];
@@ -100,10 +101,15 @@ async function setup(t, { flags = {}, offline = new Set(), stale = new Set(), mu
     held.set(kind, gate);
     return { reached, release: gate.release };
   };
-  const client = new RelayClient(userCoda.coda, { deadline: expire => { wire.expire = expire; return () => { wire.expire = null; }; } });
-  await client.start();
   const sockets = [];
-  client.server.on('connection', socket => sockets.push(socket));
+  const generation = async () => {
+    const next = new RelayClient(userCoda.coda, { deadline: expire => { wire.expire = expire; return () => { wire.expire = null; }; } });
+    await next.start();
+    next.server.on('connection', socket => sockets.push(socket));
+    return next;
+  };
+  let client = await generation();
+  const restart = async () => { await client.stop(); client = await generation(); };
   const agents = [];
   t.after(async () => {
     for (const p of agents) { p.kill(); await p.exited; }
@@ -112,7 +118,8 @@ async function setup(t, { flags = {}, offline = new Set(), stale = new Set(), mu
   });
   // The backend's side: the entry started as Coda starts it; `updates` and `requests` what came from the agent, in order.
   // `answer(request)` answers its requests (none by default); `saw(predicate)` settles once a message like that has come.
-  const backend = async ({ answer = () => {} } = {}) => {
+  // `load`: a session ID to take up as Coda does after its process went (initialize, then session/load); `loading` is its answer, not waited for.
+  const backend = async ({ answer = () => {}, load } = {}) => {
     const messages = [], watchers = [];
     const p = new AgentProcess({ command: manifest.contributes.agents[0].command, cwd: state,
       env: { ...process.env, CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('relay'), CODA_PLUGIN_STATE: state },
@@ -124,19 +131,20 @@ async function setup(t, { flags = {}, offline = new Set(), stale = new Set(), mu
     agents.push(p);
     const init = { protocolVersion: 1, clientCapabilities: clientCapabilities() };
     await p.request('initialize', init);
-    const { result } = await p.request('session/new', { cwd: LOCAL, mcpServers: [], systemPrompt: SYSTEM });
-    const sessionId = result.sessionId;
+    const loading = load && p.request('session/load', { cwd: LOCAL, mcpServers: [], systemPrompt: SYSTEM, sessionId: load });
+    const sessionId = load ?? (await p.request('session/new', { cwd: LOCAL, mcpServers: [], systemPrompt: SYSTEM })).result.sessionId;
     const saw = predicate => new Promise(resolve => {
       const found = messages.find(predicate);
       if (found) resolve(found); else watchers.push({ predicate, resolve });
     });
-    return { p, init, sessionId, messages, saw, socket: sockets.at(-1),
+    return { p, init, sessionId, messages, saw, loading, socket: sockets.at(-1),
       set: (configId, value) => p.request('session/set_config_option', { sessionId, configId, value }),
       prompt: (text, blocks = [{ type: 'text', text }]) => p.request('session/prompt', { sessionId, prompt: blocks }),
       cancel: () => p.notify('session/cancel', { sessionId }) };
   };
   const received = () => readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-  return { wire, backend, received, spawned, host, hold, client, there: dir => realpathSync(join(there, 'sessions', dir)) };
+  return { wire, backend, received, spawned, host, hold, client, restart, offline, peers: join(there, 'peer-sessions'),
+    link: id => join(state, LINKS, `${id}.json`), there: dir => realpathSync(join(there, 'sessions', dir)) };
 }
 const updates = (messages, kind) => messages.filter(m => m.method === 'session/update' && m.params.update.sessionUpdate === kind);
 const waitingSaid = m => m.method === 'session/update' && m.params.update.content?.text === 'waiting';
@@ -469,6 +477,333 @@ test('an option cleared goes back on the agent to what it was on that model befo
   assert.equal(speed((await set('option:speed', 'priority')).result).currentValue, 'priority');
   assert.equal(speed((await set('option:speed', '')).result).currentValue, '');
   assert.deepEqual(received().filter(m => m.method === 'session/set_config_option' && m.params.configId === 'speed').map(m => m.params.value), ['priority', 'default']);
+});
+
+// Recovery. `chatted`: a turn with the default agent, then the entry gone and the other side's agent ended; the session as the backend keeps it.
+async function chatted({ backend, spawned, received }, text = 'hi') {
+  const first = await backend();
+  assert.equal((await first.prompt(text)).result.stopReason, 'end_turn');
+  const peer = received().find(m => m.method === 'session/prompt').params.sessionId;
+  first.p.kill();
+  await spawned.at(-1).exited;
+  return { ...first, peer };
+}
+const newSessions = received => received().filter(m => m.method === 'session/new').length;
+
+test('the entry gone after a turn, a new one loads the session: the agent loads its own in the same directory, the replay comes back converted, the stored choices are set again, and the next turn goes through', async t => {
+  const { backend, received, spawned, there, link } = await setup(t);
+  const first = await backend();
+  await first.set('model', modelValue(STUDIO, 'codex', 'gpt-5'));
+  await first.set('effort', 'high');
+  await first.set('option:fast', true);
+  await first.prompt('hi');
+  const peer = received().find(m => m.method === 'session/prompt').params.sessionId;
+  // Changed once connected: what is stored follows.
+  await first.set('effort', 'low');
+  assert.deepEqual(JSON.parse(readFileSync(link(first.sessionId), 'utf8')),
+    { version: 1, machine: STUDIO, agent: 'codex', session: peer, cwd: there(first.sessionId), model: 'gpt-5', effort: 'low', options: { fast: true },
+      // What each was on the agent before it was first set, per model (the model itself before it was switched), and the instructions not pending.
+      natives: [['gpt-5-mini', [['model', 'gpt-5-mini']]], ['gpt-5', [['reasoning', 'medium'], ['fast', false]]]], pending: false });
+  first.p.kill();
+  await spawned[0].exited;
+
+  const before = received().length, second = await backend({ load: first.sessionId });
+  const { result } = await second.loading;
+  valid(schemas.zLoadSessionResponse, result);
+  const got = received().slice(before);
+  assert.deepEqual(got.map(m => m.method), ['initialize', 'session/load', 'session/set_config_option', 'session/set_config_option', 'session/set_config_option']);
+  assert.deepEqual(got[1].params, { sessionId: peer, cwd: there(first.sessionId), mcpServers: [], systemPrompt: { mode: 'append', content: [{ type: 'text', text: INSTRUCTIONS }] } });
+  // The agent came back with its own defaults: set again to what is stored.
+  assert.deepEqual(got.slice(2).map(m => [m.params.sessionId, m.params.configId, m.params.value]), [[peer, 'model', 'gpt-5'], [peer, 'reasoning', 'low'], [peer, 'fast', true]]);
+  const [said] = updates(second.messages, 'user_message_chunk'), [step] = updates(second.messages, 'tool_call');
+  assert.deepEqual([said.params.sessionId, said.params.update.content.text], [first.sessionId, 'hi']);
+  assert.deepEqual([step.params.sessionId, step.params.update.locations], [first.sessionId, [{ path: `${LOCAL}/a.txt` }]]);
+  const options = Object.fromEntries(result.configOptions.map(o => [o.id, o.currentValue]));
+  assert.deepEqual([options.model, options.effort, options['option:fast']], [modelValue(STUDIO, 'codex', 'gpt-5'), 'low', true]);
+
+  assert.deepEqual((await second.prompt('usage')).result.usage, { inputTokens: 10, outputTokens: 5, asked: 'gpt-5' });
+  assert.equal(received().at(-1).params.sessionId, peer);
+  assert.equal(newSessions(received), 1);
+});
+
+test('out ending mid-way: the entry exits; a new one loads the session and goes on', async t => {
+  const { backend, received, spawned } = await setup(t);
+  const first = await backend();
+  await first.prompt('hi');
+  assert.match((await first.prompt('exit')).error.message, /断了/);
+  assert.notEqual((await first.p.exited).code, 0);
+  await spawned[0].exited;
+  const second = await backend({ load: first.sessionId });
+  assert.ok((await second.loading).result);
+  assert.deepEqual(updates(second.messages, 'user_message_chunk').map(m => m.params.update.content.text), ['hi', 'exit']);
+  assert.equal((await second.prompt('again')).result.stopReason, 'end_turn');
+  assert.equal(newSessions(received), 1);
+});
+
+test('a new generation of the module takes the session up from what is stored', async t => {
+  const { backend, received, spawned, restart } = await setup(t);
+  const first = await backend();
+  await first.prompt('hi');
+  const peer = received().find(m => m.method === 'session/prompt').params.sessionId;
+  await restart();
+  assert.notEqual((await first.p.exited).code, 0);
+  await spawned[0].exited;
+  const second = await backend({ load: first.sessionId });
+  assert.ok((await second.loading).result);
+  assert.equal(received().find(m => m.method === 'session/load').params.sessionId, peer);
+  assert.equal((await second.prompt('again')).result.stopReason, 'end_turn');
+  assert.equal(received().at(-1).params.sessionId, peer);
+});
+
+test('a load with nothing stored (the session never had a turn) is answered here as a session just opened; its first prompt opens a new one there', async t => {
+  const { wire, backend, received, spawned } = await setup(t);
+  const first = await backend();
+  first.p.kill();
+  await first.p.exited;
+  const second = await backend({ load: first.sessionId });
+  const { result } = await second.loading;
+  valid(schemas.zLoadSessionResponse, result);
+  assert.equal(result.configOptions[0].currentValue, modelValue(AIR, 'kimi', 'k2'));
+  assert.deepEqual(wire.opened, []);
+  assert.equal((await second.prompt('hi')).result.stopReason, 'end_turn');
+  assert.deepEqual(wire.opened, [{ record: `host-${AIR}`, search: `?session=${first.sessionId}&agent=kimi` }]);
+  assert.deepEqual(received().map(m => m.method), ['initialize', 'session/new', 'session/set_config_option', 'session/prompt']);
+  assert.equal(spawned.length, 1);
+});
+
+test('a stored file that cannot be read, is broken, or is of an unknown version or field: the load fails with the reason, the file is left as it is, the module goes on', async t => {
+  const one = await setup(t);
+  const { wire, backend, received, link } = one;
+  const first = await chatted(one);
+  const stored = JSON.parse(readFileSync(link(first.sessionId), 'utf8'));
+  const cases = [['{"version":1,', /认不出/], [JSON.stringify({ ...stored, version: 2 }), /认不出/], [JSON.stringify({ ...stored, agent: '../codex' }), /认不出/],
+    [JSON.stringify({ ...stored, natives: { 'gpt-5': {} } }), /认不出/], [null, /读不了/]];
+  for (const [text, reason] of cases) {
+    rmSync(link(first.sessionId), { recursive: true });
+    // `null`: a directory where the file is, which reading fails on.
+    if (text === null) mkdirSync(link(first.sessionId)); else writeFileSync(link(first.sessionId), text);
+    const opened = wire.opened.length, again = await backend({ load: first.sessionId });
+    const { error } = await again.loading;
+    assert.match(error.message, new RegExp(`恢复不了这个会话：对应关系的文件${reason.source}`));
+    assert.equal(wire.opened.length, opened);
+    // Nothing stood in for it: the entry lives on, the session is not there, the file is untouched.
+    assert.equal((await again.set('effort', 'low')).error.code, -32002);
+    if (text !== null) assert.equal(readFileSync(link(first.sessionId), 'utf8'), text);
+    // Another session on the same entry goes on.
+    const other = (await again.p.request('session/new', { cwd: LOCAL, mcpServers: [] })).result.sessionId;
+    assert.equal((await again.p.request('session/prompt', { sessionId: other, prompt: [{ type: 'text', text: 'hi' }] })).result.stopReason, 'end_turn');
+    again.p.kill();
+  }
+  assert.ok(!received().some(m => m.method === 'session/load'));
+});
+
+test('the machine offline: the load fails with the reason, no new session; the entry lives on and a later load takes it up', async t => {
+  const one = await setup(t), { backend, received, offline } = one;
+  const first = await chatted(one);
+  offline.add(`host-${AIR}`);
+  const second = await backend({ load: first.sessionId });
+  assert.match((await second.loading).error.message, /恢复不了这个会话：连不上「Air · Kimi」：那台机器离线/);
+  offline.delete(`host-${AIR}`);
+  const { result } = await second.p.request('session/load', { cwd: LOCAL, mcpServers: [], sessionId: first.sessionId });
+  assert.ok(result);
+  assert.equal(received().find(m => m.method === 'session/load').params.sessionId, first.peer);
+  assert.equal((await second.prompt('again')).result.stopReason, 'end_turn');
+  assert.equal(newSessions(received), 1);
+});
+
+test('the agent there not finding the session: the load fails with its reason, no new session; the entry lives on', async t => {
+  const one = await setup(t), { backend, received, spawned, peers } = one;
+  const first = await chatted(one);
+  rmSync(peers, { recursive: true });
+  const second = await backend({ load: first.sessionId });
+  const { error } = await second.loading;
+  assert.match(error.message, /恢复不了这个会话：和「Air · Kimi」握手没成：对方的 Agent 拒绝了 session\/load：找不到会话/);
+  assert.equal(error.code, -32002);
+  await spawned[1].exited;
+  assert.equal((await second.set('effort', 'low')).error.code, -32002);
+  assert.equal(newSessions(received), 1);
+});
+
+test('the directory there not the one stored: the load fails with the reason before anything is sent; the entry lives on', async t => {
+  const one = await setup(t), { wire, backend, received, spawned, link } = one;
+  const first = await chatted(one);
+  const stored = JSON.parse(readFileSync(link(first.sessionId), 'utf8'));
+  writeFileSync(link(first.sessionId), JSON.stringify({ ...stored, cwd: '/elsewhere' }));
+  const sent = wire.ins.length, second = await backend({ load: first.sessionId });
+  assert.match((await second.loading).error.message, /会话目录对不上：存的是 \/elsewhere，现在是 /);
+  await spawned[1].exited;
+  assert.equal(wire.ins.length, sent);
+  assert.equal((await second.set('effort', 'low')).error.code, -32002);
+  assert.equal(newSessions(received), 1);
+});
+
+test('a stop, the deadline, or the entry going while a load is under way: the attempt is given up, the agent there ended, nothing more sent', async t => {
+  const one = await setup(t, { flags: { slow: ['--hold', 'session/load'] } }), { wire, backend, spawned } = one;
+  const first = await backend();
+  await first.set('model', modelValue(STUDIO, 'slow', 'gpt-5'));
+  await first.prompt('hi');
+  first.p.kill();
+  await spawned[0].exited;
+  const load = async () => {
+    const delivered = wire.delivered('"session/load"'), entry = await backend({ load: first.sessionId });
+    await delivered;
+    return { entry, sent: wire.ins.length };
+  };
+
+  const stopped = await load();
+  stopped.entry.cancel();
+  assert.match((await stopped.entry.loading).error.message, /恢复不了这个会话：停止了/);
+  await spawned[1].exited;
+  assert.equal(wire.ins.length, stopped.sent);
+  assert.equal((await stopped.entry.set('effort', 'low')).error.code, -32002);
+
+  const late = await load();
+  wire.expire();
+  assert.match((await late.entry.loading).error.message, new RegExp(`连接与握手 ${HANDSHAKE_MS / 1000} 秒还没做完`));
+  await spawned[2].exited;
+  assert.equal((await late.entry.set('effort', 'low')).error.code, -32002);
+
+  const gone = await load();
+  gone.entry.loading.catch(() => {});
+  gone.entry.p.kill();
+  await spawned[3].exited;
+  assert.equal(wire.ins.length, gone.sent);
+});
+
+// Without the stop taking effect from the request's arrival, the load would wait for the query, released only after it: the limit makes that a failure.
+test('a stop while a load reads the directory ends it at once, before the answer is back; once it is, nothing is opened nor taken up', { timeout: 10_000 }, async t => {
+  const one = await setup(t), { wire, backend, hold } = one;
+  const first = await chatted(one);
+  const opened = wire.opened.length, listing = hold(MACHINE), second = await backend({ load: first.sessionId });
+  await listing.reached;
+  second.cancel();
+  assert.match((await second.loading).error.message, /恢复不了这个会话：停止了/);
+  listing.release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(wire.opened.length, opened);
+  assert.equal((await second.set('effort', 'low')).error.code, -32002);
+});
+
+// Both chosen before connecting: what they were is noted only as the handshake sets them, and stored with it.
+test('what an option was before it was first set goes with the session: cleared after a load, the agent goes back to it, not to what it was restored to', async t => {
+  const one = await setup(t, { flags: { keeper: ['--restore'] } }), { backend, received, spawned } = one;
+  const first = await backend();
+  await first.set('model', modelValue(STUDIO, 'keeper', 'gpt-5'));
+  await first.set('effort', 'high');
+  await first.set('option:speed', 'priority');
+  await first.prompt('hi');
+  first.p.kill();
+  await spawned[0].exited;
+  const before = received().length, second = await backend({ load: first.sessionId });
+  const options = (await second.loading).result.configOptions, shown = (list, id) => list.find(o => o.id === id).currentValue;
+  // Restored as it was: nothing to set again.
+  assert.deepEqual([shown(options, 'effort'), shown(options, 'option:speed')], ['high', 'priority']);
+  assert.ok(!received().slice(before).some(m => m.method === 'session/set_config_option'));
+  assert.equal(shown((await second.set('option:speed', '')).result.configOptions, 'option:speed'), '');
+  assert.equal(shown((await second.set('effort', '')).result.configOptions, 'effort'), '');
+  assert.deepEqual(received().filter(m => ['speed', 'reasoning'].includes(m.params?.configId)).map(m => [m.params.configId, m.params.value]),
+    [['reasoning', 'high'], ['speed', 'priority'], ['speed', 'default'], ['reasoning', 'medium']]);
+});
+
+test('a stored record from before the originals were kept: the choice stays, and clearing it says it cannot', async t => {
+  const one = await setup(t, { flags: { keeper: ['--restore'] } }), { backend, received, spawned, link } = one;
+  const first = await backend();
+  await first.set('model', modelValue(STUDIO, 'keeper', 'gpt-5'));
+  await first.prompt('hi');
+  await first.set('option:speed', 'priority');
+  first.p.kill();
+  await spawned[0].exited;
+  const { natives, pending, ...older } = JSON.parse(readFileSync(link(first.sessionId), 'utf8'));
+  writeFileSync(link(first.sessionId), JSON.stringify(older));
+  const second = await backend({ load: first.sessionId });
+  await second.loading;
+  assert.match((await second.set('option:speed', '')).error.message, /不知道对方「Speed」原来的值，设不回 Agent 默认/);
+  assert.deepEqual(received().filter(m => m.params?.configId === 'speed').map(m => m.params.value), ['priority']);
+  assert.equal(JSON.parse(readFileSync(link(first.sessionId), 'utf8')).options.speed, 'priority');
+});
+
+test('set on the agent but not stored: the connection is given up with the reason, so it is not used with a choice already said to have failed', async t => {
+  const { backend, spawned, link } = await setup(t);
+  const { p, sessionId, set, prompt } = await backend();
+  await set('model', modelValue(STUDIO, 'codex', 'gpt-5'));
+  await prompt('hi');
+  // A directory with something in it where the file is: the rename onto it fails.
+  rmSync(link(sessionId));
+  mkdirSync(join(link(sessionId), 'x'), { recursive: true });
+  assert.match((await set('effort', 'low')).error.message, /和别台 Agent 的连接断了：存不下对应关系/);
+  assert.notEqual((await p.exited).code, 0);
+  await spawned[0].exited;
+});
+
+test('instructions not yet sent go with the session: a command first, then a load, and the first plain prompt still carries them', async t => {
+  const { backend, received, spawned } = await setup(t, { flags: { old: ['--no-system-prompt'] } });
+  const first = await backend();
+  await first.set('model', modelValue(STUDIO, 'old', 'gpt-5'));
+  await first.prompt('/compact');
+  first.p.kill();
+  await spawned[0].exited;
+  const second = await backend({ load: first.sessionId });
+  await second.loading;
+  await second.prompt('hi');
+  await second.prompt('again');
+  const prompts = received().filter(m => m.method === 'session/prompt').map(m => m.params.prompt);
+  assert.equal(prompts.length, 3);
+  assert.ok(prompts[1][0].text.startsWith('<coda-session-instructions>\n'));
+  assert.deepEqual(prompts[1][1], { type: 'text', text: 'hi' });
+  assert.deepEqual(prompts[2], [{ type: 'text', text: 'again' }]);
+});
+
+test('the instructions count as sent only once the agent has the prompt: an in that fails leaves them pending, and after a load the first plain prompt carries them', async t => {
+  const { wire, backend, received, spawned } = await setup(t, { flags: { old: ['--no-system-prompt'] } });
+  const first = await backend();
+  await first.set('model', modelValue(STUDIO, 'old', 'gpt-5'));
+  await first.prompt('/compact');
+  wire.inFails = true;
+  assert.match((await first.prompt('hi')).error.message, /写给对方的 Agent 失败/);
+  assert.notEqual((await first.p.exited).code, 0);
+  await spawned[0].exited;
+  wire.inFails = false;
+  const second = await backend({ load: first.sessionId });
+  await second.loading;
+  await second.prompt('again');
+  // 'hi' never reached the agent.
+  const prompts = received().filter(m => m.method === 'session/prompt').map(m => m.params.prompt);
+  assert.equal(prompts.length, 2);
+  assert.ok(prompts[1][0].text.startsWith('<coda-session-instructions>\n'));
+  assert.deepEqual(prompts[1][1], { type: 'text', text: 'again' });
+});
+
+// The last thing the prompt waits on before it goes out is the handshake's last write of the record (the second save): the stop comes then.
+// Without the stop taking effect before the send, the turn would wait for that write, released only after it: the limit makes that a failure.
+test('a prompt carrying the instructions stopped just before it goes out: nothing reaches the agent, and the next plain prompt carries them', { timeout: 10_000 }, async t => {
+  const { backend, received, client } = await setup(t, { flags: { old: ['--no-system-prompt'] } });
+  const save = client.save.bind(client), gate = {}, reached = new Promise(resolve => { gate.reached = resolve; }), open = new Promise(resolve => { gate.release = resolve; });
+  let saves = 0;
+  client.save = async session => { if (++saves === 2) { gate.reached(); await open; } return save(session); };
+  const { set, prompt, cancel } = await backend();
+  await set('model', modelValue(STUDIO, 'old', 'gpt-5'));
+  const turn = prompt('hi');
+  await reached;
+  cancel();
+  assert.deepEqual((await turn).result, { stopReason: 'cancelled' });
+  gate.release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(!received().some(m => m.method === 'session/prompt'));
+  await prompt('again');
+  const [sent] = received().filter(m => m.method === 'session/prompt').map(m => m.params.prompt);
+  assert.ok(sent[0].text.startsWith('<coda-session-instructions>\n'));
+  assert.deepEqual(sent[1], { type: 'text', text: 'again' });
+});
+
+test('a set without a value is refused as invalid', async t => {
+  const { backend, received } = await setup(t);
+  const { p, sessionId, set, prompt } = await backend();
+  await set('model', modelValue(STUDIO, 'codex', 'gpt-5'));
+  assert.equal((await p.request('session/set_config_option', { sessionId, configId: 'effort' })).error.code, -32602);
+  await prompt('hi');
+  const sets = received().filter(m => m.method === 'session/set_config_option').length;
+  assert.equal((await p.request('session/set_config_option', { sessionId, configId: 'option:tier' })).error.code, -32602);
+  assert.equal(received().filter(m => m.method === 'session/set_config_option').length, sets);
 });
 
 function valid(schema, value) {

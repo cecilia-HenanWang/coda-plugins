@@ -7,15 +7,22 @@
 //   permission：请求审批，收到答复后把结果说出来；permissions：同时请求三个审批，都答复了才结束；
 //   wait：先说一句 waiting，等到 session/cancel 才以 cancelled 结束；config：报一次配置项更新；
 //   usage：回答带用量（没有 asked）；asked：用量带着 asked；exit：不回答就退出。
-import { appendFileSync } from 'node:fs';
+// 会话按 ID 记在 `--log` 旁的 peer-sessions/<ID>.json（每轮提示的最后一个文本块与各配置项的当前值），换了进程也在：session/load 找到就先重放
+// （每轮一条用户消息、一个带会话目录下路径的工具步骤），再回答；配置项是这个进程的默认，带 `--restore` 的恢复成原来设的；找不到是 -32002。
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 
 const flag = name => process.argv.includes(name), value = name => process.argv[process.argv.indexOf(name) + 1];
 const log = value('--log'), hold = flag('--hold') ? value('--hold') : null, refuse = flag('--refuse') ? value('--refuse') : null;
 const line = message => `${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`;
 const send = message => process.stdout.write(line(message));
-const sessionId = `peer-${process.pid}`;
-let cwd = null, cancel = null;
+const sessions = join(dirname(log), 'peer-sessions');
+let sessionId = `peer-${process.pid}`, cwd = null, cancel = null, said = [];
+const remember = () => {
+  mkdirSync(sessions, { recursive: true });
+  writeFileSync(join(sessions, `${sessionId}.json`), JSON.stringify({ said, values: [...options, speed].map(one => [one.id, one.currentValue]) }));
+};
 const waiting = new Map();
 let asked = 0;
 const options = [
@@ -41,6 +48,8 @@ const permission = id => new Promise(resolve => {
 
 async function prompt(id, params) {
   const text = params.prompt.filter(block => block.type === 'text').at(-1)?.text;
+  said.push(text);
+  remember();
   if (text === 'exit') process.exit(0);
   if (text === 'chunks') for (const i of [0, 1, 2]) {
     const whole = line({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `part ${i}` } } } });
@@ -73,7 +82,21 @@ function answer(id, method, params) {
   if (method === 'initialize') return { protocolVersion: 1, agentCapabilities: { loadSession: false, sessionCapabilities: flag('--no-system-prompt') ? {} : { systemPrompt: {} } } };
   if (method === 'session/new') {
     cwd = params.cwd;
+    remember();
     return { sessionId, configOptions: current(), ...(flag('--legacy-models') ? { models } : {}) };
+  }
+  if (method === 'session/load') {
+    let saved;
+    try { saved = JSON.parse(readFileSync(join(sessions, `${params.sessionId}.json`), 'utf8')); }
+    catch { return { error: { code: -32002, message: `找不到会话 ${params.sessionId}` } }; }
+    said = saved.said;
+    if (flag('--restore')) for (const [id, value] of saved.values) [...options, speed].find(one => one.id === id).currentValue = value;
+    sessionId = params.sessionId; cwd = params.cwd;
+    for (const [i, text] of said.entries()) {
+      update({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text } });
+      update({ sessionUpdate: 'tool_call', toolCallId: `old-${i}`, title: 'Read', kind: 'read', status: 'completed', locations: [{ path: `${cwd}/a.txt` }] });
+    }
+    return { configOptions: current(), ...(flag('--legacy-models') ? { models } : {}) };
   }
   if (method === 'session/set_model') { models.currentModelId = params.modelId; return {}; }
   if (method === 'session/set_config_option') {
@@ -81,6 +104,7 @@ function answer(id, method, params) {
     if (!option || (option.type === 'boolean' ? typeof params.value !== 'boolean' : !option.options.some(one => one.value === params.value)))
       return { error: { code: -32602, message: `不能设 ${params.configId}` } };
     option.currentValue = params.value;
+    remember();
     return { configOptions: current() };
   }
   return { error: { code: -32601, message: `没有 ${method}` } };
