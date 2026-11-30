@@ -1,4 +1,5 @@
 // 模块插件单测用的极简内存 `coda`：只实现被测插件模块实际用到的接口，不含 Coda 后端的任何实现。
+//   spawnAgent：起 `agents` 里给的命令（Agent ID → [程序, ...参数]），自成进程组，同 Coda 的 spawnAgent 那样结束整组；
 //   records：get / list / watch / put / delete / replace，内存里按插件的 key 写，ID 由 key 派生（../plugins/records.mjs）；
 //   handle / self.handle / settings / views.register / stream / serve：登记处理函数，经返回对象的 `call` `self` `stream` `serve` 当调用方去问；
 //   spec、status、操作的输入输出按协议定义校验（@coda-console/protocol/validate 的 pointProblem）。
@@ -7,6 +8,10 @@
 //   const host = createMockCoda({ plugin: { id: 'android', protocols }, settings, records });
 //   await activate(host.coda);
 //   await host.call({ kind, id }, 'lend', { holder });
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { statSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { readFrames, writeFrames } from '@coda-console/protocol/frames';
 import { pointProblem } from '@coda-console/protocol/validate';
@@ -50,13 +55,14 @@ function checkGroup(spec, records) {
 
 // `plugin`：被测插件的 `id`、`state` 目录、清单里的 `protocols`（校验记录与操作）；`settings`：开始时的设置；
 // `records`：别处的记录 `{ kind, id, spec, status?, owner?, location?, plugin? }`：`owner` 缺省为 `other`（别的机器的），
-// 为 TEST_OWNER 时是本机上别的插件（`plugin` 缺省 `other`）的；`protocols`：别的插件的协议定义。
-export function createMockCoda({ plugin = {}, settings = {}, records = [], protocols = [] } = {}) {
+// 为 TEST_OWNER 时是本机上别的插件（`plugin` 缺省 `other`）的；`protocols`：别的插件的协议定义；
+// `agents`：spawnAgent 认的 Agent，ID → [程序, ...参数]；`openStream`：模块的 `coda.openStream`，由测试接到别的 mock 上（缺省没有）。
+export function createMockCoda({ plugin = {}, settings = {}, records = [], protocols = [], agents = {}, openStream } = {}) {
   const id = plugin.id ?? 'test';
   const definitions = new Map([...protocols, ...(plugin.protocols ?? [])].map(definition => [definition.name, definition]));
   const handlers = registry(), selfHandlers = registry(), streams = registry(), services = registry();
   let current = structuredClone(settings), version = 0;
-  const listeners = new Set();
+  const listeners = new Set(), groups = new Set();
 
   // 记录：按种类，各为一份「持有者与 ID → 条目」；本插件写的另记 ID → key。
   const kept = new Map(), held = new Map(), watching = new Set();
@@ -148,7 +154,25 @@ export function createMockCoda({ plugin = {}, settings = {}, records = [], proto
     stream: (kind, name, fn) => streams.add(`${kind}/${name}`, fn),
     // `(request, { caller, signal }) => Response`
     serve: (service, fn) => services.add(service, fn),
+    // 同 Coda：结束是整个进程组先 SIGTERM、两秒后 SIGKILL；根退出时组里剩下的收掉。
+    async spawnAgent(agent, { cwd, signal } = {}) {
+      const argv = agents[agent];
+      if (!argv) throw fail('not_found', `没有 Agent ${agent}`);
+      if (typeof cwd !== 'string' || !isAbsolute(cwd)) throw fail('invalid_input', `cwd 须是绝对路径，不是 ${JSON.stringify(cwd)}`);
+      if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) throw fail('not_found', `没有目录 ${cwd}`);
+      const child = spawn(argv[0], argv.slice(1), { cwd, detached: true });
+      try { await once(child, 'spawn'); } catch (error) { throw fail('spawn_failed', error.message); }
+      const group = child.pid, kill = to => { try { process.kill(-group, to); } catch {} };
+      let timer;
+      const end = () => { kill('SIGTERM'); timer ??= setTimeout(() => kill('SIGKILL'), 2000); };
+      groups.add(kill);
+      child.once('exit', () => { kill('SIGKILL'); clearTimeout(timer); groups.delete(kill); });
+      const exited = new Promise(resolve => child.once('close', (code, by) => resolve({ code, signal: by })));
+      if (signal?.aborted) end(); else signal?.addEventListener('abort', end, { once: true });
+      return { pid: child.pid, stdin: child.stdin, stdout: child.stdout, stderr: child.stderr, exited, kill: end };
+    },
     frames: Object.freeze({ read: readFrames, write: writeFrames }),
+    ...(openStream ? { openStream } : {}),
     error: (code, message, options) => fail(code, message, options?.effects),
   };
 
@@ -180,12 +204,12 @@ export function createMockCoda({ plugin = {}, settings = {}, records = [], proto
       if (!found) throw fail('not_found', `插件没有登记 self ${name}`);
       return structuredClone(await found.fn(structuredClone(input), { signal: found.ended.signal }) ?? null);
     },
-    // 一个记录的流：协议定义里有这个流，方法只收 GET、POST（http 形状）；read 形状的参数取自查询串，按定义的 input 校验。
+    // 一个记录的流：协议定义里有这个流，方法只收 GET、POST（http 形状）；read、write 形状的参数取自查询串，按定义的 input 校验。
     async stream(record, name, request, { caller = { local: true } } = {}) {
       const definition = definitions.get(record?.kind)?.streams?.[name], found = streams.get(`${record?.kind}/${name}`);
       if (!definition || !found) throw fail('not_found', `插件没有登记 ${record?.kind} 的流 ${name}`);
       if (!['GET', 'POST'].includes(request.method)) throw fail('method_not_allowed', `${record.kind} 的流 ${name} 只收 GET、POST`);
-      const input = (definition.shape ?? 'read') === 'read' ? Object.fromEntries(new URL(request.url).searchParams) : {};
+      const input = definition.shape !== 'http' ? Object.fromEntries(new URL(request.url).searchParams) : {};
       check(definition.input, input, '参数');
       return ask(found, request, { record: recordFor(record), input, caller });
     },
@@ -200,6 +224,10 @@ export function createMockCoda({ plugin = {}, settings = {}, records = [], proto
       const told = [...listeners].map(async listener => listener(structuredClone(current)));
       await Promise.race([Promise.allSettled(told), new Promise(resolve => setImmediate(resolve))]);
     },
-    close() { for (const one of [handlers, selfHandlers, streams, services]) one.clear(); listeners.clear(); watching.clear(); },
+    close() {
+      for (const one of [handlers, selfHandlers, streams, services]) one.clear();
+      listeners.clear(); watching.clear();
+      for (const kill of groups) kill('SIGKILL');
+    },
   };
 }
