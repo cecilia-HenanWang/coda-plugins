@@ -90,7 +90,7 @@ export class ClaudeSession {
   // told of the main thread's cache, and of its wakeups' times, is read by.
   constructor({ sdk, env = process.env, environment = sdkEnvironment, initializationTimeoutMs = 60_000, onEnded = () => {}, now }) {
     Object.assign(this, { sdk, env, environment, initializationTimeoutMs, onEnded });
-    this.phase = 'new'; this.input = new InputStream(); this.prompts = new Map(); this.withdrawals = new Set();
+    this.phase = 'new'; this.input = new InputStream(); this.prompts = new Map(); this.withdrawals = new Map();
     // The messages sent into the prompt's turn not yet taken (steer), the prompt whose own turn ended before they were, how
     // the prompt ends once it is ending before they are taken (dropRest), and whether a native turn is going.
     this.steering = new Set(); this.held = null; this.ending = null; this.turning = false;
@@ -423,19 +423,22 @@ export class ClaudeSession {
     if (typeof sessionId !== 'string' || !sessionId) throw failure('sessionId 须为非空字符串', -32602);
     if (!Array.isArray(handlingWaitIds) || handlingWaitIds.length > 200 || handlingWaitIds.some(id => typeof id !== 'string' || !id || id.length > 200))
       throw failure('handlingWaitIds 须为至多 200 项的 waitId 数组', -32602);
+    if (new Set(handlingWaitIds).size !== handlingWaitIds.length) throw failure('handlingWaitIds 不能有重复项', -32602);
     const main = sessionId === this.sessionId;
     if (!main && !this.children.has(sessionId)) throw failure('没有这个会话', -32602);
     const execution = main ? this.executionState() : 'unknown';
-    return { execution, waits: [...new Set(handlingWaitIds)].map(waitId => this.waits.checked(waitId, main ? undefined : sessionId, execution)) };
+    return { execution, waits: handlingWaitIds.map(waitId => this.waits.checked(waitId, main ? undefined : sessionId, execution)) };
   }
   // The main loop's state: asking Coda, or in a turn here, it is not idle whatever the SDK last said; else as the SDK says it,
   // and not known before it says, or with no query to say it.
   executionState() {
     if (this.phase !== 'running' || this.rerouting) return 'unknown';
-    if (this.withdrawals.size) return 'requires_action';
+    if (this.asking) return 'requires_action';
     if (this.prompts.size || this.compacting || this.turning) return this.execution === 'requires_action' ? 'requires_action' : 'running';
     return this.execution ?? 'unknown';
   }
+  // Whether something asked of Coda in the main session waits for its answer: what a subagent asks is its session's.
+  get asking() { return [...this.withdrawals.values()].includes(this.sessionId); }
   // What is said to the session goes into what its title is made of.
   heard(content) {
     this.titleContext = ((this.titleContext ?? '') + '\n' + content + '\n').slice(-1000);
@@ -461,7 +464,9 @@ export class ClaudeSession {
   }
   elicitation(request, { signal }) {
     if (!['starting', 'running'].includes(this.phase)) return Promise.resolve({ action: 'cancel' });
-    this.begin(); this.waits.claim();
+    // It does not say whose it is (a subagent's MCP tool may ask): while a compaction Coda asked for goes, it opens no turn of
+    // Claude's own, nor takes one opened then for Claude's (receive).
+    if (!this.compacting || !this.opening) { this.begin(); this.waits.claim(); }
     return this.ask('elicitation/create', elicitationForm({ sessionId: this.sessionId, request }), signal, { action: 'cancel' });
   }
   // Asked of Coda until it answers; withdrawn (`$/cancel_request`) once the SDK no longer waits for the answer.
@@ -469,7 +474,7 @@ export class ClaudeSession {
     if (signal?.aborted) return fallback;
     const withdrawn = new AbortController(), withdraw = () => withdrawn.abort();
     signal?.addEventListener('abort', withdraw, { once: true });
-    this.withdrawals.add(withdrawn);
+    this.withdrawals.set(withdrawn, params.sessionId);
     try {
       const response = await Promise.race([this.client.request(method, params, { cancellationSignal: withdrawn.signal }),
         new Promise(resolve => withdrawn.signal.addEventListener('abort', () => resolve(null), { once: true }))]);
@@ -499,7 +504,7 @@ export class ClaudeSession {
     this.phase = 'ended'; this.input.close(); this.steering.clear(); this.held = null; this.ending = null;
     this.compacting?.answer({ compacted: false, reason: error?.message ?? 'Claude 会话已结束' }); this.compacting = null; this.aside = [];
     this.execution = null;
-    for (const withdrawn of this.withdrawals) withdrawn.abort();
+    for (const withdrawn of this.withdrawals.keys()) withdrawn.abort();
     // Each prompt says whether the native session had its input, where that is known: the one a native turn of Coda's is running
     // (or whose turn ended with messages left to take) was taken, those queued behind it never ran. With no such turn going, an
     // input may or may not have been read before the session ended: not said. A compaction Coda asked for came before any prompt
@@ -614,9 +619,9 @@ export class ClaudeSession {
       case 'task_updated': {
         if (m.patch?.is_backgrounded === true) this.waits.backgrounded(m.task_id);
         if (m.patch?.description) this.waits.renamed(m.task_id, m.patch.description);
-        return this.waits.ended(m.task_id, m.patch?.status);
+        return this.waits.ended(m.task_id, m.patch?.status, { runId: m.run_id });
       }
-      case 'task_notification': return this.waits.ended(m.task_id, m.status, { outputFile: m.output_file });
+      case 'task_notification': return this.waits.ended(m.task_id, m.status, { outputFile: m.output_file, runId: m.run_id });
       case 'background_tasks_changed': if (Array.isArray(m.tasks)) this.waits.snapshot(m.tasks);
     }
   }
@@ -645,11 +650,11 @@ export class ClaudeSession {
     for (const m of aside) this.receive(m);
   }
   // The native loop idle, which the SDK says once it has wholly exited: what ended since the last turn is not to wake Claude.
-  // With no turn of Coda's, no compaction and nothing asked going, no native turn goes, one opened included, and nothing of
-  // the main session is handled any more (waits.idle).
+  // With no turn of Coda's, no compaction and nothing asked in the main session going (a subagent's asking is its own), no
+  // native turn goes, one opened included, and nothing is handled any more (waits.idle).
   idle() {
     this.waits.settled();
-    if (this.prompts.size || this.compacting || this.withdrawals.size) return;
+    if (this.prompts.size || this.compacting || this.asking) return;
     this.opening = null; this.turning = false;
     this.waits.idle();
   }
@@ -819,7 +824,7 @@ export class ClaudeSession {
   async close() {
     if (this.phase === 'ended' || this.phase === 'closing') return this.pump;
     this.phase = 'closing'; this.input.close();
-    for (const withdrawn of this.withdrawals) withdrawn.abort();
+    for (const withdrawn of this.withdrawals.keys()) withdrawn.abort();
     try { this.query?.close(); } catch {}
     if (this.pump) await this.pump; else this.phase = 'ended';
     this.dropMcpConfig();

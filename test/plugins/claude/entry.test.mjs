@@ -1729,14 +1729,15 @@ test('as the native loop goes idle, what the main session still handles leaves i
   assert.deepEqual(wait(c, 'bg-run').map(w => w.state), ['waiting']);
   assert.deepEqual(wait(c, 'sub-run').map(w => w.state), ['waiting']);
   assert.equal(c.session.waits.handling, false);
-  assert.deepEqual([...c.session.waits.exited], ['turn-1', 'bg-live']);
+  // Kept by session (the main session's: none) and wait.
+  assert.deepEqual([...c.session.waits.exited], ['\nturn-1', '\nbg-live']);
   assert.equal(c.session.execution, 'idle');
   // That a task not known left the list says nothing of how it went; its end, told later, does.
   await c.emit(system('background_tasks_changed', { tasks: [{ task_id: 'bg-run', task_type: 'local_bash', description: '一直在跑' }] }));
   assert.deepEqual(wait(c, 'bg-live').map(w => w.state), ['waiting', 'handling']);
   await c.emit(system('task_notification', { task_id: 'bg-live', status: 'failed' }));
   assert.deepEqual(wait(c, 'bg-live').map(w => w.state), ['waiting', 'handling', 'failed']);
-  assert.deepEqual([...c.session.waits.exited], ['turn-1']);
+  assert.deepEqual([...c.session.waits.exited], ['\nturn-1']);
   assert.deepEqual(wait(c, 'bg-run').map(w => w.state), ['waiting']);
   // No turn is left going: the session compacts, and takes a prompt.
   assert.deepEqual((await c.ask()).result, { compacted: true, before: 180000, after: 9000 });
@@ -2151,8 +2152,11 @@ test('_coda/session/state says the main loop running, asking, idle, or not known
   });
   await t.test('refused: a session not its own, or what is not a check', async t => {
     const c = await setup(t); await c.open();
+    // A wait asked twice in one check is not one (uniqueItems).
+    const twice = { sessionId: c.sessionId, handlingWaitIds: ['nope', 'bg-1', 'nope'] };
+    assert.notEqual(agentMessageProblem('_coda/session/state', twice), null);
     for (const params of [{ sessionId: 'other' }, {}, { sessionId: '' }, { sessionId: c.sessionId, handlingWaitIds: 'bg-1' },
-      { sessionId: c.sessionId, handlingWaitIds: [1] }, { sessionId: c.sessionId, handlingWaitIds: Array.from({ length: 201 }, (_, i) => `w-${i}`) }])
+      { sessionId: c.sessionId, handlingWaitIds: [1] }, { sessionId: c.sessionId, handlingWaitIds: Array.from({ length: 201 }, (_, i) => `w-${i}`) }, twice])
       assert.equal((await c.request('_coda/session/state', params)).error.code, -32602, JSON.stringify(params).slice(0, 80));
   });
 });
@@ -2174,9 +2178,6 @@ test('_coda/session/state checks each wait asked in the session asked: as it sta
   // A subagent's session: its own waits, never the main session's; its loop's state the SDK does not say.
   assert.deepEqual(await checked(c, { sessionId: 'agent-call', handlingWaitIds: ['child-bg', 'bg-run', 'cron-r'] }), { execution: 'unknown', waits: [
     { waitId: 'child-bg', state: 'waiting' }, { waitId: 'bg-run', state: 'unknown' }, { waitId: 'cron-r', state: 'unknown' }] });
-  // Asked twice in one check, answered once.
-  assert.deepEqual((await c.request('_coda/session/state', { sessionId: c.sessionId, handlingWaitIds: ['nope', 'bg-run', 'nope'] })).result.waits,
-    [{ waitId: 'nope', state: 'unknown' }, { waitId: 'bg-run', state: 'waiting' }]);
   // A turn of Claude's own handles it: handled while the loop goes, asking included.
   c.query.init();
   await c.emit({ type: 'user', message: { role: 'user', content: '<task-notification>' }, origin: { kind: 'task-notification', runId: 'run-live' } });
@@ -2209,6 +2210,9 @@ test('a turn of Claude\'s own stopped once the loop is idle is not interrupted: 
         system('task_started', { task_id: id, task_type: 'local_bash', description: id, is_backgrounded: true }), system('task_notification', { task_id: id, status })])) },
     { name: 'a recurring wakeup', origin: notice, waits: { 'cron-r': 'waiting' },
       prepare: c => c.query.stop([{ id: 'cron-r', schedule: '* * * * *', recurring: true, prompt: '每分钟看看' }]) },
+    // Nothing says it ran through: no result came.
+    { name: 'a wakeup that does not recur', origin: notice, waits: { 'cron-once': 'ended_unknown' },
+      prepare: c => c.query.stop([{ id: 'cron-once', schedule: '0 9 1 1 *', recurring: false, prompt: '只看一次' }]) },
     { name: 'a task whose end is not known', origin: { ...notice, runId: 'run-live' }, waits: { 'bg-live': 'ended_unknown' },
       prepare: c => c.emit(system('task_started', { task_id: 'bg-live', run_id: 'run-live', task_type: 'local_bash', description: '结果不明', is_backgrounded: true })) },
     { name: 'a turn of no known cause', origin: notice, waits: { 'turn-1': 'ended_unknown' }, prepare: async () => {},
@@ -2319,4 +2323,131 @@ test('a subagent\'s subagent that ended and was continued before its session was
   assert.deepEqual(await checked(c, { sessionId: 'agent-call', handlingWaitIds: ['agent-2', 'agent-2#2'] }), { execution: 'unknown', waits: [
     { waitId: 'agent-2', state: 'done' }, { waitId: 'agent-2#2', state: 'waiting' }] });
   assert.deepEqual(await checked(c, { handlingWaitIds: ['agent-2'] }), { execution: 'idle', waits: [{ waitId: 'agent-2', state: 'unknown' }] });
+});
+
+test('a task that left the list of background tasks is not known to have ended any way: handled, its turn missing its result, it leaves as ended_unknown', async t => {
+  await t.test('left before a turn of Claude\'s own took it up', async t => {
+    const c = await setup(t); await c.open();
+    await c.prompt('hello');
+    await c.emit(system('task_started', { task_id: 'bg-gone', run_id: 'run-gone', task_type: 'local_bash', description: '消失的', is_backgrounded: true }),
+      system('background_tasks_changed', { tasks: [] }));
+    c.query.init();
+    await c.emit({ type: 'user', message: { role: 'user', content: '<task-notification>' }, origin: { kind: 'task-notification', runId: 'run-gone' } });
+    assert.deepEqual(await checked(c, { handlingWaitIds: ['bg-gone'] }), { execution: 'running', waits: [{ waitId: 'bg-gone', state: 'handling' }] });
+    await c.emit(system('session_state_changed', { state: 'idle' }));
+    assert.deepEqual(wait(c, 'bg-gone').map(w => w.state), ['waiting', 'handling']);
+    assert.equal(c.session.waits.handling, false);
+    assert.deepEqual(await checked(c, { handlingWaitIds: ['bg-gone'] }), { execution: 'idle', waits: [{ waitId: 'bg-gone', state: 'ended_unknown' }] });
+    // Its end told later says how.
+    await c.emit(system('task_notification', { task_id: 'bg-gone', status: 'completed' }));
+    assert.deepEqual(wait(c, 'bg-gone').map(w => w.state), ['waiting', 'handling', 'done']);
+    assert.deepEqual(await checked(c, { handlingWaitIds: ['bg-gone'] }), { execution: 'idle', waits: [{ waitId: 'bg-gone', state: 'done' }] });
+  });
+  // A subagent handled that left the list, continued: its earlier run is told nothing, and checks as not known.
+  for (const idleFirst of [true, false]) await t.test(idleFirst ? 'a subagent continued once the loop is idle' : 'a subagent continued in the turn that handles it', async t => {
+    const c = await setup(t); await c.open();
+    await c.prompt('hello');
+    await c.emit(system('task_started', { task_id: 'agent-1', run_id: 'run-a', tool_use_id: 'agent-call', task_type: 'local_agent', description: '查', is_backgrounded: true }));
+    c.query.init();
+    await c.emit({ type: 'user', message: { role: 'user', content: '<task-notification>' }, origin: { kind: 'task-notification', runId: 'run-a' } },
+      system('background_tasks_changed', { tasks: [] }), ...idleFirst ? [system('session_state_changed', { state: 'idle' })] : []);
+    await c.emit(system('task_started', { task_id: 'agent-1', run_id: 'run-b', tool_use_id: 'send-call', task_type: 'local_agent', description: '再查' }));
+    if (!idleFirst) await c.emit(system('session_state_changed', { state: 'idle' }));
+    assert.deepEqual(wait(c, 'agent-1').map(w => w.state), ['waiting', 'handling'], 'never told done');
+    assert.deepEqual(wait(c, 'agent-1#2').map(w => w.state), ['waiting']);
+    assert.equal(c.session.waits.handling, false);
+    assert.deepEqual(await checked(c, { handlingWaitIds: ['agent-1', 'agent-1#2'] }), { execution: 'idle', waits: [
+      { waitId: 'agent-1', state: 'ended_unknown' }, { waitId: 'agent-1#2', state: 'waiting' }] });
+  });
+});
+
+test('what a turn of Claude\'s own took up in a subagent\'s session leaves it as the loop goes idle, in that session; what still goes there is not touched', async t => {
+  const c = await compactable(t);
+  await c.prompt('hello');
+  await c.emit(system('task_started', { task_id: 'agent-1', tool_use_id: 'agent-call', task_type: 'local_agent', description: '子 Agent', is_backgrounded: true }),
+    ...[['child-ok', 'run-ok'], ['child-gone', 'run-gone'], ['child-run', 'run-run']].map(([id, run]) => system('task_started',
+      { task_id: id, run_id: run, tool_use_id: `${id}-call`, task_type: 'local_bash', description: id, is_backgrounded: true, parent_task_id: 'agent-1' })),
+    system('task_notification', { task_id: 'child-ok', status: 'completed' }));
+  // A turn taking up what ended, one taking up what is not known to have, each missing its result.
+  for (const origin of [{ kind: 'task-notification' }, { kind: 'task-notification', runId: 'run-gone' }]) {
+    c.query.init();
+    await c.emit({ type: 'user', message: { role: 'user', content: '<task-notification>' }, origin });
+    assert.equal(c.session.waits.handling, true);
+    await c.emit(system('session_state_changed', { state: 'idle' }));
+    assert.equal(c.session.waits.handling, false);
+  }
+  const told = id => c.waits().filter(w => w.waitId === id).map(w => [w.sessionId, w.state]);
+  assert.deepEqual(told('child-ok'), [['agent-call', 'waiting'], ['agent-call', 'handling'], ['agent-call', 'done']]);
+  assert.deepEqual(told('child-gone'), [['agent-call', 'waiting'], ['agent-call', 'handling']]);
+  assert.deepEqual(told('child-run'), [['agent-call', 'waiting']]);
+  assert.deepEqual(await checked(c, { sessionId: 'agent-call', handlingWaitIds: ['child-ok', 'child-gone', 'child-run'] }), { execution: 'unknown', waits: [
+    { waitId: 'child-ok', state: 'done' }, { waitId: 'child-gone', state: 'ended_unknown' }, { waitId: 'child-run', state: 'waiting' }] });
+  assert.deepEqual(await checked(c, { handlingWaitIds: ['child-gone'] }), { execution: 'idle', waits: [{ waitId: 'child-gone', state: 'unknown' }] });
+  assert.deepEqual((await c.ask()).result, { compacted: true, before: 180000, after: 9000 });
+});
+
+test('what a subagent asks is its session\'s: the main session idle meanwhile is not asking, and its turn leaves as the loop goes idle', async t => {
+  const c = await setup(t); await c.open();
+  await c.prompt('hello');
+  await c.emit(system('task_started', { task_id: 'agent-1', tool_use_id: 'agent-call', task_type: 'local_agent', description: '子 Agent', is_backgrounded: true }));
+  const asking = c.query.options.canUseTool('Bash', { command: 'ls' }, { signal: new AbortController().signal, toolUseID: 'child-bash', agentID: 'agent-1', suggestions: [] });
+  const request = await c.asked('session/request_permission');
+  assert.equal(request.params.sessionId, 'agent-call');
+  assert.equal((await checked(c)).execution, 'idle');
+  // A turn of Claude's own that says something and misses its result, while the subagent still asks.
+  c.query.init();
+  await c.emit({ type: 'assistant', message: { id: 'own', content: [{ type: 'text', text: '自己继续' }] } });
+  assert.deepEqual(await checked(c, { handlingWaitIds: ['turn-1'] }), { execution: 'running', waits: [{ waitId: 'turn-1', state: 'handling' }] });
+  await c.emit(system('session_state_changed', { state: 'idle' }));
+  assert.equal(c.session.waits.handling, false);
+  assert.deepEqual(await checked(c, { handlingWaitIds: ['turn-1'] }), { execution: 'idle', waits: [{ waitId: 'turn-1', state: 'ended_unknown' }] });
+  c.answer(request.id, { outcome: { outcome: 'selected', optionId: 'allow-once' } });
+  assert.equal((await asking).behavior, 'allow');
+});
+
+test('an MCP server\'s request while a compaction Coda asked for goes is asked of Coda, but takes the turn opened then for none of Claude\'s own', async t => {
+  const c = await compactable(t);
+  await c.prompt('hello');
+  await c.emit(system('task_started', { task_id: 'bg-done', run_id: 'run-done', task_type: 'local_bash', description: '后台', is_backgrounded: true }),
+    system('task_notification', { task_id: 'bg-done', status: 'completed' }));
+  const { asked, id } = await manualCompaction(c);
+  const messages = limited(id);
+  await c.emit(...messages.slice(0, -2));
+  // It says not whose it is: a subagent's MCP tool may ask.
+  const answered = c.query.options.onElicitation({ mode: 'form', message: '填写数字', requestedSchema: { type: 'object', properties: { n: { type: 'integer' } } } },
+    { signal: new AbortController().signal });
+  const request = await c.asked('elicitation/create');
+  assert.equal(request.params.sessionId, c.sessionId);
+  assert.ok(!c.waits().some(w => w.state === 'handling'), 'nothing taken up');
+  c.answer(request.id, { action: 'accept', content: { n: 1 } });
+  assert.deepEqual(await answered, { action: 'accept', content: { n: 1 } });
+  await c.emit(...messages.slice(-2));
+  assert.deepEqual((await asked).result, { compacted: false, reason: WEEKLY });
+  assert.deepEqual(wait(c, 'bg-done').map(w => w.state), ['waiting', 'done'], 'let go as the session idles, never handled');
+  assert.ok(!c.waits().some(w => w.waitId.startsWith('turn-')), 'no turn of no cause');
+  assert.deepEqual(c.said(), ['hello']);
+});
+
+test('the end of a subagent\'s earlier run told after it was continued is that run\'s, by its run id: the run that goes on is untouched', async t => {
+  const c = await setup(t); await c.open();
+  await c.prompt('hello');
+  await c.emit(system('task_started', { task_id: 'agent-1', run_id: 'run-a', tool_use_id: 'agent-call', task_type: 'local_agent', description: '查', is_backgrounded: true }));
+  c.query.init();
+  await c.emit({ type: 'user', message: { role: 'user', content: '<task-notification>' }, origin: { kind: 'task-notification', runId: 'run-a' } },
+    system('background_tasks_changed', { tasks: [] }), system('session_state_changed', { state: 'idle' }));
+  await c.emit(system('task_started', { task_id: 'agent-1', run_id: 'run-b', tool_use_id: 'send-call', task_type: 'local_agent', description: '再查' }));
+  assert.deepEqual(await checked(c, { handlingWaitIds: ['agent-1', 'agent-1#2'] }), { execution: 'idle', waits: [
+    { waitId: 'agent-1', state: 'ended_unknown' }, { waitId: 'agent-1#2', state: 'waiting' }] });
+  await c.emit(system('task_notification', { task_id: 'agent-1', run_id: 'run-a', status: 'failed', output_file: '', summary: '' }));
+  assert.deepEqual(wait(c, 'agent-1').map(w => w.state), ['waiting', 'handling', 'failed']);
+  assert.deepEqual(wait(c, 'agent-1#2').map(w => w.state), ['waiting']);
+  assert.deepEqual(await checked(c, { handlingWaitIds: ['agent-1', 'agent-1#2'] }), { execution: 'idle', waits: [
+    { waitId: 'agent-1', state: 'failed' }, { waitId: 'agent-1#2', state: 'waiting' }] });
+  // An end of a run not the one going, told again or late, is not the one going's.
+  await c.emit(system('task_updated', { task_id: 'agent-1', run_id: 'run-a', patch: { status: 'completed' } }));
+  assert.deepEqual(wait(c, 'agent-1#2').map(w => w.state), ['waiting']);
+  assert.equal(wait(c, 'agent-1').at(-1).state, 'failed');
+  // One that names no run is the run going's, told as the loop is idle.
+  await c.emit(system('task_notification', { task_id: 'agent-1', status: 'completed', output_file: '', summary: '' }), system('session_state_changed', { state: 'idle' }));
+  assert.deepEqual(wait(c, 'agent-1#2').map(w => w.state), ['waiting', 'done']);
 });

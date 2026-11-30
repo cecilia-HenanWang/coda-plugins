@@ -13,6 +13,8 @@ const EXITED_LIMIT = 200;
 // How many waits no longer held otherwise are kept with the end told of them (kept).
 const KEPT_LIMIT = 512;
 const cut = (value, limit) => typeof value === 'string' && value ? value.slice(0, limit) : undefined;
+// A wait by its session (undefined: the main session's) and its id.
+const keyOf = (sessionId, waitId) => `${sessionId ?? ''}\n${waitId}`;
 
 export class ClaudeWaits {
   // `say`: a wait's report, and its session when that is a subagent's; `going`: whether a turn goes; `registered`: a subagent's
@@ -20,9 +22,11 @@ export class ClaudeWaits {
   constructor({ say, going = () => false, registered = () => {}, now = Date.now }) {
     this.say = say; this.going = going; this.registered = registered; this.now = now;
     this.tasks = new Map(); this.crons = new Map(); this.own = new Set(); this.turns = 0;
-    // What left the main session's foreground as the native loop went idle with its outcome not known (`ended_unknown`), by
-    // wait (idle); a task whose end is told later is not any more (ended).
+    // What left the foreground as the native loop went idle with its outcome not known (`ended_unknown`), by session and wait
+    // (idle); a task whose end is told later is not any more (ended).
     this.exited = new Set();
+    // A subagent's earlier run that left that way before it was continued, by task and run: its end told later is its own (ended).
+    this.earlier = new Map();
     // How the waits that nothing else holds any more ended, as told (a turn's own, a subagent's earlier run), by session and wait.
     this.kept = new Map();
     // Commands in the foreground, by task id: each is its own tool call, which the turn (or the subagent) blocks on.
@@ -66,8 +70,17 @@ export class ClaudeWaits {
       }
       // Only a start of another run under another call brings a subagent that ended back; snapshots and repeats cannot.
       if (!start || sameRun || known.kind !== 'subagent' || (open(known.state) && known.final === undefined) || !native.tool_use_id || native.tool_use_id === known.toolUseId) return;
-      // Its last run ends before the next begins; one the turn going handles leaves it to a wait of the turn's own.
+      // Its last run ends before the next begins; one the turn going handles leaves it to a wait of the turn's own. One handled
+      // that only left the list, or left the foreground so, is not known to have ended any way (`ended_unknown`): told nothing.
       if (known.state === 'handling' && this.own.size === 0) this.hold();
+      if (known.state === 'handling' && known.inferred) { known.state = 'ended_unknown'; this.exit(known); }
+      if (known.state === 'ended_unknown') {
+        known.final = undefined;
+        if (known.runId && !known.held) {
+          this.earlier.set(`${known.taskId}\n${known.runId}`, { waitId: known.waitId, sessionId: known.sessionId });
+          if (this.earlier.size > EXITED_LIMIT) this.earlier.delete(this.earlier.keys().next().value);
+        }
+      }
       if (known.final !== undefined) { this.report(known, known.final); known.final = undefined; }
       if (known.state !== 'ended_unknown') this.keep(known);
       known.run++; Object.assign(known, { waitId: `${known.taskId}#${known.run}`, toolUseId: native.tool_use_id, runId: native.run_id });
@@ -118,14 +131,24 @@ export class ClaudeWaits {
   }
   // A task's end (`status` as the SDK says it; `ended` when it left the list without one): told now while a turn goes, which
   // takes in its result; otherwise once a turn has taken it up.
-  ended(taskId, status, { outputFile } = {}) {
+  ended(taskId, status, { outputFile, runId } = {}) {
     this.foreground.delete(taskId);
     const task = this.tasks.get(taskId), final = FINAL[status];
     if (!task || !final) return;
+    // The end of a run other than the one known now is never that one's: an earlier run's that left with its outcome not known
+    // ends as told, in its session.
+    if (runId && task.runId && runId !== task.runId) {
+      const earlier = this.earlier.get(`${taskId}\n${runId}`);
+      if (!earlier) return;
+      this.earlier.delete(`${taskId}\n${runId}`); this.exited.delete(keyOf(earlier.sessionId, earlier.waitId));
+      this.report(earlier, final, { outputFile: cut(outputFile, 4096) });
+      this.keep(earlier);
+      return;
+    }
     // One that left the foreground with its outcome not known ends as it is told later; that it left the list says nothing.
     if (task.state === 'ended_unknown') {
       if (status !== 'ended') {
-        this.exited.delete(task.waitId); Object.assign(task, { final: undefined, inferred: false });
+        this.exited.delete(keyOf(task.sessionId, task.waitId)); Object.assign(task, { final: undefined, inferred: false });
         this.report(task, final, { outputFile: cut(outputFile, 4096) });
       }
       return;
@@ -135,8 +158,8 @@ export class ClaudeWaits {
     const fields = { outputFile: cut(outputFile, 4096) };
     // A subagent whose session is not yet known ends once it is (`started`), or as the turn or the session settles.
     if (task.state === 'handling' || !this.going() || (task.kind === 'subagent' && !task.toolUseId)) {
-      // One handled that left the list of background tasks may have ended either way (`inferred`).
-      Object.assign(task, { final, endedAt: this.now(), inferred: status === 'ended' && task.state === 'handling' });
+      // One that left the list of background tasks may have ended either way (`inferred`): only its end told says how.
+      Object.assign(task, { final, endedAt: this.now(), inferred: status === 'ended' });
       if (fields.outputFile) this.report(task, task.state, fields);
     } else this.report(task, final, fields);
   }
@@ -216,46 +239,53 @@ export class ClaudeWaits {
     cron.at = nextRun(cron.schedule, this.now());
     this.report(cron, 'waiting', { at: cron.at === null ? undefined : new Date(cron.at).toISOString() });
   }
-  // The native loop has wholly exited (idle) with no turn of Coda's going: nothing of the main session is handled any more,
-  // whatever turn missed its end. A task whose end was told says how (one that only left the list does not), a wakeup ends or waits for its next time; what is left has
-  // left the foreground with its outcome not known, which no report says (`ended_unknown`): kept as that, told nothing
-  // (`exited`). What a subagent's session handles is that session's.
+  // The native loop has wholly exited (idle) with no turn of Coda's going: nothing is handled any more, whatever turn missed its
+  // end, in the session each is of. A task whose end was told says how (one that only left the list does not), a wakeup that
+  // recurs waits for its next time and one that ended says so; what is left has left the foreground with its outcome not
+  // known, which no report says (`ended_unknown`): kept as that, told nothing (`exited`).
   idle() {
     this.unclaimed = false;
     const left = [...this.own];
     this.own.clear();
     for (const task of this.tasks.values()) {
-      if (task.state !== 'handling' || task.parentTaskId) continue;
+      if (task.state !== 'handling') continue;
       if (task.final === undefined || task.inferred) { task.state = 'ended_unknown'; left.push(task); } else { this.report(task, task.final); task.final = undefined; }
     }
-    for (const cron of this.crons.values()) if (cron.state === 'handling') this.rearm(cron);
-    for (const { waitId } of left) {
-      this.exited.add(waitId);
-      if (this.exited.size > EXITED_LIMIT) this.exited.delete(this.exited.values().next().value);
+    for (const cron of this.crons.values()) {
+      if (cron.state !== 'handling') continue;
+      if (cron.final === undefined && !cron.recurring) { cron.state = 'ended_unknown'; left.push(cron); } else this.rearm(cron);
     }
+    for (const wait of left) this.exit(wait);
+  }
+  // A wait left with its outcome not known, in its session; one whose session is not yet told is checked once it is, as it stands.
+  exit(wait) {
+    if (wait.held) return;
+    this.exited.add(keyOf(wait.sessionId, wait.waitId));
+    if (this.exited.size > EXITED_LIMIT) this.exited.delete(this.exited.values().next().value);
   }
   // How a wait of `sessionId` (undefined: the main session's) stands, as Coda checks it (docs/agent-protocol.md「会话状态对账」),
   // nothing changed: one handled is still handled while the main loop goes, has left as idle would end it once that is idle, and
   // is not known otherwise. One not of that session is not known.
   checked(waitId, sessionId, execution) {
     const main = sessionId === undefined;
-    if (main && this.exited.has(waitId)) return { waitId, state: 'ended_unknown' };
+    if (this.exited.has(keyOf(sessionId, waitId))) return { waitId, state: 'ended_unknown' };
     const cron = main ? [...this.crons.values()].find(cron => cron.waitId === waitId) : undefined;
     const wait = cron ?? [...this.tasks.values()].find(task => task.waitId === waitId && !task.held && task.sessionId === sessionId)
       ?? (main ? [...this.own].find(own => own.waitId === waitId) : undefined);
-    if (!wait) return { waitId, ...this.kept.get(`${sessionId ?? ''}\n${waitId}`) ?? { state: 'unknown' } };
+    if (!wait) return { waitId, ...this.kept.get(keyOf(sessionId, waitId)) ?? { state: 'unknown' } };
     const waiting = at => ({ waitId, state: 'waiting', ...(typeof at === 'number' ? { at: new Date(at).toISOString() } : {}) });
     if (wait.state === 'waiting') return waiting(cron?.at);
     if (wait.state !== 'handling') return { waitId, state: wait.state };
     if (execution === 'running' || execution === 'requires_action') return { waitId, state: 'handling' };
     if (execution !== 'idle' || !main) return { waitId, state: 'unknown' };
-    if (cron) return cron.final === undefined && cron.recurring ? waiting(nextRun(cron.schedule, this.now())) : { waitId, state: 'done' };
+    // A wakeup handled ends as it is told to; one that recurs waits again, any other is not known to have run through.
+    if (cron) return cron.final !== undefined ? { waitId, state: cron.final } : cron.recurring ? waiting(nextRun(cron.schedule, this.now())) : { waitId, state: 'ended_unknown' };
     return { waitId, state: wait.inferred ? 'ended_unknown' : wait.final ?? 'ended_unknown' };
   }
   // A wait that ended as told, once nothing else holds it: kept for Coda's check (checked), the oldest let go past the limit.
   keep(wait, detail) {
     if (wait.held) return;
-    const key = `${wait.sessionId ?? ''}\n${wait.waitId}`;
+    const key = keyOf(wait.sessionId, wait.waitId);
     this.kept.delete(key);
     this.kept.set(key, { state: wait.state, ...(detail ? { detail } : {}) });
     if (this.kept.size > KEPT_LIMIT) this.kept.delete(this.kept.keys().next().value);
