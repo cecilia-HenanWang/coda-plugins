@@ -1,6 +1,6 @@
 // 假的真 Agent：按 ACP 回答，收到的每一行先记进 `--log` 的文件（一行一条 JSON）再处理。
 //   --no-system-prompt：不声明在 session/new 里收会话指令；--legacy-models：只报旧式的 `models`，没有模型配置项；
-//   --hold <方法>：这个方法一直不回答；--refuse <方法>：这个方法回错误。
+//   --hold <方法>：这个方法一直不回答；--refuse <方法>：这个方法回错误；--fast：开关 fast 原本是开着的。
 // 配置项里的 speed 像 Codex 的速度档位：只在模型 gpt-5、constructor 上才有（没标默认，原值 default，`--speed` 给别的原值）。
 // session/prompt 按最后一个文本块做事：
 //   chunks：分三条回复，每条分两次写；tools：报一个工具步骤（位置、改动对比、原始输入输出都带会话目录下的路径）与它的更新；
@@ -30,7 +30,7 @@ const options = [
     options: [{ value: 'gpt-5', name: 'GPT-5' }, { value: 'gpt-5-mini', name: 'Mini' }, { value: 'k2', name: 'K2' }, { value: 'constructor', name: 'Ctor' }] },
   { id: 'reasoning', name: 'Reasoning', category: 'thought_level', type: 'select', currentValue: 'medium',
     options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }] },
-  { id: 'fast', name: 'Fast', type: 'boolean', currentValue: false },
+  { id: 'fast', name: 'Fast', type: 'boolean', currentValue: flag('--fast') },
   { id: 'tier', name: 'Tier', type: 'select', currentValue: 'std',
     options: [{ value: 'std', name: 'Std', _meta: { coda: { default: true } } }, { value: 'a', name: 'A' }] },
 ];

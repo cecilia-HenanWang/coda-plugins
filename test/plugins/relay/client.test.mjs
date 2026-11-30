@@ -15,7 +15,7 @@ import { pluginDir } from '../plugin.mjs';
 import { activate, deactivate } from '../../../plugins/relay/main.mjs';
 import { HOST } from '../../../plugins/relay/lib/host.mjs';
 import { AGENT, MACHINE, modelValue, parseModel } from '../../../plugins/relay/lib/catalog.mjs';
-import { ADDRESS, RelayClient } from '../../../plugins/relay/lib/client.mjs';
+import { ADDRESS, LINKS, RelayClient } from '../../../plugins/relay/lib/client.mjs';
 
 const manifest = JSON.parse(readFileSync(join(pluginDir('relay'), 'package.json'), 'utf8'));
 const [agentEntry] = manifest.contributes.agents;
@@ -47,6 +47,8 @@ const RECORDS = [
   agent(AIR, 'grok', 'Grok', [], ''),
 ];
 const own = { value: '', name: 'Agent 默认', _meta: { coda: { default: true } } };
+// 开关型列成「Agent 默认」、开、关。
+const toggle = { type: 'select', options: [own, { value: 'on', name: '开' }, { value: 'off', name: '关' }] };
 
 const tracked = new Set();
 async function setup(t, { records = RECORDS, state = mkdtempSync(join(tmpdir(), 'relay-client-')) } = {}) {
@@ -211,7 +213,7 @@ test('a probe: session/new marked as one answers the same; each model switched t
     'gpt-5': [
       { id: 'effort', name: '推理强度', category: 'thought_level', type: 'select', currentValue: '',
         options: [own, { value: 'low', name: 'low' }, { value: 'high', name: 'High' }] },
-      { id: 'option:fast', name: 'Fast', type: 'boolean', currentValue: false }],
+      { id: 'option:fast', name: 'Fast', ...toggle, currentValue: '' }],
     [SLASHED]: [{ id: 'option:tier', name: 'tier', type: 'select', currentValue: '', options: [own, { value: 'a', name: 'a' }, { value: 'b', name: 'B' }] }],
   });
   // Coda puts an effort back to the agent's own default (its placeholder) after a probe sets a model: taken.
@@ -236,17 +238,20 @@ test('a session keeps the model, effort and options set; a new model starts from
   assert.equal(byId((await set('option:tier', 'b')).result, 'option:tier').currentValue, 'b');
   assert.equal((await set('option:tier', 'c')).error.code, -32602);
   // Not an option of this model.
-  assert.equal((await set('option:fast', true)).error.code, -32602);
+  assert.equal((await set('option:fast', 'on')).error.code, -32602);
 
   let options = (await set('model', gpt)).result;
   assert.equal(byId(options, 'effort').currentValue, '');
-  assert.equal(byId(options, 'option:fast').currentValue, false);
+  // A switch not chosen is the agent's own, told apart from off.
+  assert.equal(byId(options, 'option:fast').currentValue, '');
   assert.equal(byId((await set('effort', 'high')).result, 'effort').currentValue, 'high');
-  options = (await set('option:fast', true)).result;
+  options = (await set('option:fast', 'on')).result;
   assert.equal(byId(options, 'model').currentValue, gpt);
   assert.equal(byId(options, 'effort').currentValue, 'high');
-  assert.equal(byId(options, 'option:fast').currentValue, true);
-  assert.equal((await set('option:fast', 'yes')).error.code, -32602);
+  assert.equal(byId(options, 'option:fast').currentValue, 'on');
+  assert.equal(byId((await set('option:fast', 'off')).result, 'option:fast').currentValue, 'off');
+  assert.equal(byId((await set('option:fast', '')).result, 'option:fast').currentValue, '');
+  for (const value of ['yes', true]) assert.equal((await set('option:fast', value)).error.code, -32602);
   assert.equal((await set('model', modelValue(MINI, 'claude', 'opus'))).error.code, -32602);
   assert.equal((await p.request('session/set_config_option', { sessionId: 'nope', configId: 'model', value: gpt })).error.code, -32002);
 });
@@ -301,12 +306,12 @@ test('the agent\'s own default never clashes with a real value, nor an ordinary 
   let options = await set('option:model', 'x');
   assert.equal(byId(options, 'option:model').currentValue, 'x');
   assert.equal(byId(options, 'model').currentValue, modelValue(STUDIO, 'codex', 'gpt-5'));
-  options = await set('option:effort', true);
-  assert.equal(byId(options, 'option:effort').currentValue, true);
+  options = await set('option:effort', 'on');
+  assert.equal(byId(options, 'option:effort').currentValue, 'on');
   assert.equal(byId(options, 'effort').currentValue, '');
   options = await set('effort', 'high');
   assert.equal(byId(options, 'effort').currentValue, 'high');
-  assert.equal(byId(options, 'option:effort').currentValue, true);
+  assert.equal(byId(options, 'option:effort').currentValue, 'on');
 });
 
 test('what a session keeps for the next step names the other side\'s own option IDs and values', async t => {
@@ -315,11 +320,11 @@ test('what a session keeps for the next step names the other side\'s own option 
   const client = new RelayClient(coda.coda), link = { init: null, sessions: new Map() };
   const { sessionId } = await client.open(link, { cwd: state, mcpServers: [] });
   const session = link.sessions.get(sessionId);
-  for (const [configId, value] of [['option:service-tier', 'default'], ['option:model', 'x'], ['option:effort', false], ['effort', 'low']])
+  for (const [configId, value] of [['option:service-tier', 'default'], ['option:model', 'x'], ['option:effort', 'off'], ['effort', 'low']])
     client.set(session, { sessionId, configId, value });
-  assert.deepEqual(session.chosen, { effort: 'low', options: { 'service-tier': 'default', model: 'x', effort: false } });
+  assert.deepEqual({ ...session.chosen, options: { ...session.chosen.options } }, { effort: 'low', options: { 'service-tier': 'default', model: 'x', effort: false } });
   client.set(session, { sessionId, configId: 'option:service-tier', value: '' });
-  assert.deepEqual(session.chosen.options, { model: 'x', effort: false });
+  assert.deepEqual({ ...session.chosen.options }, { model: 'x', effort: false });
 });
 
 test('an ordinary option whose ID with the prefix is over Coda\'s 100 characters is not listed; the rest are', async t => {
@@ -330,7 +335,77 @@ test('an ordinary option whose ID with the prefix is over Coda\'s 100 characters
   const { result } = await p.request('session/new', { cwd: state, mcpServers: [] });
   const set = async (configId, value) => p.request('session/set_config_option', { sessionId: result.sessionId, configId, value });
   assert.deepEqual(result.configOptions.map(option => option.id), ['model', 'option:fast', `option:${fits}`]);
-  assert.equal(byId((await set(`option:${fits}`, true)).result, `option:${fits}`).currentValue, true);
-  assert.equal(byId((await set('option:fast', true)).result, 'option:fast').currentValue, true);
-  assert.equal((await set(`option:${over}`, true)).error.code, -32602);
+  assert.equal(byId((await set(`option:${fits}`, 'on')).result, `option:${fits}`).currentValue, 'on');
+  assert.equal(byId((await set('option:fast', 'on')).result, 'option:fast').currentValue, 'on');
+  assert.equal((await set(`option:${over}`, 'on')).error.code, -32602);
+});
+
+// Before: each save took what to write when it was called, and two renames came back in no set order, so an older one could land last.
+test('two saves of one session that overlap: the second waits for the first, then writes what the session is by then', async t => {
+  const state = mkdtempSync(join(tmpdir(), 'relay-save-')), coda = createMockCoda({ plugin: { id: 'relay', state } });
+  t.after(() => { coda.close(); rmSync(state, { recursive: true, force: true }); });
+  const client = new RelayClient(coda.coda), store = client.store.bind(client), written = [], events = [];
+  // The first write held once what it writes is taken; each write's start and end, in order.
+  const gate = {}, reached = new Promise(resolve => { gate.reached = resolve; }), held = new Promise(resolve => { gate.release = resolve; });
+  client.store = async (id, text) => {
+    const { effort } = JSON.parse(text);
+    written.push(effort); events.push(`start ${effort}`);
+    if (written.length === 1) { gate.reached(); await held; }
+    await store(id, text);
+    events.push(`end ${effort}`);
+  };
+  const session = { id: 'one', remote: { ended: null }, target: { machine: STUDIO, agent: 'codex' }, agreed: { model: 'gpt-5', effort: 'low', options: {} },
+    peer: { id: 'peer-1', cwd: '/there', natives: new Map(), pending: null } };
+  const first = client.save(session);
+  await reached;
+  session.agreed = { model: 'gpt-5', effort: 'medium', options: {} };
+  const second = client.save(session);
+  // Still held: the second has not begun to write.
+  assert.equal(written.length, 1);
+  session.agreed = { model: 'gpt-5', effort: 'high', options: { fast: true } };
+  gate.release();
+  await Promise.all([first, second]);
+  // The second began only once the first was written, with what the session was when it was let go.
+  assert.deepEqual(events, ['start low', 'end low', 'start high', 'end high']);
+  const stored = JSON.parse(readFileSync(join(state, LINKS, 'one.json'), 'utf8'));
+  assert.deepEqual([stored.effort, stored.options], ['high', { fast: true }]);
+});
+
+// Before: a save queued behind one that failed was still written, though that failure had given the connection up and the user had been
+// told the setting failed.
+test('a save queued on a connection given up by the save before it is void; one on the new connection is written', async t => {
+  const state = mkdtempSync(join(tmpdir(), 'relay-save-')), coda = createMockCoda({ plugin: { id: 'relay', state } });
+  t.after(() => { coda.close(); rmSync(state, { recursive: true, force: true }); });
+  const client = new RelayClient(coda.coda), store = client.store.bind(client), file = join(state, LINKS, 'one.json');
+  const gate = {}, reached = new Promise(resolve => { gate.reached = resolve; }), held = new Promise(resolve => { gate.release = resolve; });
+  let stores = 0;
+  client.store = async (...args) => { if (++stores === 1) { gate.reached(); await held; throw new Error('盘满了'); } return store(...args); };
+  const connection = () => ({ ended: null, fail(reason) { this.ended ??= reason; } });
+  const old = connection(), session = { id: 'one', remote: old, target: { machine: STUDIO, agent: 'codex' }, agreed: { model: 'gpt-5', options: {} },
+    peer: { id: 'peer-1', cwd: '/there', natives: new Map(), pending: null } };
+  const first = client.saved(null, session);
+  await reached;
+  session.agreed = { model: 'gpt-5', effort: 'high', options: {} };
+  const second = client.saved(null, session);
+  gate.release();
+  assert.deepEqual(await Promise.all([first, second]), [false, false]);
+  assert.match(old.ended, /存不下对应关系：盘满了/);
+  assert.equal(stores, 1);
+  assert.throws(() => readFileSync(file), { code: 'ENOENT' });
+
+  session.remote = connection();
+  assert.equal(await client.saved(null, session), true);
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).effort, 'high');
+});
+
+// Before: the table of choices was a plain object, so a switch called constructor read the inherited function and showed as on.
+test('a switch whose ID is constructor shows as「Agent 默认」in a session just opened', async t => {
+  const model = { id: 'gpt-5', efforts: [], options: [{ id: 'constructor', type: 'boolean' }, { id: 'toString', type: 'boolean' }] };
+  const { state } = await setup(t, { records: [machine(STUDIO, 'Studio'), host(STUDIO), agent(STUDIO, 'codex', 'Codex', [model])] });
+  const { p } = await initialized(state);
+  const { result } = await p.request('session/new', { cwd: state, mcpServers: [] });
+  assert.deepEqual([byId(result, 'option:constructor').currentValue, byId(result, 'option:toString').currentValue], ['', '']);
+  const set = async (configId, value) => (await p.request('session/set_config_option', { sessionId: result.sessionId, configId, value })).result;
+  assert.equal(byId(await set('option:constructor', 'off'), 'option:constructor').currentValue, 'off');
+  assert.equal(byId(await set('option:constructor', ''), 'option:constructor').currentValue, '');
 });

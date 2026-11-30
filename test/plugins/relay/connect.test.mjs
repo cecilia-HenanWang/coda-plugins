@@ -48,7 +48,7 @@ const SYSTEM = { mode: 'append', content: [{ type: 'text', text: [
 const LOCAL = '/work/app';
 
 // `flags`：Agent ID → 假 Agent 的参数（每个都还记日志；null 是目录里有、那台却没装的）。`offline`：打开这些记录的流时那台离线。
-// `stale`：这些记录的 out 是旧版的 relay（先写一个空行，再等）；`mute`：这些记录的 out 一直不回答（`wire.muted` 在开流时兑现，中止了记 `wire.muteLeft`）。`hold(kind)`：用的那台列这类记录时挂住，返回 `{ reached, release }`。
+// `stale`：这些记录的 out 是旧版的 relay（先写一个空行，再等）；`mute`：这些记录的 out 一直不回答（`wire.muted` 在开流时兑现，中止了记 `wire.muteLeft`）。`hold(kind)`：用的那台列这类记录时挂住，返回 `{ reached, release }`；`release(error)` 之后列这类记录都以它失败。
 // 握手的期限由测试按：`wire.expire()`。`restart()`：模块停掉（入口随之断开）再起一代，同一个状态目录。
 async function setup(t, { flags = {}, offline = new Set(), stale = new Set(), mute = new Set() } = {}) {
   const state = mkdtempSync(join(tmpdir(), 'relay-use-')), there = mkdtempSync(join(tmpdir(), 'relay-there-')), log = join(there, 'agent.log');
@@ -92,7 +92,7 @@ async function setup(t, { flags = {}, offline = new Set(), stale = new Set(), mu
   const list = userCoda.coda.list, held = new Map();
   userCoda.coda.list = async (kind, filter) => {
     const gate = held.get(kind);
-    if (gate) { gate.reached(); await gate.open; }
+    if (gate) { gate.reached(); const error = await gate.open; if (error) throw error; }
     return list(kind, filter);
   };
   const hold = kind => {
@@ -173,7 +173,7 @@ test('a model, effort and options set before connecting are what the agent is se
   const { set, prompt } = await backend();
   await set('model', modelValue(STUDIO, 'codex', 'gpt-5'));
   await set('effort', 'high');
-  await set('option:fast', true);
+  await set('option:fast', 'on');
   // Choosing does not connect.
   assert.deepEqual(wire.opened, []);
   assert.equal((await prompt('hi')).result.stopReason, 'end_turn');
@@ -347,11 +347,66 @@ test('a step of the handshake refused, or a choice the agent does not have, brea
 
   const second = await backend();
   await second.set('model', modelValue(STUDIO, 'plain', 'gpt-5'));
-  await second.set('option:fast', true);
-  await second.set('option:turbo', true);
+  await second.set('option:fast', 'on');
+  await second.set('option:turbo', 'on');
   assert.match((await second.prompt('hi')).error.message, /握手没成：对方的 Agent 没有「turbo」这一项/);
   assert.notEqual((await second.p.exited).code, 0);
   await spawned[1].exited;
+});
+
+// Before (1): all the user had chosen was stored as soon as the agent's session/new was done, so every load set `turbo` again and failed.
+// Before (2): the confirmed were stored only once the whole handshake was done, so after `turbo` failed fast=on and its original were not
+// on disk: the agent restored fast on, it showed as「Agent 默认」, and clearing it answered success with the agent left as it was.
+test('what the agent confirmed in the handshake is stored item by item with its original, one it refuses is not: a load is not stopped by it, and clearing what was confirmed puts the agent back', async t => {
+  const { backend, received, spawned, link } = await setup(t, { flags: { plain: ['--restore'] } });
+  const first = await backend();
+  await first.set('model', modelValue(STUDIO, 'plain', 'gpt-5'));
+  await first.set('option:fast', 'on');
+  await first.set('option:turbo', 'on');
+  assert.match((await first.prompt('hi')).error.message, /握手没成：对方的 Agent 没有「turbo」这一项/);
+  assert.notEqual((await first.p.exited).code, 0);
+  await spawned[0].exited;
+  const stored = JSON.parse(readFileSync(link(first.sessionId), 'utf8'));
+  assert.deepEqual([stored.model, stored.effort, stored.options, stored.natives],
+    ['gpt-5', undefined, { fast: true }, [['gpt-5-mini', [['model', 'gpt-5-mini']]], ['gpt-5', [['fast', false]]]]]);
+
+  const loaded = received().length, second = await backend({ load: first.sessionId });
+  const { result } = await second.loading;
+  const shown = list => list.find(o => o.id === 'option:fast').currentValue;
+  assert.ok(!result.configOptions.some(o => o.id === 'option:turbo'));
+  assert.equal(shown(result.configOptions), 'on');
+  // Restored as confirmed: nothing set again, turbo least of all.
+  assert.ok(!received().slice(loaded).some(m => m.method === 'session/set_config_option'));
+  assert.equal(shown((await second.set('option:fast', '')).result.configOptions), '');
+  assert.deepEqual(received().slice(loaded).filter(m => m.method === 'session/set_config_option').map(m => [m.params.configId, m.params.value]), [['fast', false]]);
+  assert.equal((await second.prompt('again')).result.stopReason, 'end_turn');
+});
+
+// Before: a switch not chosen showed as off, so the backend, sending only what differs from what is shown, never sent off.
+test('a switch is「Agent 默认」, on or off: off chosen on an agent whose switch is on sets it off; not chosen, nothing is set; on and then back to the default puts it back', async t => {
+  const { backend, received } = await setup(t, { flags: { lit: ['--fast'] } });
+  const fastSets = () => received().filter(m => m.params?.configId === 'fast').map(m => [m.params.type, m.params.value]);
+  const shown = result => result.configOptions.find(o => o.id === 'option:fast');
+  const off = await backend();
+  const listed = shown((await off.set('model', modelValue(STUDIO, 'lit', 'gpt-5'))).result);
+  assert.deepEqual([listed.type, listed.currentValue, listed.options.map(o => o.value)], ['select', '', ['', 'on', 'off']]);
+  await off.set('option:fast', 'off');
+  await off.prompt('hi');
+  assert.deepEqual(fastSets(), [['boolean', false]]);
+
+  const untouched = await backend();
+  await untouched.set('model', modelValue(STUDIO, 'lit', 'gpt-5'));
+  await untouched.prompt('config');
+  assert.deepEqual(fastSets(), [['boolean', false]]);
+  // The agent's switch is on, and shown as the agent's own, not as a choice.
+  assert.equal(shown(updates(untouched.messages, 'config_option_update')[0].params.update).currentValue, '');
+
+  const back = await backend();
+  await back.set('model', modelValue(STUDIO, 'codex', 'gpt-5'));
+  await back.prompt('hi');
+  assert.equal(shown((await back.set('option:fast', 'on')).result).currentValue, 'on');
+  assert.equal(shown((await back.set('option:fast', '')).result).currentValue, '');
+  assert.deepEqual(fastSets(), [['boolean', false], ['boolean', true], ['boolean', false]]);
 });
 
 test('the machine offline, or the agent not there: the prompt fails with the reason, and the session goes on', async t => {
@@ -495,7 +550,7 @@ test('the entry gone after a turn, a new one loads the session: the agent loads 
   const first = await backend();
   await first.set('model', modelValue(STUDIO, 'codex', 'gpt-5'));
   await first.set('effort', 'high');
-  await first.set('option:fast', true);
+  await first.set('option:fast', 'on');
   await first.prompt('hi');
   const peer = received().find(m => m.method === 'session/prompt').params.sessionId;
   // Changed once connected: what is stored follows.
@@ -519,7 +574,7 @@ test('the entry gone after a turn, a new one loads the session: the agent loads 
   assert.deepEqual([said.params.sessionId, said.params.update.content.text], [first.sessionId, 'hi']);
   assert.deepEqual([step.params.sessionId, step.params.update.locations], [first.sessionId, [{ path: `${LOCAL}/a.txt` }]]);
   const options = Object.fromEntries(result.configOptions.map(o => [o.id, o.currentValue]));
-  assert.deepEqual([options.model, options.effort, options['option:fast']], [modelValue(STUDIO, 'codex', 'gpt-5'), 'low', true]);
+  assert.deepEqual([options.model, options.effort, options['option:fast']], [modelValue(STUDIO, 'codex', 'gpt-5'), 'low', 'on']);
 
   assert.deepEqual((await second.prompt('usage')).result.usage, { inputTokens: 10, outputTokens: 5, asked: 'gpt-5' });
   assert.equal(received().at(-1).params.sessionId, peer);
@@ -555,20 +610,36 @@ test('a new generation of the module takes the session up from what is stored', 
   assert.equal(received().at(-1).params.sessionId, peer);
 });
 
-test('a load with nothing stored (the session never had a turn) is answered here as a session just opened; its first prompt opens a new one there', async t => {
-  const { wire, backend, received, spawned } = await setup(t);
+// Before: answered here as a session just opened, so a probe's ID, or any ID, came back as a session that takes prompts.
+test('a load with nothing stored (a probe, an ID never seen, a session that never had a turn) is not found: nothing stands in for it, nothing is opened', async t => {
+  const { wire, backend, spawned } = await setup(t);
   const first = await backend();
+  const probe = (await first.p.request('session/new', { cwd: LOCAL, mcpServers: [], _meta: { coda: { probe: true } } })).result.sessionId;
   first.p.kill();
   await first.p.exited;
-  const second = await backend({ load: first.sessionId });
-  const { result } = await second.loading;
-  valid(schemas.zLoadSessionResponse, result);
-  assert.equal(result.configOptions[0].currentValue, modelValue(AIR, 'kimi', 'k2'));
+  for (const id of [first.sessionId, probe, '0d2f6c1e-0000-4000-8000-00000000abcd']) {
+    const again = await backend({ load: id });
+    const { error } = await again.loading;
+    assert.equal(error.code, -32002);
+    assert.match(error.message, /恢复不了这个会话：没有会话/);
+    // Not taken up: the entry lives on, and the session is not there.
+    assert.equal((await again.p.request('session/prompt', { sessionId: id, prompt: [{ type: 'text', text: 'hi' }] })).error.code, -32002);
+    again.p.kill();
+  }
   assert.deepEqual(wire.opened, []);
-  assert.equal((await second.prompt('hi')).result.stopReason, 'end_turn');
-  assert.deepEqual(wire.opened, [{ record: `host-${AIR}`, search: `?session=${first.sessionId}&agent=kimi` }]);
-  assert.deepEqual(received().map(m => m.method), ['initialize', 'session/new', 'session/set_config_option', 'session/prompt']);
-  assert.equal(spawned.length, 1);
+  assert.equal(spawned.length, 0);
+});
+
+// Before: the stored file and the directory were read together, both waited on: with the query held the answer was held too,
+// and with it failing the answer was -32603, so the backend could not tell to open the session again.
+test('a load with nothing stored is not found at once, the directory query neither waited on nor able to change the answer', { timeout: 10_000 }, async t => {
+  const { backend, hold } = await setup(t);
+  const held = hold(MACHINE);
+  const waiting = await backend({ load: '0d2f6c1e-0000-4000-8000-00000000abc1' });
+  assert.equal((await waiting.loading).error.code, -32002);
+  held.release(new Error('目录读不了'));
+  const failing = await backend({ load: '0d2f6c1e-0000-4000-8000-00000000abc2' });
+  assert.equal((await failing.loading).error.code, -32002);
 });
 
 test('a stored file that cannot be read, is broken, or is of an unknown version or field: the load fails with the reason, the file is left as it is, the module goes on', async t => {
@@ -773,21 +844,48 @@ test('the instructions count as sent only once the agent has the prompt: an in t
   assert.deepEqual(prompts[1][1], { type: 'text', text: 'again' });
 });
 
-// The last thing the prompt waits on before it goes out is the handshake's last write of the record (the second save): the stop comes then.
-// Without the stop taking effect before the send, the turn would wait for that write, released only after it: the limit makes that a failure.
+// A stop while the handshake waits on its last write of the record (the second save). `connecting` holds each connection attempt,
+// to wait for the one stopped to be over before the next prompt; `release()` lets the held write go on.
+function stopAtLastSave(client) {
+  const save = client.save.bind(client), connect = client.connect.bind(client), gate = {}, connecting = [];
+  gate.reached = new Promise(resolve => { gate.reach = resolve; });
+  const open = new Promise(resolve => { gate.release = resolve; });
+  let saves = 0;
+  client.save = async session => { if (++saves === 2) { gate.reach(); await open; } return save(session); };
+  client.connect = (...args) => { const one = connect(...args); connecting.push(one); return one; };
+  return { ...gate, settled: () => connecting[0].then(() => {}, () => {}) };
+}
+
+// Before: once the write was back the session was marked ready on the connection the stop had closed, so the next prompt was never
+// answered (the limit makes that a failure).
+test('a stop while the handshake waits on its last write: the turn is stopped, and once the write is back the next prompt connects again and is answered', { timeout: 10_000 }, async t => {
+  const { wire, backend, received, client } = await setup(t);
+  const held = stopAtLastSave(client);
+  const { prompt, cancel } = await backend();
+  const turn = prompt('hi');
+  await held.reached;
+  cancel();
+  assert.deepEqual((await turn).result, { stopReason: 'cancelled' });
+  held.release();
+  await held.settled();
+  assert.ok(!received().some(m => m.method === 'session/prompt'));
+  assert.equal((await prompt('again')).result.stopReason, 'end_turn');
+  assert.equal(wire.opened.length, 2);
+  assert.deepEqual(received().filter(m => m.method === 'session/prompt').map(m => m.params.prompt), [[{ type: 'text', text: 'again' }]]);
+});
+
+// Before: the same, with the instructions (see above); it went green only because the next prompt came before the write was back.
 test('a prompt carrying the instructions stopped just before it goes out: nothing reaches the agent, and the next plain prompt carries them', { timeout: 10_000 }, async t => {
   const { backend, received, client } = await setup(t, { flags: { old: ['--no-system-prompt'] } });
-  const save = client.save.bind(client), gate = {}, reached = new Promise(resolve => { gate.reached = resolve; }), open = new Promise(resolve => { gate.release = resolve; });
-  let saves = 0;
-  client.save = async session => { if (++saves === 2) { gate.reached(); await open; } return save(session); };
+  const held = stopAtLastSave(client);
   const { set, prompt, cancel } = await backend();
   await set('model', modelValue(STUDIO, 'old', 'gpt-5'));
   const turn = prompt('hi');
-  await reached;
+  await held.reached;
   cancel();
   assert.deepEqual((await turn).result, { stopReason: 'cancelled' });
-  gate.release();
-  await new Promise(resolve => setImmediate(resolve));
+  held.release();
+  await held.settled();
   assert.ok(!received().some(m => m.method === 'session/prompt'));
   await prompt('again');
   const [sent] = received().filter(m => m.method === 'session/prompt').map(m => m.params.prompt);
