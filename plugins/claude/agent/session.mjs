@@ -123,7 +123,7 @@ export class ClaudeSession {
       .onRequest('initialize', params => params ?? {}, ({ params }) => {
         this.unrecognized.taken = !!params.clientCapabilities?._meta?.coda?.unrecognized;
         return { protocolVersion: PROTOCOL_VERSION, agentInfo: SDK ? { name: 'claude-agent-sdk', version: SDK } : { name: 'coda-claude', version: '1' },
-          agentCapabilities: { loadSession: true, sessionCapabilities: { additionalDirectories: {}, systemPrompt: {} }, _meta: { coda: { waits: {}, compact: {} } } },
+          agentCapabilities: { loadSession: true, sessionCapabilities: { additionalDirectories: {}, systemPrompt: {} }, _meta: { coda: { waits: {}, compact: {}, sessionState: {} } } },
           _meta: { steering: { supported: true } } };
       })
       // Read these requests as sent: the SDK's own parsers drop fields its schema does not name.
@@ -136,6 +136,7 @@ export class ClaudeSession {
       .onNotification('session/cancel', ({ params }) => this.cancel(params))
       .onRequest('_coda/wait/stop', params => params, ({ params }) => this.stopWait(params))
       .onRequest('_coda/session/compact', params => params ?? {}, ({ params }) => this.compact(params))
+      .onRequest('_coda/session/state', params => params ?? {}, ({ params }) => this.sessionState(params))
       .connect(stream);
     this.client = this.connection.client;
     return this.connection;
@@ -358,6 +359,9 @@ export class ClaudeSession {
     if (this.steering.size) this.dropRest({ stopReason: 'cancelled' });
     // Prompts waiting behind a compaction Coda asked for have not begun: they are dropped with it, else they would run after.
     else if (this.compacting && this.prompts.size) this.dropQueued();
+    // A turn of Claude's own the native loop has already left (idle) has nothing to interrupt: what it still handles leaves it
+    // now, as at that idle (idle).
+    else if (this.executionState() === 'idle') this.idle();
     else void this.query?.interrupt().catch(() => {});
   }
   // What was said into the prompt and is not taken yet is not to run after it ends, stopped or failed: Claude Code drops it
@@ -412,6 +416,25 @@ export class ClaudeSession {
       this.compacting = { id: randomUUID(), answer, before: this.cacheUse.context ?? undefined };
       this.input.push({ type: 'user', uuid: this.compacting.id, session_id: this.sessionId, parent_tool_use_id: null, message: { role: 'user', content: '/compact' } });
     });
+  }
+  // Coda checks how the session stands (docs/agent-protocol.md「会话状态对账」): read, and nothing changed or told. A subagent's
+  // session's own state the SDK does not say: not known.
+  sessionState({ sessionId, handlingWaitIds = [] }) {
+    if (typeof sessionId !== 'string' || !sessionId) throw failure('sessionId 须为非空字符串', -32602);
+    if (!Array.isArray(handlingWaitIds) || handlingWaitIds.length > 200 || handlingWaitIds.some(id => typeof id !== 'string' || !id || id.length > 200))
+      throw failure('handlingWaitIds 须为至多 200 项的 waitId 数组', -32602);
+    const main = sessionId === this.sessionId;
+    if (!main && !this.children.has(sessionId)) throw failure('没有这个会话', -32602);
+    const execution = main ? this.executionState() : 'unknown';
+    return { execution, waits: [...new Set(handlingWaitIds)].map(waitId => this.waits.checked(waitId, main ? undefined : sessionId, execution)) };
+  }
+  // The main loop's state: asking Coda, or in a turn here, it is not idle whatever the SDK last said; else as the SDK says it,
+  // and not known before it says, or with no query to say it.
+  executionState() {
+    if (this.phase !== 'running' || this.rerouting) return 'unknown';
+    if (this.withdrawals.size) return 'requires_action';
+    if (this.prompts.size || this.compacting || this.turning) return this.execution === 'requires_action' ? 'requires_action' : 'running';
+    return this.execution ?? 'unknown';
   }
   // What is said to the session goes into what its title is made of.
   heard(content) {
