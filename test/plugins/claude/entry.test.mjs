@@ -450,7 +450,8 @@ test('quota failure keeps its classification while queued steering is dropped', 
 test('a failed scheduled turn has a failure card while its recurring schedule remains waiting', async t => {
   const c = await setup(t); await c.open();
   await c.query.stop([{ id: 'cron', schedule: '0 9 1 1 *', recurring: true, prompt: 'check' }]);
-  await c.emit(system('init', { session_id: c.sessionId }), apiError('rate_limit', quotaReason),
+  await c.emit(system('init', { session_id: c.sessionId }), { type: 'user', message: { role: 'user', content: 'check' }, origin: { kind: 'task-notification', subkind: 'scheduled-trigger' } },
+    apiError('rate_limit', quotaReason),
     { type: 'result', subtype: 'success', is_error: true, result: quotaReason });
   assert.deepEqual(wait(c, 'cron').map(w => w.state), ['waiting', 'handling', 'waiting']);
   assert.deepEqual(wait(c, 'turn-1').at(-1), { waitId: 'turn-1', state: 'failed', title: '额度不足', detail: quotaReason });
@@ -556,11 +557,12 @@ test('a command in the foreground is its tool call, not a wait; put in the backg
   assert.deepEqual(wait(c, 'fg-4'), [{ waitId: 'fg-4', state: 'waiting', kind: 'task', title: 'test', stoppable: true, toolCallId: 'fg-4-call' }]);
 });
 
-test('a turn of Claude\'s own handles what its opening message names, else the one wakeup there is, else a wait of its own', async t => {
-  const c = await setup(t); await c.open();
+test('a turn of Claude\'s own handles what its opening message names, else the one wakeup due, else a wait of its own', async t => {
+  const time = { at: new Date(2026, 10, 30, 10, 15, 30).getTime(), now: () => time.at };
+  const c = await setup(t, { now: time.now }); await c.open();
   await c.prompt('scheduled');
   assert.deepEqual(wait(c, 'cron-1')[0], { waitId: 'cron-1', state: 'waiting', kind: 'timer', title: 'fixture followup', detail: '47 11 23 9 *',
-    recurring: false, stoppable: false, at: new Date(nextRun('47 11 23 9 *')).toISOString() });
+    recurring: false, stoppable: false, at: new Date(nextRun('47 11 23 9 *', time.at)).toISOString() });
   // Two commands end; the turn that follows says which woke it.
   for (const [id, run] of [['bg-8', 'run-8'], ['bg-9', 'run-9']])
     await c.emit(system('task_started', { task_id: id, run_id: run, task_type: 'local_bash', description: id, is_backgrounded: true }), system('task_notification', { task_id: id, status: 'completed' }));
@@ -569,7 +571,8 @@ test('a turn of Claude\'s own handles what its opening message names, else the o
   await c.emit({ type: 'result', subtype: 'success', is_error: false });
   assert.deepEqual(['bg-8', 'bg-9'].map(id => wait(c, id).at(-1).state), ['waiting', 'done']);
   await c.emit(system('session_state_changed', { state: 'idle' }));
-  // The only wakeup there is: handled, and the snapshot that removes it while it is handled ends it with the turn.
+  // The one wakeup due: handled, and the snapshot that removes it while it is handled ends it with the turn.
+  time.at = Date.parse(wait(c, 'cron-1')[0].at);
   await c.emit(system('init', { session_id: c.sessionId }));
   await c.emit({ type: 'assistant', message: { id: 'cron-turn', content: [{ type: 'text', text: '定时执行' }] } });
   assert.equal(wait(c, 'cron-1').at(-1).state, 'handling');
@@ -664,6 +667,32 @@ test('a recurring wakeup that fires waits for its next time; several of which no
   assert.equal(nextRun('*/15 9-17 * * 1-5', Date.parse('2026-10-10T12:00:00')), Date.parse('2026-10-12T09:00:00'), 'a weekday schedule skips the weekend');
   assert.equal(nextRun('0 0 31 2 *'), null, 'never');
   assert.equal(nextRun('every hour'), null);
+});
+
+test('a turn of Claude\'s own with no known cause and nothing ended takes up a wakeup only once it is due', async t => {
+  const time = { at: new Date(2026, 10, 30, 10, 15, 30).getTime(), now: () => time.at };
+  const c = await setup(t, { now: time.now }); await c.open();
+  await c.query.stop([{ id: 'cron-once', schedule: '0 9 1 1 *', recurring: false, prompt: '以后看看' }]);
+  assert.deepEqual(wait(c, 'cron-once').map(w => w.state), ['waiting']);
+  const at = Date.parse(wait(c, 'cron-once')[0].at);
+  assert.ok(at > time.at + 60_000, 'far from due');
+  // A command ends while a turn goes, which takes in its result: nothing is left waiting to be taken up.
+  const turn = c.prompt('hold'); await until(() => c.said().includes('holding'));
+  await c.emit(system('task_started', { task_id: 'bg-took', task_type: 'local_bash', description: '后台', is_backgrounded: true }),
+    system('task_notification', { task_id: 'bg-took', status: 'completed' }));
+  c.query.cancelWait(); await turn;
+  assert.deepEqual(wait(c, 'bg-took').map(w => w.state), ['waiting', 'done']);
+  // A turn that names no cause, with the wakeup not due: it is none of that wakeup's.
+  await c.emit(system('init', { session_id: c.sessionId }), { type: 'assistant', message: { id: 'own-1', content: [{ type: 'text', text: '自己继续' }] } },
+    { type: 'result', subtype: 'success', is_error: false });
+  assert.deepEqual(wait(c, 'cron-once').map(w => w.state), ['waiting']);
+  assert.deepEqual(wait(c, 'turn-1').map(w => w.state), ['handling', 'done']);
+  // The same turn once it is due: the one wakeup due is the one that fired.
+  time.at = at;
+  await c.emit(system('init', { session_id: c.sessionId }), { type: 'assistant', message: { id: 'own-2', content: [{ type: 'text', text: '定时到了' }] } },
+    { type: 'result', subtype: 'success', is_error: false });
+  assert.deepEqual(wait(c, 'cron-once').map(w => w.state), ['waiting', 'handling', 'done']);
+  assert.ok(!c.waits().some(w => w.waitId === 'turn-2'), 'taken up, not a turn of its own');
 });
 
 test('a subagent\'s session is its launching call: what it says before its task is kept for it, its model and continued runs are told', async t => {
@@ -2212,7 +2241,7 @@ test('a turn of Claude\'s own stopped once the loop is idle is not interrupted: 
       prepare: c => c.query.stop([{ id: 'cron-r', schedule: '* * * * *', recurring: true, prompt: '每分钟看看' }]) },
     // Nothing says it ran through: no result came.
     { name: 'a wakeup that does not recur', origin: notice, waits: { 'cron-once': 'ended_unknown' },
-      prepare: c => c.query.stop([{ id: 'cron-once', schedule: '0 9 1 1 *', recurring: false, prompt: '只看一次' }]) },
+      prepare: c => c.query.stop([{ id: 'cron-once', schedule: '* * * * *', recurring: false, prompt: '只看一次' }]) },
     { name: 'a task whose end is not known', origin: { ...notice, runId: 'run-live' }, waits: { 'bg-live': 'ended_unknown' },
       prepare: c => c.emit(system('task_started', { task_id: 'bg-live', run_id: 'run-live', task_type: 'local_bash', description: '结果不明', is_backgrounded: true })) },
     { name: 'a turn of no known cause', origin: notice, waits: { 'turn-1': 'ended_unknown' }, prepare: async () => {},
