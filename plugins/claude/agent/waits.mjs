@@ -203,9 +203,9 @@ export class ClaudeWaits {
     // already (Claude Code's turn for the notice of a subagent whose report an earlier turn read) or what still runs is not.
     if (!named.length) handled = pending.sort((a, b) => a.endedAt - b.endedAt);
     if (!named.length && !handled.length) {
-      // Which came due is not told: the one due, or else the only one there is.
+      // Which came due is not told: only a wakeup that is due can be it, and only when it is the one due.
       const due = crons.filter(cron => cron.at !== null && cron.at <= this.now() + 60_000);
-      if ((due.length || crons.length) === 1) handled = due.length ? due : crons;
+      if (due.length === 1) handled = due;
     }
     if (handled.length) for (const wait of handled) this.report(wait, 'handling');
     // Nothing to take up: told as a wait of its own once it says or asks something. One that says nothing is not told at
