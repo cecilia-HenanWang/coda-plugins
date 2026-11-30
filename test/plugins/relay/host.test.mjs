@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { createMockCoda } from '../../helpers/mock-coda.mjs';
 import { pluginDir } from '../plugin.mjs';
 import { activate, deactivate } from '../../../plugins/relay/main.mjs';
-import { HOST, KEY, MAX_IN_BYTES } from '../../../plugins/relay/lib/host.mjs';
+import { greeted, greeting, HOST, KEY, MAX_IN_BYTES } from '../../../plugins/relay/lib/host.mjs';
 
 const manifest = JSON.parse(readFileSync(join(pluginDir('relay'), 'package.json'), 'utf8'));
 const FAKE = [process.execPath, fileURLToPath(new URL('./fake-agent.mjs', import.meta.url))];
@@ -41,7 +41,8 @@ async function setup(t, { keepAliveMs = 60_000 } = {}) {
   return { host, state, record, out, write, send, dir: session => realpathSync(join(state, 'sessions', session)) };
 }
 
-// 读 out 的响应体：`raw()` 读一块（结束为 null），`next()` 读下一条非空行（JSON，结束为 null），`chunks` 是读到的每一块。
+// 读 out 的响应体：`greeting` 是第一行（relay 的问候，先读掉），`raw()` 读一块（结束为 null），`next()` 读问候之后的下一条非空行
+// （JSON，结束为 null），`chunks` 是读到的每一块。
 const readers = new Set();
 function reading(response) {
   const reader = response.body.getReader(), decoder = new TextDecoder(), chunks = [];
@@ -54,7 +55,7 @@ function reading(response) {
     chunks.push(text);
     return text;
   };
-  const next = async () => {
+  const line = async () => {
     for (;;) {
       const at = buffer.indexOf('\n');
       if (at >= 0) {
@@ -68,7 +69,8 @@ function reading(response) {
       buffer += text;
     }
   };
-  return { raw, next, chunks };
+  const greeting = line();
+  return { raw, next: async () => { await greeting; return line(); }, chunks, greeting };
 }
 
 test('each machine holds one relay/host@1 record of its own, key host', async t => {
@@ -125,10 +127,14 @@ test('the agent runs in sessions/<session>/; opening out again for the session e
   assert.equal((await second.next()).id, 'n');
 });
 
-test('out answers with an empty line as soon as the agent is up, long before the keep-alive interval', { timeout: 10_000 }, async t => {
-  const { out, write } = await setup(t, { keepAliveMs: 60_000 });
+test('out answers with relay\'s greeting, naming the session\'s directory, as soon as the agent is up, long before the keep-alive interval', { timeout: 10_000 }, async t => {
+  const { out, write, dir } = await setup(t, { keepAliveMs: 60_000 });
   const lines = reading(await out('mute', { agent: 'silent' }));
-  assert.equal(await lines.raw(), '\n');
+  // Not JSON-RPC: told apart from the agent's lines; the first chunk, whole.
+  assert.deepEqual(await lines.greeting, { relay: { cwd: dir('mute') } });
+  assert.equal(lines.chunks[0], greeting(dir('mute')));
+  assert.equal(greeted(lines.chunks[0].trim()), dir('mute'));
+  assert.equal(greeted('{"jsonrpc":"2.0","method":"hello"}'), null);
   // The agent is up: in takes it.
   await write('mute', [{ id: 'm', method: 'ping' }]);
   assert.equal((await lines.next()).id, 'm');

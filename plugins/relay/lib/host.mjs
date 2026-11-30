@@ -1,11 +1,11 @@
 // 「Agent 所在那台」：每台一条 relay/host@1 记录（key `host`），别台的 relay 打开它的两条流用这台上已装的 Agent。
-//   out（读流）：在 <状态目录>/sessions/<session>/ 里起 Agent，起来就先写一个空行，之后是它标准输出的字节，原样、不缓冲；
+//   out（读流）：在 <状态目录>/sessions/<session>/ 里起 Agent，起来就先写一行问候（带这个会话目录），之后是它标准输出的字节，原样、不缓冲；
 //     安静时在行与行之间写空行保活。
 //   in（写流）：请求体收完整了一次写进这个会话的 Agent 的标准输入，写完回答 204；没收完的一个字节也不写。
 //     同一会话的几次 in 按进入处理函数的先后写入：谁先收完不算。
 // 一个会话键同一时刻只有一个活着的 Agent：再开 out 先结束上一个、等它退出；读的一方走了或它的标准输出结束了就结束它（整组），
 // 它退出 out 就结束。
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -15,15 +15,20 @@ export const KEEP_ALIVE_MS = 30_000;
 // 一次 in 的请求体上限：远大于一条 ACP 消息（含内联的图片）。
 export const MAX_IN_BYTES = 16 * 1024 * 1024;
 const NEWLINE = new Uint8Array([10]);
+// out 的第一行：relay 自己的问候，不是 JSON-RPC（没有 `jsonrpc`），带 Agent 的会话目录（真实路径），用的那台拿它开会话、换算路径。
+export const greeting = cwd => `${JSON.stringify({ relay: { cwd } })}\n`;
+export function greeted(line) {
+  try { const cwd = JSON.parse(line)?.relay?.cwd; return typeof cwd === 'string' && cwd.startsWith('/') ? cwd : null; } catch { return null; }
+}
 
-// 标准输出逐块转成响应体：先是一个空行（调用方等到第一个字节才拿到回答，ACP 的 Agent 却要等 initialize 才开口），
+// 标准输出逐块转成响应体：先是问候行（调用方等到第一个字节才拿到回答，ACP 的 Agent 却要等 initialize 才开口），
 // 之后读的人要一块才取一块（回压到 Agent 的管道上）。等了 `keepAliveMs` 还没有字节，且上一块
 // 以换行结束（不在一行中间），就写一个空行；ACP 是按行的 JSON，对端丢掉空行。
-function relayed(stdout, keepAliveMs, stop) {
+function relayed(stdout, keepAliveMs, stop, first) {
   const chunks = stdout[Symbol.asyncIterator]();
   let next = null, lineStart = true;
   return new ReadableStream({
-    start(controller) { controller.enqueue(NEWLINE); },
+    start(controller) { controller.enqueue(new TextEncoder().encode(first)); },
     async pull(controller) {
       for (;;) {
         next ??= chunks.next();
@@ -73,11 +78,11 @@ export class RelayHost {
     signal.addEventListener('abort', () => run.stop.abort(), { once: true });
     if (signal.aborted) run.stop.abort();
     this.sessions.set(session, run);
+    const cwd = join(this.coda.plugin.state, 'sessions', session);
     try {
       if (previous) { previous.stop.abort(); await previous.ended; }
       // 等上一个结束的时候，读的人走了，或这个会话又开了一次。
       if (stop.aborted) throw this.coda.error('conflict', `会话 ${session} 又打开了一次，或读的一方已经走了`, { effects: 'none' });
-      const cwd = join(this.coda.plugin.state, 'sessions', session);
       mkdirSync(cwd, { recursive: true });
       run.child = await this.coda.spawnAgent(agent, { cwd, signal: stop });
     } catch (error) { forget(); throw error; }
@@ -87,7 +92,7 @@ export class RelayHost {
     stdout.once('end', () => run.stop.abort());
     stdin.on('error', error => console.error(`relay：会话 ${session} 的 ${agent} 收不下输入：${error.message}`));
     createInterface({ input: stderr, crlfDelay: Infinity }).on('line', line => console.error(`relay：会话 ${session} 的 ${agent}：${line}`));
-    return new Response(relayed(stdout, this.keepAliveMs, run.stop), { headers: { 'content-type': 'application/x-ndjson' } });
+    return new Response(relayed(stdout, this.keepAliveMs, run.stop, greeting(realpathSync(cwd))), { headers: { 'content-type': 'application/x-ndjson' } });
   }
   async in(request, { input: { session }, caller, signal }) {
     this.admit(caller);

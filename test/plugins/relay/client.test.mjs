@@ -251,15 +251,11 @@ test('a session keeps the model, effort and options set; a new model starts from
   assert.equal((await p.request('session/set_config_option', { sessionId: 'nope', configId: 'model', value: gpt })).error.code, -32002);
 });
 
-test('session/prompt fails plainly as not yet connected; session/cancel is taken without an answer', async t => {
+test('session/cancel with nothing connected is taken without an answer', async t => {
   const { state } = await setup(t);
   const { p } = await initialized(state);
   const { result: { sessionId } } = await p.request('session/new', { cwd: state, mcpServers: [] });
-  await p.request('session/set_config_option', { sessionId, configId: 'model', value: modelValue(STUDIO, 'codex', 'gpt-5') });
   p.notify('session/cancel', { sessionId });
-  const { error, result } = await p.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'hi' }] });
-  assert.equal(result, undefined);
-  assert.match(error.message, /还没接通/);
   // Answers keep coming: nothing was answered to the cancel, in between.
   assert.equal((await p.request('session/new', { cwd: state, mcpServers: [] })).result.configOptions.length, 1);
 });

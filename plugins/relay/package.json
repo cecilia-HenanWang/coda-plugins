@@ -4,7 +4,7 @@
   "displayName": "跨机器 Agent",
   "description": "在空间里一台机器的会话里用另一台机器上已装的 Agent",
   "icon": { "symbol": "arrow.left.arrow.right", "color": "purple" },
-  "version": "0.2.0",
+  "version": "0.3.0",
   "coda": { "channels": ["preview"] },
   "categories": ["机器与资源"],
   "type": "module",
@@ -35,7 +35,7 @@
         "operations": {},
         "streams": {
           "out": {
-            "description": "在 <插件状态目录>/sessions/<session>/ 里起 Agent agent，起来就先写一个空行（有回答即 Agent 已起来），之后是它标准输出的字节，原样、按产生的快慢送出；没有字节时在行与行之间写空行保活。同一个 session 再打开时先结束上一个 Agent、等它退出；读的一方走了或标准输出结束了就结束这个 Agent，Agent 退出就结束这条流。",
+            "description": "在 <插件状态目录>/sessions/<session>/ 里起 Agent agent，起来就先写一行问候（relay 自己的一行 JSON，不是 JSON-RPC，带这个会话目录的绝对路径；有回答即 Agent 已起来），之后是它标准输出的字节，原样、按产生的快慢送出；没有字节时在行与行之间写空行保活。同一个 session 再打开时先结束上一个 Agent、等它退出；读的一方走了或标准输出结束了就结束这个 Agent，Agent 退出就结束这条流。",
             "shape": "read",
             "frames": true,
             "input": {

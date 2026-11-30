@@ -56,8 +56,8 @@ function checkGroup(spec, records) {
 // `plugin`：被测插件的 `id`、`state` 目录、清单里的 `protocols`（校验记录与操作）；`settings`：开始时的设置；
 // `records`：别处的记录 `{ kind, id, spec, status?, owner?, location?, plugin? }`：`owner` 缺省为 `other`（别的机器的），
 // 为 TEST_OWNER 时是本机上别的插件（`plugin` 缺省 `other`）的；`protocols`：别的插件的协议定义；
-// `agents`：spawnAgent 认的 Agent，ID → [程序, ...参数]。
-export function createMockCoda({ plugin = {}, settings = {}, records = [], protocols = [], agents = {} } = {}) {
+// `agents`：spawnAgent 认的 Agent，ID → [程序, ...参数]；`openStream`：模块的 `coda.openStream`，由测试接到别的 mock 上（缺省没有）。
+export function createMockCoda({ plugin = {}, settings = {}, records = [], protocols = [], agents = {}, openStream } = {}) {
   const id = plugin.id ?? 'test';
   const definitions = new Map([...protocols, ...(plugin.protocols ?? [])].map(definition => [definition.name, definition]));
   const handlers = registry(), selfHandlers = registry(), streams = registry(), services = registry();
@@ -172,6 +172,7 @@ export function createMockCoda({ plugin = {}, settings = {}, records = [], proto
       return { pid: child.pid, stdin: child.stdin, stdout: child.stdout, stderr: child.stderr, exited, kill: end };
     },
     frames: Object.freeze({ read: readFrames, write: writeFrames }),
+    ...(openStream ? { openStream } : {}),
     error: (code, message, options) => fail(code, message, options?.effects),
   };
 

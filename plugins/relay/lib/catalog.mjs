@@ -43,16 +43,19 @@ export async function borrowable(coda) {
 
 const named = item => ({ name: item.name || item.id, ...(item.shortName ? { _meta: { coda: { shortName: item.shortName } } } : {}) });
 const choice = item => ({ value: item.id, ...named(item) });
-const own = { value: OWN_DEFAULT, name: 'Agent 默认', _meta: { coda: { default: true } } };
+export const own = { value: OWN_DEFAULT, name: 'Agent 默认', _meta: { coda: { default: true } } };
+
+// 模型那一项：按组列，取值是三段的那个。
+export const modelOption = (groups, model) => ({ id: 'model', name: '模型', category: 'model', type: 'select', currentValue: model,
+  options: groups.map(group => ({ group: group.id, name: group.name,
+    options: group.models.map(one => ({ ...choice(one), value: one.value, ...(one.group ? { description: one.group } : {}) })) })) });
 
 // 会话此刻的 ACP 配置项：模型（按组），选中的模型的强度与其余选项（`chosen`：`{ effort?, options }`，没选的是对方自己的默认）。
 // 开关型不知道对方的默认，没选时报 false。
 export function configOptions(groups, model, chosen) {
   const selected = groups.flatMap(group => group.models).find(one => one.value === model);
   return [
-    { id: 'model', name: '模型', category: 'model', type: 'select', currentValue: model,
-      options: groups.map(group => ({ group: group.id, name: group.name,
-        options: group.models.map(one => ({ ...choice(one), value: one.value, ...(one.group ? { description: one.group } : {}) })) })) },
+    modelOption(groups, model),
     ...(selected.efforts.length ? [{ id: 'effort', name: '推理强度', category: 'thought_level', type: 'select',
       currentValue: chosen.effort ?? OWN_DEFAULT, options: [own, ...selected.efforts.map(choice)] }] : []),
     ...selected.options.map(option => option.type === 'boolean'
