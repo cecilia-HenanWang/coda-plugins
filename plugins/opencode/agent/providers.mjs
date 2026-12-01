@@ -63,6 +63,13 @@ async function askModels({ api, url, key }, fetcher) {
 }
 
 const positive = value => Number.isSafeInteger(value) && value > 0;
+const firstPositive = (...values) => values.find(positive);
+function limits(model) {
+  const context = firstPositive(model.context_length, model.context_window, model.max_model_len, model.max_input_tokens, model.meta?.n_ctx_train) ?? 128000;
+  const output = firstPositive(model.max_output_tokens, model.max_completion_tokens, model.max_tokens, model.max_output_length)
+    ?? Math.min(16384, Math.max(1, Math.floor(context / 2)));
+  return { context, output };
+}
 export function serviceProvider(service, models) {
   const url = service.url.replace(/\/+$/, '');
   return {
@@ -72,10 +79,11 @@ export function serviceProvider(service, models) {
     options: { baseURL: service.api === 'anthropic-messages' && !url.endsWith('/v1') ? `${url}/v1` : url, apiKey: service.key ?? 'none' },
     models: Object.fromEntries(models.map(model => [model.id, {
       name: model.id,
-      // /models commonly has no limits. OpenCode's default of zero would compact immediately; use conservative limits
-      // unless the service supplies them. Do not guess image support or reasoning settings from a model's name.
-      limit: { context: positive(model.context_length) ? model.context_length : 32768,
-        output: positive(model.max_output_tokens) ? model.max_output_tokens : 4096 },
+      // /models often omits limits. OpenCode's default of zero would compact immediately, and a context under 32000 or so
+      // makes OpenCode reserve a fixed 16000 tokens (leaving ~16.7k at 32768, less than the prompt and tools take), so
+      // fall back to 128000 / 16384, in line with current coding models. Any valid limit the service gives is kept as is;
+      // a fallback output is never above half the context. Do not guess image support or reasoning from a model's name.
+      limit: limits(model),
     }])),
   };
 }

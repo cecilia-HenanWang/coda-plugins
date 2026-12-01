@@ -57,9 +57,42 @@ test('native providers select the correct SDK and use explicit service credentia
     assert.equal(serviceProvider({ ...service, api, key: 'own-key' }, []).options.apiKey, 'own-key');
   }
   assert.equal(serviceProvider({ ...service, api: 'anthropic-messages', url: 'https://example.com/' }, []).options.baseURL, 'https://example.com/v1');
-  assert.deepEqual(serviceProvider(service, [{ id: 'm' }]).models.m.limit, { context: 32768, output: 4096 });
+  assert.deepEqual(serviceProvider(service, [{ id: 'm' }]).models.m.limit, { context: 128000, output: 16384 });
   assert.equal(providerId('magpie/openai'), 'coda-magpie.openai');
   assert.notEqual(providerId('a-b/c'), providerId('a/b-c'));
+});
+
+test('model limits: fallback 128000/16384, explicit values kept, fallback output within half the context, aliases fall through invalid values', () => {
+  const limit = model => serviceProvider(service, [{ id: 'm', ...model }]).models.m.limit;
+  assert.deepEqual(limit({}), { context: 128000, output: 16384 });
+  assert.deepEqual(limit({ context_length: 8192 }), { context: 8192, output: 4096 });
+  assert.deepEqual(limit({ context_length: 32768 }), { context: 32768, output: 16384 });
+  assert.deepEqual(limit({ context_length: 1 }), { context: 1, output: 1 });
+  assert.deepEqual(limit({ context_length: 8192, max_output_tokens: 2048 }), { context: 8192, output: 2048 });
+  assert.deepEqual(limit({ max_output_tokens: 2048 }), { context: 128000, output: 2048 });
+  const bad = [0, -1, 1.5, '4096', null, NaN, Number.MAX_SAFE_INTEGER + 1];
+  const contexts = ['context_length', 'context_window', 'max_model_len', 'max_input_tokens', 'meta.n_ctx_train'];
+  const set = (model, key, value) => { const [a, b] = key.split('.'); if (b) (model[a] ??= {})[b] = value; else model[a] = value; return model; };
+  contexts.forEach((key, at) => {
+    for (const value of bad) {
+      const model = set({}, key, value);
+      contexts.slice(at + 1).forEach((next, i) => set(model, next, 1000 * (at + i + 2)));
+      assert.equal(limit(model).context, at === contexts.length - 1 ? 128000 : 1000 * (at + 2), `${key}=${String(value)}`);
+    }
+  });
+  const all = {};
+  contexts.forEach((key, at) => set(all, key, 1000 * (at + 1)));
+  assert.equal(limit(all).context, 1000, 'highest priority wins');
+  assert.equal(limit({ max_input_tokens: 4096, max_output_tokens: 1024 }).context, 4096, 'input and output are not added');
+  const outputs = ['max_output_tokens', 'max_completion_tokens', 'max_tokens', 'max_output_length'];
+  outputs.forEach((key, at) => {
+    for (const value of bad) {
+      const model = { context_length: 65536, [key]: value };
+      outputs.slice(at + 1).forEach((next, i) => { model[next] = 100 * (at + i + 2); });
+      assert.equal(limit(model).output, at === outputs.length - 1 ? 16384 : 100 * (at + 2), `${key}=${String(value)}`);
+    }
+  });
+  assert.equal(limit(Object.fromEntries(outputs.map((key, at) => [key, 100 * (at + 1)]))).output, 100, 'highest priority wins');
 });
 
 test('only the child inline config changes: native providers, default model and other settings survive, including on discovery failure', async () => {
@@ -97,7 +130,16 @@ test('with the plugin\'s state directory, a service that cannot list its models 
   const env = { ...provided(), CODA_PLUGIN_STATE: state };
   await providerEnvironment(env, async () => Response.json({ data: [{ id: 'vendor/model', context_length: 65536 }] }));
   const result = await providerEnvironment(env, async () => new Response('', { status: 503 }));
-  assert.deepEqual(JSON.parse(result.OPENCODE_CONFIG_CONTENT).provider['coda-magpie.openai'].models['vendor/model'].limit, { context: 65536, output: 4096 });
+  assert.deepEqual(JSON.parse(result.OPENCODE_CONFIG_CONTENT).provider['coda-magpie.openai'].models['vendor/model'].limit, { context: 65536, output: 16384 });
+});
+
+test('a bare { id } entry read back from an old last-listed cache gets the new fallback limits', async t => {
+  const state = mkdtempSync(join(tmpdir(), 'coda-opencode-state-'));
+  t.after(() => rmSync(state, { recursive: true, force: true }));
+  const env = { ...provided(), CODA_PLUGIN_STATE: state };
+  await providerEnvironment(env, async () => Response.json({ data: [{ id: 'vendor/model' }] }));
+  const result = await providerEnvironment(env, async () => new Response('', { status: 503 }));
+  assert.deepEqual(JSON.parse(result.OPENCODE_CONFIG_CONTENT).provider['coda-magpie.openai'].models['vendor/model'].limit, { context: 128000, output: 16384 });
 });
 
 test('service data stays literal through OpenCode interpolation, including model keys, names, quotes and backslashes', async () => {
