@@ -36,7 +36,11 @@ export function ruleEffect(permissions, action, resources, fold = ['external_dir
   return effects.includes('deny') ? 'deny' : effects.includes('ask') ? 'ask' : 'allow';
 }
 
-// Whether `coda-manual` lets a request through without asking: the reading actions, but for environment files. Only what
-// both ways of matching paths allow, so `.ENV` asks (2.4.3) and so does `.env.EXAMPLE` (2.1.4): of the example file, only
-// exactly `*.env.example` is plain source.
-export const manualAllows = (action, resources) => [true, false].every(fold => ruleEffect(CODA_MODES[MANUAL].permissions, action, resources, fold) === 'allow');
+// Whether `coda-manual` lets a request through without asking: the reading actions, but for environment files. Paths
+// ignore case in 2.4.3 and not in 2.1.4, so a path that matches `*.env` or `*.env.*` in either way asks unless it is
+// exactly (with case) `*.env.example`, the one plain source file; anything else is as the rules say, case-sensitively.
+export const manualAllows = (action, resources) => {
+  const permissions = CODA_MODES[MANUAL].permissions;
+  const sensitive = resource => (pattern(resource, '*.env', true) || pattern(resource, '*.env.*', true)) && !pattern(resource, '*.env.example', false);
+  return !(action === 'read' && resources.some(sensitive)) && ruleEffect(permissions, action, resources, false) === 'allow';
+};

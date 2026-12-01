@@ -75,7 +75,10 @@ readLines(process.stdin).on('line', line => {
 }).on('close', () => { stopping = true; cli.stdin.end(); });
 readLines(cli.stdout).on('line', line => {
   const message = parse(line);
-  if (message) for (const next of children.fromAgent(requested.fromAgent(foldThoughtIntoOutput(classifyOpenCodeError(retries.fromAgent(sessions.fromAgent(message))))))) {
+  // Modes are tracked after `children` has given a native child's permission request to the child, so that it is the
+  // child's own mode, not its root's, that decides whether "always allow" is offered.
+  if (message) for (const reported of children.fromAgent(requested.fromAgent(foldThoughtIntoOutput(classifyOpenCodeError(retries.fromAgent(message)))))) {
+    const next = sessions.fromAgent(reported);
     shells.fromAgent(next);
     say(opencodeDisplayNames(groupedModels(next, names)));
   }

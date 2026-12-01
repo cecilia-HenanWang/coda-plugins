@@ -3,13 +3,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createServer } from 'node:net';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CODA_MODES, MANUAL, manualAllows, ruleEffect } from '../../../plugins/opencode/agent/modes.mjs';
 import { modeEnvironment } from '../../../plugins/opencode/agent/mode-config.mjs';
 import { opencodeDisplayNames } from '../../../plugins/opencode/agent/display.mjs';
 import { ModeSessions } from '../../../plugins/opencode/agent/mode-sessions.mjs';
+import { OpenCodeChildren } from '../../../plugins/opencode/agent/children.mjs';
 import { providerEnvironment } from '../../../plugins/opencode/agent/providers.mjs';
 import { shellEnvironment } from '../../../plugins/opencode/agent/shell-channel.mjs';
 import plugin from '../../../plugins/opencode/runtime/server.mjs';
@@ -233,7 +234,7 @@ test('a saved approval turns a coda-manual ask back into an ask, but never a den
   const { evaluate, lookups } = await nativePlugin(t);
   const event = (agent, action, effect, ...resources) => ({ sessionID: 'ses', agent, action, resources: resources.length ? resources : ['*'], effect });
   for (const [action, resource] of [['shell', 'echo hi'], ['edit', '/work/a.ts'], ['external_directory', '/etc/*'], ['webfetch', 'https://example.com'], ['subagent', 'explore'], ['mcp_tool', '*'], ['read', '/work/.env'], ['read', '/work/.env.local'],
-    ['read', '/work/.ENV'], ['read', '/work/.Env.Local'], ['read', '/work/.env.EXAMPLE']])
+    ['read', '/work/.ENV'], ['read', '/work/.Env.Local'], ['read', '/work/.env.EXAMPLE'], ['read', '/work/.Env.Example'], ['read', '/work/.ENV.EXAMPLE'], ['read', '/work/.ENV.example']])
     assert.equal((await evaluate(event(MANUAL, action, 'allow', resource))).effect, 'ask', `${action} ${resource}`);
   assert.equal((await evaluate(event(MANUAL, 'read', 'allow', '/work/a.ts', '/work/.env'))).effect, 'ask');
   for (const [action, resource] of [['read', '/work/src/a.ts'], ['read', '/work/.env.example'], ['glob', '*.ts'], ['grep', 'TODO'], ['question', '*']])
@@ -264,7 +265,7 @@ test('the evaluate hook goes away with the plugin', async t => {
 });
 
 test('environment files ask however 2.1.4 (case-sensitive) or 2.4.3 (case-insensitive) matches them; only `*.env.example` itself is plain', () => {
-  for (const resource of ['/work/.env', '/work/.ENV', '/work/.Env.local', '/work/.ENV.local', '/work/.env.EXAMPLE', '/work/.env.Example', '/work/.env.example.bak'])
+  for (const resource of ['/work/.env', '/work/.ENV', '/work/.Env.local', '/work/.ENV.local', '/work/.env.EXAMPLE', '/work/.env.Example', '/work/.Env.Example', '/work/.ENV.EXAMPLE', '/work/.ENV.example', '/work/.env.example.bak'])
     assert.equal(manualAllows('read', [resource]), false, resource);
   for (const resource of ['/work/.env.example', '/work/a.ts', '/work/environment.md']) assert.equal(manualAllows('read', [resource]), true, resource);
   assert.equal(manualAllows('read', ['/work/a.ts', '/work/.env.EXAMPLE']), false);
@@ -278,4 +279,22 @@ test('environment files ask however 2.1.4 (case-sensitive) or 2.4.3 (case-insens
 test('one list says what coda-manual allows: the hook and the rules cannot differ', () => {
   for (const [action, resource] of [['read', 'a.ts'], ['read', '.env'], ['read', '.env.example'], ['edit', 'a.ts'], ['grep', '*']])
     assert.equal(manualAllows(action, [resource]), effect(MANUAL, action, resource) === 'allow');
+});
+
+test('a native child of a coda-manual session keeps "always allow" when children has given it its request; the parent loses it', () => {
+  const source = readFileSync(new URL('../../../plugins/opencode/agent/entry.mjs', import.meta.url), 'utf8');
+  assert.ok(source.indexOf('children.fromAgent(') < source.indexOf('sessions.fromAgent('), 'entry.mjs tracks modes after children has attributed the request');
+  const children = new OpenCodeChildren(), modes = new ModeSessions();
+  const relay = message => children.fromAgent(message).map(next => modes.fromAgent(next));
+  const request = { jsonrpc: '2.0', id: 0, method: 'initialize', params: {} };
+  children.fromCoda(request);
+  relay({ jsonrpc: '2.0', id: 0, result: { agentCapabilities: { _meta: { 'opencode/child-session-updates': true } } } });
+  const created = { jsonrpc: '2.0', id: 1, method: 'session/new', params: {} };
+  children.fromCoda(created); modes.fromCoda(created);
+  relay({ jsonrpc: '2.0', id: 1, result: { sessionId: 'root', modes: { currentModeId: MANUAL, availableModes: [] } } });
+  const fromChild = { ...ask('root'), params: { ...ask('root').params, toolCall: { toolCallId: 't', _meta: { 'opencode/child-session': { id: 'child', parentID: 'root', title: 'general' } } } } };
+  const kept = relay(fromChild).find(message => message.method === 'session/request_permission');
+  assert.equal(kept.params.sessionId, 'child');
+  assert.deepEqual(kept.params.options, options, 'the child is not in coda-manual itself');
+  assert.deepEqual(relay(ask('root'))[0].params.options.map(o => o.optionId), ['once', 'no'], 'the parent session still loses it');
 });

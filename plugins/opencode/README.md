@@ -13,6 +13,7 @@ OpenCode Agent：接入原生子会话的状态、过程与停止，跟踪后台
 | `coda-auto` | 自动 | 工作区内的读写、执行、联网与技能自动放行，工作区外（`external_directory`）、`.env` 类文件（`.env.example` 除外，路径大小写匹配随 OpenCode 版本）、子 Agent（`subagent`）与其他工具需要批准，并遵循 OpenCode 项目中已保存的持久批准（防穿透钩子只作用于 `coda-manual`） |
 | `coda-full` | 完全放开 | 全部放行，只受 OpenCode 的强制策略限制 |
 
+- `.env` 类文件的读取限制沿用 OpenCode 默认机制，仅作用于 `read` 工具；`grep` 按搜索表达式而非文件路径判权，在 `coda-safe` / `coda-manual` / `coda-auto` 中保持放行以便正常搜索代码（受 OpenCode 与 ripgrep 的忽略规则制约）。
 - 短名：ACP 列出模式的各处（会话开启、切换答复、实时更新）给四档加 `_meta.coda.shortName`（`agent/display.mjs`）；`build`、`plan` 与用户 Agent 的 ID 和名称不动，模式 ID 也不动。
 - `coda-auto` 对 `subagent` 保持询问：OpenCode 按子 Agent 的 ID 判断这项权限，而内置的 `explore` 按自己的规则就能执行任意命令、读工作区外的文件，放行它会绕开本档要问的事。
 - `coda-manual` 防项目级持久批准穿透：OpenCode 把「始终允许」存给整个项目、所有 Agent，之后会把别处的询问直接变成放行。`runtime/server.mjs` 的原生插件用 `permission.evaluate` 钩子，在会话的 Agent 是 `coda-manual` 时，把本档不自动放行的请求重新改回询问（拒绝不动）；入口（`agent/mode-sessions.mjs`）还在这类会话的 `session/request_permission` 里去掉 `allow_always` 选项，只留一次允许与拒绝，不让它看起来像一个会生效的选择。
