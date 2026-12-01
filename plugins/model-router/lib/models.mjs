@@ -42,12 +42,13 @@ const OUTPUT = ['max_output_tokens', 'max_completion_tokens', 'max_tokens', 'max
 // 按优先顺序取第一个正的安全整数；无效值往后回退。
 const positive = (item, names) => names.map(name => item[name]).find(value => Number.isSafeInteger(value) && value > 0);
 
-// 返回按 id 去重的 Map<id, { context_length?, max_output_tokens? }>，不截断个数（单页字节数与页数上限已界定内存）；失败抛 Error（消息里没有上游的头或正文）。
+// 返回 `{ models, complete }`：models 是按 id 去重的 Map<id, { context_length?, max_output_tokens? }>，不截断个数（单页字节数与页数上限已界定内存）；
+// complete 为 false 表示 Anthropic 分页没翻完（到页数上限仍 has_more，或 has_more 却没有合法 last_id：缺失、空串或与上一页相同）。失败抛 Error（消息里没有上游的头或正文）。
 export async function fetchModels(leaf, { fetch = globalThis.fetch, timers = { set: setTimeout, clear: clearTimeout }, limits = {}, signal } = {}) {
   const used = { fetch, timers, signal, limits: { ...LIMITS, ...limits } };
   const anthropic = leaf.kind === ANTHROPIC, base = upstreamUrl(leaf, anthropic ? '/v1/models' : '/models');
   const models = new Map();
-  let after = null;
+  let after = null, complete = true;
   for (let page = 0; page < (anthropic ? used.limits.pages : 1); page++) {
     const url = anthropic ? `${base}?limit=${used.limits.pageSize}${after ? `&after_id=${encodeURIComponent(after)}` : ''}` : base;
     const body = await getJson(url, HEADERS[leaf.kind], used);
@@ -57,13 +58,14 @@ export async function fetchModels(leaf, { fetch = globalThis.fetch, timers = { s
       const context = positive(item, CONTEXT), output = positive(item, OUTPUT);
       models.set(item.id, { ...(context && { context_length: context }), ...(output && { max_output_tokens: output }) });
     }
-    if (!anthropic || body.has_more !== true || typeof body.last_id !== 'string') break;
+    if (!anthropic || body.has_more !== true) break;
+    if (typeof body.last_id !== 'string' || !body.last_id || body.last_id === after || page + 1 === used.limits.pages) { complete = false; break; }
     after = body.last_id;
   }
-  return models;
+  return { models, complete };
 }
 
 // 返回去重、排序、至多 `limits.ids` 个型号名；失败抛 Error。
 export async function fetchModelIds(leaf, options = {}) {
-  return [...(await fetchModels(leaf, options)).keys()].sort().slice(0, options.limits?.ids ?? LIMITS.ids);
+  return [...(await fetchModels(leaf, options)).models.keys()].sort().slice(0, options.limits?.ids ?? LIMITS.ids);
 }

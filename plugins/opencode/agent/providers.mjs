@@ -65,7 +65,7 @@ async function askModels({ api, url, key }, fetcher) {
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const firstPositive = (...values) => values.find(positive);
 function limits(model) {
-  const context = firstPositive(model.context_length, model.context_window, model.max_model_len, model.max_input_tokens, model.meta?.n_ctx_train) ?? 128000;
+  const context = firstPositive(model.context_length, model.context_window, model.max_model_len, model.max_input_tokens) ?? 128000;
   const output = firstPositive(model.max_output_tokens, model.max_completion_tokens, model.max_tokens, model.max_output_length)
     ?? Math.min(16384, Math.max(1, Math.floor(context / 2)));
   return { context, output };

@@ -71,8 +71,8 @@ test('model limits: fallback 128000/16384, explicit values kept, fallback output
   assert.deepEqual(limit({ context_length: 8192, max_output_tokens: 2048 }), { context: 8192, output: 2048 });
   assert.deepEqual(limit({ max_output_tokens: 2048 }), { context: 128000, output: 2048 });
   const bad = [0, -1, 1.5, '4096', null, NaN, Number.MAX_SAFE_INTEGER + 1];
-  const contexts = ['context_length', 'context_window', 'max_model_len', 'max_input_tokens', 'meta.n_ctx_train'];
-  const set = (model, key, value) => { const [a, b] = key.split('.'); if (b) (model[a] ??= {})[b] = value; else model[a] = value; return model; };
+  const contexts = ['context_length', 'context_window', 'max_model_len', 'max_input_tokens'];
+  const set = (model, key, value) => { model[key] = value; return model; };
   contexts.forEach((key, at) => {
     for (const value of bad) {
       const model = set({}, key, value);
@@ -80,6 +80,7 @@ test('model limits: fallback 128000/16384, explicit values kept, fallback output
       assert.equal(limit(model).context, at === contexts.length - 1 ? 128000 : 1000 * (at + 2), `${key}=${String(value)}`);
     }
   });
+  assert.equal(limit({ meta: { n_ctx_train: 4096 } }).context, 128000, 'training window is not the serving window');
   const all = {};
   contexts.forEach((key, at) => set(all, key, 1000 * (at + 1)));
   assert.equal(limit(all).context, 1000, 'highest priority wins');

@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { activate, deactivate } from '../../../plugins/model-router/main.mjs';
 import { fetchModelIds, fetchModels } from '../../../plugins/model-router/lib/models.mjs';
+import { LeafMetadata } from '../../../plugins/model-router/lib/metadata.mjs';
 import { revisionOf } from '../../../plugins/model-router/lib/revision.mjs';
 import { Cooldowns, RouterServer } from '../../../plugins/model-router/lib/router.mjs';
 import { FakeTimers, createHarness, groups, json, leaf, settle, snapshot, upstream, waitFor } from './harness.mjs';
@@ -25,7 +26,8 @@ test('fetchModels：窗口字段按别名优先级解析，非法值回退，不
     { id: '' }, { notId: 1 },
   ] }));
   t.after(() => up.close());
-  const models = await fetchModels(leaf(1, `${up.url}/v1`));
+  const { models, complete } = await fetchModels(leaf(1, `${up.url}/v1`));
+  assert.ok(complete);
   assert.deepEqual([...models], [
     ['a', { context_length: 100, max_output_tokens: 10 }],
     ['b', { context_length: 300, max_output_tokens: 30 }],
@@ -40,7 +42,7 @@ test('fetchModels 不截断个数；fetchModelIds 仍排序、去重并截到 20
   const up = await upstream(json(200, { data }));
   t.after(() => up.close());
   const target = leaf(1, up.url);
-  const models = await fetchModels(target);
+  const { models } = await fetchModels(target);
   assert.equal(models.size, 2501);
   assert.deepEqual(models.get('zzz-last'), { context_length: 5 });
   const ids = await fetchModelIds(target);
@@ -129,9 +131,9 @@ async function launch(t, { leaves, spec, options = {}, listing }) {
 const limitsOf = async (h, id) => { const { context_length: c, max_output_tokens: o } = await h.entry(id); return [c, o]; };
 const quiet = () => new Promise(resolve => setTimeout(resolve, 60));
 
-test('端到端：多成员取最小值；排除停用成员与 paidFallback 关闭的付费层，且不去拉它们；开 paidFallback 后计入并联动 revision', async t => {
+test('端到端：在线成员全部有值才公布最小值（先到的大窗口不提前公布）；排除停用成员与 paidFallback 关闭的付费层，且不去拉它们；开 paidFallback 后计入并联动 revision', async t => {
   const ups = await fleet(t, {
-    1: [model('m', { context_length: 1000, max_output_tokens: 100 })], 2: [model('m', { context_window: 500 })],
+    1: [model('m', { context_length: 100, max_output_tokens: 100 })], 2: [model('m', { context_window: 500, max_output_tokens: 700 })],
     3: [model('m', { context_length: 10 })], 4: [model('m', { context_length: 5 })],
   });
   ups[1].mode = 'hold'; ups[2].mode = 'hold';
@@ -141,18 +143,30 @@ test('端到端：多成员取最小值；排除停用成员与 paidFallback 关
   const initial = openai.revision;   // 上游都挂着：无上限的基准
   await waitFor(() => ups[1].held.length === 1 && ups[2].held.length === 1, '两个叶子的请求都到了');
   ups[2].release();
-  await waitFor(async () => (await limitsOf(h))[0] === 500, '叶子 2 先到');
-  assert.deepEqual(await limitsOf(h), [500, undefined]);
+  await quiet();   // 叶子 2 已回答，叶子 1 仍挂着
+  assert.deepEqual(await limitsOf(h), [undefined, undefined]);   // 叶子 1（小窗口）还没返回：不提前公布叶子 2 的大窗口
+  assert.equal(openai.revision, initial);
   ups[1].release();
   await waitFor(async () => (await limitsOf(h)).every(Boolean), '叶子 1 也到');
-  assert.deepEqual(await limitsOf(h), [500, 100]);   // 窗口取最小，输出上限只有叶子 1 知道，取已知的
+  assert.deepEqual(await limitsOf(h), [100, 100]);
   assert.notEqual(openai.revision, initial);
   assert.equal(responses.updates.length + anthropic.updates.length, 0);
   assert.equal(ups[3].requests.length + ups[4].requests.length, 0);
   await h.call('save', { groups: groups({ g: { ...spec.g, paidFallback: true } }) });
   await waitFor(async () => (await limitsOf(h))[0] === 5, '付费层计入');
+  assert.deepEqual(await limitsOf(h), [5, undefined]);   // 叶子 4 不报输出上限，该字段随之省略
   assert.equal(ups[4].requests.length, 1);
   assert.equal(ups[3].requests.length, 0);
+});
+
+test('端到端：两个字段逐一独立公布：在线叶子缺某字段就只省略该字段', async t => {
+  const ups = await fleet(t, {
+    1: [model('m', { context_length: 1000 })], 2: [model('m', { context_length: 500, max_output_tokens: 50 })],
+  });
+  const h = await launch(t, { leaves: [leaf(1, ups[1].url), leaf(2, ups[2].url)], spec: { g: { tiers: free([[1, 'm'], [2, 'm']]) } } });
+  await waitFor(async () => (await limitsOf(h))[0] === 500, '窗口公布');
+  await quiet();
+  assert.deepEqual(await limitsOf(h), [500, undefined]);
 });
 
 test('端到端：叶子暂时离线保留同身份缓存（不向上跳变，期间不发请求），恢复在线后重拉', async t => {
@@ -179,6 +193,48 @@ test('端到端：启动时已有离线叶子不影响其他在线叶子提供�
   assert.equal(ups[2].requests.length, 0);
 });
 
+test('端到端：Anthropic 列表分页没翻完（页数上限仍 has_more，或 last_id 缺失、为空串、与上一页相同）时，刷新不丢已有但移出前几页的型号', async t => {
+  for (const mode of ['cap', 'missing', 'empty', 'repeat']) {
+    const state = { calls: 0, full: true };
+    const A = 'anthropic-messages';
+    const fetch = url => {
+      const items = [{ id: state.full ? 'first' : `r${state.calls++}`, context_length: 100 }];   // 每次调用的型号都不同，便于等到本轮写回
+      const more = { cap: { last_id: `x${state.calls}` }, missing: {}, empty: { last_id: '' }, repeat: { last_id: 'same' } }[mode];
+      const body = state.full ? { data: [{ id: 'old', context_length: 300 }, ...items], has_more: false } : { data: items, has_more: true, ...more };
+      return Promise.resolve(new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } }));
+    };
+    const timers = new FakeTimers(), clock = { t: 1_000 };
+    const current = leaf(1, 'http://127.0.0.1:1', { kind: A });
+    const policy = snapshot(1, 'a', { g: { api: A, tiers: free([[1, 'old']]) } });
+    const meta = new LeafMetadata({ getPolicy: () => policy, getLeaves: () => [current], onChange: () => {}, now: () => clock.t, timers, ttlMs: 60_000, retryMs: 5_000, listing: { fetch } });
+    meta.begin();
+    await waitFor(() => meta.limits('g', A).context_length === 300, `首次完整拉取（${mode}）`);
+    await waitFor(() => timers.live(60_000).length === 1, '排上 TTL 刷新');
+    state.full = false;
+    clock.t += 60_000;
+    timers.fire(60_000);
+    await waitFor(() => meta.cache.get(current.id).models.has('r0'), `截断的列表已合并（${mode}）`);
+    assert.deepEqual(meta.limits('g', A), { context_length: 300 }, mode);   // old 不在本次返回里，仍保留
+    assert.equal(state.calls, mode === 'cap' ? 3 : mode === 'repeat' ? 2 : 1, `${mode} 的页数`);
+    meta.stop();
+    state.full = true;
+  }
+});
+
+test('fetchModels：complete 仅在 Anthropic 分页翻完时为 true', async t => {
+  const pages = [{ data: [{ id: 'a' }], has_more: true, last_id: 'a' }, { data: [{ id: 'b' }], has_more: true, last_id: 'b' }, { data: [{ id: 'c' }], has_more: true, last_id: 'c' }];
+  const make = bodies => { let n = 0; return () => Promise.resolve(new Response(JSON.stringify(bodies[Math.min(n++, bodies.length - 1)]), { status: 200 })); };
+  const target = kind => leaf(1, 'http://127.0.0.1:1', { kind });
+  const capped = await fetchModels(target('anthropic-messages'), { fetch: make(pages) });
+  assert.equal(capped.complete, false);
+  assert.deepEqual([...capped.models.keys()], ['a', 'b', 'c']);
+  assert.equal((await fetchModels(target('anthropic-messages'), { fetch: make([{ data: [{ id: 'a' }], has_more: true }]) })).complete, false);
+  const empty = make([{ data: [{ id: 'a' }], has_more: true, last_id: '' }]);
+  assert.equal((await fetchModels(target('anthropic-messages'), { fetch: empty })).complete, false);
+  assert.equal((await fetchModels(target('anthropic-messages'), { fetch: make([pages[0], { data: [{ id: 'b' }], has_more: false }]) })).complete, true);
+  assert.equal((await fetchModels(target('openai-completions'), { fetch: make([pages[0]]) })).complete, true);
+});
+
 test('端到端：叶子的 stamp 或 url 变化、叶子被移除都清掉旧缓存', async t => {
   const ups = await fleet(t, { 1: [model('m', { context_length: 1000 })], 2: [model('m', { context_length: 500 })] });
   const spec = { g: { tiers: free([[1, 'm'], [2, 'm']]) } };
@@ -186,7 +242,7 @@ test('端到端：叶子的 stamp 或 url 变化、叶子被移除都清掉旧�
   await waitFor(async () => (await limitsOf(h))[0] === 500, '取到上限');
   ups[2].mode = 'fail';
   h.services.change([leaf(1, ups[1].url), { ...leaf(2, ups[2].url), stamp: 'v2' }]);
-  await waitFor(async () => (await limitsOf(h))[0] === 1000, 'stamp 变了，旧值不再沿用');
+  await waitFor(async () => (await limitsOf(h))[0] === undefined, 'stamp 变了，旧值不再沿用，新身份拉取失败期间不公布');
   ups[2].mode = 'ok';
   h.services.change([leaf(1, ups[1].url), leaf(2, ups[2].url)]);   // 回到旧 stamp 也是新身份，重新拉
   await waitFor(async () => (await limitsOf(h))[0] === 500, '重新拉到');

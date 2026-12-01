@@ -6,20 +6,25 @@ export const METADATA = { ttlMs: 5 * 60_000, retryMs: 15_000, concurrency: 4 };
 const message = error => String(error?.message ?? error).slice(0, 200);
 export const identityOf = leaf => `${leaf.kind}\0${leaf.url}\0${leaf.stamp ?? ''}`;
 
-// 组在某接口下的上限：对候选成员（忽略冷却，含暂时离线但同身份已有缓存的叶子）里已知的值各自取最小，没有已知的就省略该字段。
+// 组在某接口下的上限，两个字段各自独立：候选成员（忽略冷却，含暂时离线但同身份已有缓存的叶子）里只要有在线成员还没有该字段的值
+// （在途、失败或上游没给），就省略该字段，免得小窗口成员未知时被别的成员提前公布出偏大的值；否则取已知值的最小，都未知也省略。
 export function groupLimits(policy, leaves, name, api, cache) {
   const byId = new Map(leaves.map(leaf => [leaf.id, leaf]));
-  const seen = new Set(), limits = {};
+  const seen = new Set(), candidates = [];
   for (const { members } of eligibleTiers(policy, name, api, byId)) {
     for (const { member, leaf } of members) {
       const same = `${member.leafId}\0${member.model}`;
       if (seen.has(same)) continue;
       seen.add(same);
-      const entry = cache.get(leaf.id), found = entry?.key === identityOf(leaf) ? entry.models?.get(member.model) : null;
-      for (const field of ['context_length', 'max_output_tokens']) {
-        if (found?.[field] !== undefined) limits[field] = Math.min(limits[field] ?? Infinity, found[field]);
-      }
+      const entry = cache.get(leaf.id);
+      candidates.push({ online: leaf.offline !== true, found: entry?.key === identityOf(leaf) ? entry.models?.get(member.model) : null });
     }
+  }
+  const limits = {};
+  for (const field of ['context_length', 'max_output_tokens']) {
+    if (candidates.some(({ online, found }) => online && found?.[field] === undefined)) continue;
+    const known = candidates.flatMap(({ found }) => found?.[field] === undefined ? [] : [found[field]]);
+    if (known.length) limits[field] = Math.min(...known);
   }
   return limits;
 }
@@ -90,11 +95,13 @@ export class LeafMetadata {
   async pull(leaf, entry) {
     const controller = new AbortController();
     this.inflight.set(leaf.id, controller);
-    let models = null, failure = null;
-    try { models = await this.fetchModels(leaf, { ...this.listing, signal: controller.signal }); } catch (error) { failure = error; }
+    let listed = null, failure = null;
+    try { listed = await this.fetchModels(leaf, { ...this.listing, signal: controller.signal }); } catch (error) { failure = error; }
     if (this.inflight.get(leaf.id) !== controller) return;   // 已作废（叶子离线、移除、身份变了或已停用）：什么都不写
     this.inflight.delete(leaf.id);
-    if (models) {
+    if (listed) {
+      // 列表没翻完（Anthropic 分页被截）时以旧缓存为底本合并，不因没翻到就丢掉已知型号。
+      const models = listed.complete || !entry.models ? listed.models : new Map([...entry.models, ...listed.models]);
       Object.assign(entry, { models, fetchedAt: this.now(), failures: 0, nextRetryAt: 0 });
       this.onChange();
     } else {
