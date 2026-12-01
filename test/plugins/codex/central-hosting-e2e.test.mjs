@@ -23,7 +23,7 @@ import { substituted } from '../substitute.mjs';
 import { startAccountBridge } from '../../../plugins/codex/agent/accounts.mjs';
 import { remoteRefusal } from '../../../plugins/codex/lib/config.mjs';
 import { SignInAgain } from '../../../plugins/codex/lib/errors.mjs';
-import { CodexHub } from '../../../plugins/codex/lib/hub.mjs';
+import { CodexHub, serveAccountPool } from '../../../plugins/codex/lib/hub.mjs';
 import { ADDRESS, AccountIpcServer, createIpcAccountSource, ipcRequest, isDown } from '../../../plugins/codex/lib/ipc.mjs';
 import { CodexRemote } from '../../../plugins/codex/lib/remote.mjs';
 import { KIND } from '../../../plugins/codex/lib/wire.mjs';
@@ -254,9 +254,10 @@ async function centre(t, deps) {
   const mock = createMockCoda({ plugin: { id: 'codex', state: temp('coda-state-'), protocols } });
   const hub = new CodexHub(mock.coda, deps);
   await hub.start();
+  const served = await serveAccountPool(mock.coda, () => hub);
   const socket = temp('coda-centre-'), ipc = new AccountIpcServer(socket, hub);
   await ipc.start();
-  t.after(async () => { await ipc.stop(); await hub.stop(); mock.close(); });
+  t.after(async () => { await ipc.stop(); await hub.stop(); served.dispose(); mock.close(); });
   const [record] = await mock.coda.list(KIND, { scope: 'local' });
   return { mock, hub, record, socket, id: 'centre' };
 }

@@ -8,6 +8,7 @@ import { AccountPool } from './pool.mjs';
 import { Fault } from './errors.mjs';
 import { KEY, KIND, MAX_BODY, NoAccount, PLUGIN, asFault, said, statusOf } from './wire.mjs';
 
+const NOT_HOSTED = '这台机器未开启 Codex 空间集中托管';
 const HEADERS = { 'content-type': 'application/json', 'cache-control': 'no-store' };
 const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: HEADERS });
 const refuse = (status, code, message) => reply(status, { error: { code, message } });
@@ -20,20 +21,13 @@ export class CodexHub {
     this.chosen = chosen; this.list = list; this.peekAccounts = peekAccounts; this.selection = selection;
     this.pool = new AccountPool({ at: this.at, leaseTokens,
       readQuota: (account, here) => withManagedAccount(account, server => server.request('account/rateLimits/read'), here), ...poolOptions });
-    this.served = []; this.published = null; this.recorded = false; this.running = false; this.syncing = Promise.resolve();
+    this.published = null; this.recorded = false; this.running = false; this.syncing = Promise.resolve();
   }
   async start() {
     const { coda } = this;
     // From here a record of ours may be there (an earlier run's, or the one about to be written), until it is deleted.
     this.running = true; this.recorded = true;
-    this.served.push(await coda.stream(KIND, 'tokens', (request, ctx) => this.tokens(request, ctx)));
-    this.served.push(coda.handle(KIND, 'status', (input, ctx) => { this.admit(ctx?.caller); return this.status(); }));
-    this.served.push(coda.handle(KIND, 'report-fault', (input, ctx) => { this.admit(ctx?.caller); return this.reportFault(input); }));
     await this.syncStatus();
-  }
-  // Only this plugin's own other half asks: not a permission, but nothing else is answered.
-  admit(caller) {
-    if (caller?.plugin !== PLUGIN) throw this.coda.error('forbidden', '托管中心只收 Codex 插件自己的来访', { effects: 'none' });
   }
   async selected() {
     try { return await this.chosen(this.at); } catch (error) { throw error instanceof Fault ? error : new NoAccount(); }
@@ -93,9 +87,10 @@ export class CodexHub {
     return Buffer.concat(chunks).toString('utf8');
   }
   // One request, one answer. The body is read whole before anything is said (a stream is one way at a time).
-  async tokens(request, { caller }) {
-    this.admit(caller);
+  async tokens(request) {
     const text = await this.#body(request);
+    // The request body may take a while: by now this machine may no longer be the centre.
+    if (!this.running) throw this.coda.error('not_found', NOT_HOSTED, { effects: 'none' });
     if (text === null) return refuse(413, 'too_large', `请求超过 ${MAX_BODY} 字节`);
     let input;
     try { input = JSON.parse(text); } catch { return refuse(400, 'invalid_input', '请求不是 JSON'); }
@@ -110,19 +105,39 @@ export class CodexHub {
       return reply(statusOf(fault), { error: fault.toJSON() });
     }
   }
-  // Each step is its own: the stream and the handlers are withdrawn first, then the record, and what could not be withdrawn is kept
-  // for the next try (a failure is thrown after the rest was done).
+  // Not serving any more as soon as it is told to stop; the record is withdrawn after what is under way ends (it publishes nothing
+  // now), so that no write comes after it. A record that could not be withdrawn is kept for the next try.
   async stop() {
     this.running = false;
-    // What is under way ends first (it publishes nothing now), so that no write comes after the record is withdrawn.
     await this.syncing;
-    const errors = [];
-    for (const served of [...this.served]) {
-      try { await served.dispose(); this.served.splice(this.served.indexOf(served), 1); } catch (error) { errors.push(error); }
-    }
     if (this.recorded) {
-      try { await this.coda.delete({ kind: KIND, key: KEY }); this.recorded = false; this.published = null; } catch (error) { errors.push(error); }
+      await this.coda.delete({ kind: KIND, key: KEY });
+      this.recorded = false; this.published = null;
     }
-    if (errors.length) throw errors[0];
   }
+}
+
+// The handlers and the stream of `codex/account-pool@1`, which the manifest declares whatever the mode: they are registered once,
+// for as long as the module lives, and answer for the centre that `current()` gives while it runs. Any other mode, or a centre
+// not started or already stopping, says so; only this plugin's own other half is answered in either case.
+export async function serveAccountPool(coda, current) {
+  const centre = caller => {
+    if (caller?.plugin !== PLUGIN) throw coda.error('forbidden', '托管中心只收 Codex 插件自己的来访', { effects: 'none' });
+    const hub = current();
+    if (!hub?.running) throw coda.error('not_found', NOT_HOSTED, { effects: 'none' });
+    return hub;
+  };
+  // Every one is withdrawn and waited for, whatever the others did; the first failure is thrown after all.
+  const withdraw = async list => {
+    const failed = [];
+    for (const one of list) try { await one.dispose(); } catch (error) { failed.push(error); }
+    if (failed.length) throw failed[0];
+  };
+  const served = [];
+  try {
+    served.push(await coda.stream(KIND, 'tokens', (request, ctx) => centre(ctx?.caller).tokens(request)));
+    served.push(coda.handle(KIND, 'status', (input, ctx) => centre(ctx?.caller).status()));
+    served.push(coda.handle(KIND, 'report-fault', (input, ctx) => centre(ctx?.caller).reportFault(input)));
+  } catch (error) { await withdraw(served).catch(() => {}); throw error; }
+  return { dispose: () => withdraw(served) };
 }

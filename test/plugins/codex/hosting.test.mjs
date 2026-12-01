@@ -14,7 +14,7 @@ import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { pluginDir } from '../plugin.mjs';
 import { activate, deactivate } from '../../../plugins/codex/main.mjs';
 import { QuotaExhaustedError, RateLimitError, SignInAgain } from '../../../plugins/codex/lib/errors.mjs';
-import { CodexHub } from '../../../plugins/codex/lib/hub.mjs';
+import { CodexHub, serveAccountPool } from '../../../plugins/codex/lib/hub.mjs';
 import { ADDRESS, AccountIpcServer, createIpcAccountSource, ipcRequest } from '../../../plugins/codex/lib/ipc.mjs';
 import { CodexRemote } from '../../../plugins/codex/lib/remote.mjs';
 import { KIND, MAX_BODY, MAX_LINE, NoAccount } from '../../../plugins/codex/lib/wire.mjs';
@@ -59,7 +59,8 @@ async function centre(t, { deps = accounts().deps, id = 'centre' } = {}) {
   const mock = createMockCoda({ plugin: { id: 'codex', state: temp('coda-state-'), protocols } });
   const hub = new CodexHub(mock.coda, deps);
   await hub.start();
-  t.after(async () => { await hub.stop(); mock.close(); });
+  const served = await serveAccountPool(mock.coda, () => hub);
+  t.after(async () => { await hub.stop(); served.dispose(); mock.close(); });
   const [record] = await mock.coda.list(KIND, { scope: 'local' });
   const ref = { kind: KIND, id: record.id };
   const post = (body, { caller = CODEX } = {}) => mock.stream(ref, 'tokens',
@@ -359,6 +360,101 @@ test('the module follows the mode setting: local runs nothing, host serves, remo
   await deactivate();
 });
 
+test('the operations and the stream the manifest declares are registered in every mode: refused as not hosted unless this machine is the centre', async t => {
+  const fake = accounts(), reads = [], deps = { ...fake.deps };
+  for (const name of ['chosen', 'list', 'peekAccounts', 'selection', 'leaseTokens']) deps[name] = (...args) => { reads.push(name); return fake.deps[name](...args); };
+  const state = temp('coda-state-'), mock = createMockCoda({ plugin: { id: 'codex', state, protocols }, settings: { 'codex.accountHosting': 'local' } });
+  const written = [], replace = mock.coda.replace;
+  mock.coda.replace = (kind, items) => { written.push(...items); return replace(kind, items); };
+  await activate(mock.coda, { hub: deps, remote: { timeoutMs: 0 } });
+  t.after(async () => { await deactivate(); mock.close(); });
+  const ref = { kind: KIND, id: 'x' };
+  const fault = { accountId: ACCOUNT, kind: 'rate_limited' };
+  const post = caller => mock.stream(ref, 'tokens', new Request('http://stream/', { method: 'POST', body: JSON.stringify({ op: 'selected' }), duplex: 'half' }), { caller });
+  const notHosted = async () => {
+    await assert.rejects(mock.call(ref, 'status', {}, { caller: CODEX }), { code: 'not_found', message: /未开启 Codex 空间集中托管/ });
+    await assert.rejects(mock.call(ref, 'report-fault', fault, { caller: CODEX }), { code: 'not_found' });
+    await assert.rejects(post(CODEX), { code: 'not_found' });
+    for (const caller of [{ plugin: 'other', machine: 'm' }, { local: true }]) {
+      await assert.rejects(mock.call(ref, 'status', {}, { caller }), { code: 'forbidden' });
+      await assert.rejects(mock.call(ref, 'report-fault', fault, { caller }), { code: 'forbidden' });
+      await assert.rejects(post(caller), { code: 'forbidden' });
+    }
+    assert.deepEqual([reads, written, await mock.coda.list(KIND, { scope: 'local' })], [[], [], []], 'no account was read, no record was written');
+    assert.equal(existsSync(join(state, 'accounts')), false);
+  };
+  await notHosted();
+  await mock.setSettings({ 'codex.accountHosting': 'remote', 'codex.accountHost': 'ghost' });
+  await until(() => ipcRequest(state, { op: 'selected' }).then(() => false, error => /「ghost」/.test(error.message)), 'the consumer');
+  await notHosted();
+  await mock.setSettings({ 'codex.accountHosting': 'host' });
+  await until(() => mock.call(ref, 'status', {}, { caller: CODEX }).then(() => true, () => false), 'the centre');
+  assert.equal((await mock.call(ref, 'status', {}, { caller: CODEX })).ready, true);
+  assert.equal((await mock.call(ref, 'report-fault', fault, { caller: CODEX })).kind, 'rate_limited');
+  assert.deepEqual(await (await post(CODEX)).json(), { selected: { id: ACCOUNT, name: EMAIL } });
+  await assert.rejects(mock.call(ref, 'status', {}, { caller: { plugin: 'other', machine: 'm' } }), { code: 'forbidden' });
+  await mock.setSettings({ 'codex.accountHosting': 'local' });
+  await until(async () => (await mock.coda.list(KIND, { scope: 'local' })).length === 0, 'local again');
+  await assert.rejects(mock.call(ref, 'status', {}, { caller: CODEX }), { code: 'not_found' });
+  await assert.rejects(post(CODEX), { code: 'not_found' });
+  await deactivate();
+  for (const call of [mock.call(ref, 'status', {}, { caller: CODEX }), mock.call(ref, 'report-fault', fault, { caller: CODEX }), post(CODEX)]) await assert.rejects(call, { code: 'not_found', message: /没有登记/ });
+});
+
+test('deactivating waits for the registrations to be withdrawn, and withdraws the rest when one fails', async t => {
+  const start = async () => {
+    const mock = createMockCoda({ plugin: { id: 'codex', state: temp('coda-state-'), protocols }, settings: { 'codex.accountHosting': 'local' } });
+    const stream = mock.coda.stream, gate = { opened: Promise.withResolvers(), fail: false };
+    mock.coda.stream = async (...args) => {
+      const served = await stream(...args), dispose = served.dispose;
+      served.dispose = async () => { await gate.opened.promise; if (gate.fail) throw new Error('cannot dispose'); return dispose.call(served); };
+      return served;
+    };
+    await activate(mock.coda, { hub: accounts().deps });
+    return { mock, gate };
+  };
+  const ref = { kind: KIND, id: 'x' };
+  const slow = await start();
+  t.after(async () => { slow.gate.opened.resolve(); await deactivate(); slow.mock.close(); });
+  let returned = false;
+  const deactivating = deactivate().then(() => { returned = true; });
+  for (let i = 0; i < 50; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(returned, false, 'it has not returned while the stream is being withdrawn');
+  slow.gate.opened.resolve();
+  await deactivating;
+  await assert.rejects(slow.mock.call(ref, 'status', {}, { caller: CODEX }), { message: /没有登记/ });
+  const broken = await start();
+  t.after(() => broken.mock.close());
+  broken.gate.fail = true; broken.gate.opened.resolve();
+  await assert.rejects(deactivate(), /cannot dispose/);
+  await assert.rejects(broken.mock.call(ref, 'status', {}, { caller: CODEX }), { message: /没有登记/ }, 'the handlers were withdrawn all the same');
+  broken.gate.fail = false;
+  await deactivate();
+  await assert.rejects(broken.mock.stream(ref, 'tokens', new Request('http://stream/', { method: 'POST', body: '{}', duplex: 'half' }), { caller: CODEX }), { message: /没有登记/ });
+});
+
+test('a request whose body arrives after this machine stopped being the centre is refused, and no account is read or leased', async t => {
+  const fake = accounts(), reads = [], deps = { ...fake.deps };
+  for (const name of ['chosen', 'list', 'peekAccounts', 'selection', 'leaseTokens']) deps[name] = (...args) => { reads.push(name); return fake.deps[name](...args); };
+  const mock = createMockCoda({ plugin: { id: 'codex', state: temp('coda-state-'), protocols }, settings: { 'codex.accountHosting': 'host' } });
+  await activate(mock.coda, { hub: deps });
+  t.after(async () => { await deactivate(); mock.close(); });
+  const ref = { kind: KIND, id: 'x' }, text = new TextEncoder();
+  await until(() => mock.call(ref, 'status', {}, { caller: CODEX }).then(() => true, () => false), 'the centre');
+  reads.length = 0;
+  let body;
+  const pending = mock.stream(ref, 'tokens', new Request('http://stream/', { method: 'POST', duplex: 'half', body: new ReadableStream({ start(controller) { body = controller; } }) }), { caller: CODEX });
+  const settled = assert.rejects(pending, { code: 'not_found', message: /未开启 Codex 空间集中托管/ });
+  body.enqueue(text.encode('{"op":"sel'));
+  for (let i = 0; i < 50; i++) await new Promise(resolve => setImmediate(resolve));
+  await mock.setSettings({ 'codex.accountHosting': 'local' });
+  await until(async () => (await mock.coda.list(KIND, { scope: 'local' })).length === 0, 'the centre stopped');
+  reads.length = 0;
+  body.enqueue(text.encode('ected"}')); body.close();
+  await settled;
+  assert.deepEqual(reads, [], 'nothing was read or leased');
+});
+
 test('a status query only reads: it imports no login, writes no file and does not touch the record', async t => {
   const dir = temp('coda-hosting-'), native = join(dir, 'native'), state = join(dir, 'state', 'accounts');
   await mkdir(native, { recursive: true }); await mkdir(state, { recursive: true });
@@ -381,7 +477,7 @@ test('a status query only reads: it imports no login, writes no file and does no
   assert.equal(existsSync(join(state, 'accounts.json')), false, 'nothing was imported from the machine\'s own login');
 });
 
-test('a centre that could not withdraw its record keeps what is left to withdraw and finishes on the next try', async t => {
+test('a centre that could not withdraw its record answers nothing and finishes withdrawing on the next try', async t => {
   const c = await centre(t);
   const remove = c.mock.coda.delete;
   let failures = 1;
@@ -391,15 +487,7 @@ test('a centre that could not withdraw its record keeps what is left to withdraw
   await assert.rejects(c.post({ op: 'selected' }), { code: 'not_found' }, 'the stream and the handlers are withdrawn all the same');
   await c.hub.stop();
   assert.deepEqual(await c.mock.coda.list(KIND, { scope: 'local' }), []);
-  // The other order: a handler that cannot be withdrawn does not keep the record.
-  const d = await centre(t);
-  const [, handler] = d.hub.served, dispose = handler.dispose;
-  let broken = true;
-  handler.dispose = () => { if (broken) throw new Error('cannot dispose'); return dispose.call(handler); };
-  await assert.rejects(d.hub.stop(), /cannot dispose/);
-  assert.deepEqual(await d.mock.coda.list(KIND, { scope: 'local' }), []);
-  broken = false; await d.hub.stop();
-  await assert.rejects(d.mock.call(d.ref, 'status', {}, { caller: CODEX }), { code: 'not_found' });
+  await assert.rejects(c.mock.call(c.ref, 'status', {}, { caller: CODEX }), { code: 'not_found' });
 });
 
 test('a mode change whose socket will not stop still stops the centre, and the failed stop is tried again by the next change', async t => {
