@@ -63,7 +63,8 @@ export class CodexRemote {
   async selected() {
     const value = await this.#ask({ op: 'selected' });
     if (!isSelected(value)) throw said('Codex 托管机的回答不对：两台机器的 Codex 插件版本可能对不上');
-    return { id: value.selected.id, name: value.selected.name };
+    const { id, name, instanceId } = value.selected;
+    return { id, name, ...(text(instanceId) ? { instanceId } : {}) };
   }
   async lease(account, { refresh = false, rejectedGeneration } = {}) {
     const value = await this.#ask({ op: 'tokens', account, refresh: Boolean(refresh), ...(rejectedGeneration ? { rejectedGeneration } : {}) });

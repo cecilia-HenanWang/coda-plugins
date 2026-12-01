@@ -28,7 +28,7 @@ import { ADDRESS, AccountIpcServer, createIpcAccountSource, ipcRequest, isDown }
 import { CodexRemote } from '../../../plugins/codex/lib/remote.mjs';
 import { KIND } from '../../../plugins/codex/lib/wire.mjs';
 import { fileCredentials } from '../../../plugins/codex/scripts/codex.mjs';
-import { identity } from '../../../plugins/codex/scripts/manager.mjs';
+import { identity, remove, saveLogin } from '../../../plugins/codex/scripts/manager.mjs';
 
 const protocols = manifest('codex').contributes.protocols;
 const fixture = fileURLToPath(new URL('./codex-fixture.mjs', import.meta.url));
@@ -332,6 +332,59 @@ test('a limit Codex reports on a consumer reaches the centre, and a centre that 
   assert.match(f.error('offline').message, /^没能从托管机取得所选的 Codex 账号：空间里没有在线的 Codex 托管机/);
   assert.ok(!f.sent.some(x => x.id === 'offline'));
   assert.deepEqual(f.logins.map(l => l.chatgptAccountId), ['ws-a']);
+});
+
+test('a review, a compaction and a goal at a consumer take the centre\'s account first, and are refused while the centre is gone', async t => {
+  const fake = renewing(), c = await centre(t, fake.deps), m = await consumer(t, c);
+  const f = bridgeFixture(t, { env: { CODA_PLUGIN_STATE: m.state }, source: m.source });
+  await f.start();
+  const native = [['review/start', { threadId: 'idle', target: { type: 'uncommittedChanges' } }], ['thread/compact/start', { threadId: 'idle' }],
+    ['thread/goal/set', { threadId: 'idle', objective: 'ship it' }]];
+  // The centre switches while the thread is idle: the first of them signs in to the new account before it is sent.
+  fake.state.selection = OTHER;
+  for (const [method, params] of native) {
+    await f.send(method, params, `${method}-switched`);
+    assert.deepEqual(f.logins.map(l => l.chatgptAccountId), ['ws-a', 'ws-b'], method);
+    assert.ok(f.sent.some(x => x.id === `${method}-switched`), method);
+  }
+  await c.mock.coda.delete({ kind: KIND, key: 'pool' });
+  m.remote.entries.clear();
+  for (const [method, params] of native) {
+    await f.send(method, params, `${method}-offline`);
+    assert.match(f.error(`${method}-offline`).message, /^没能从托管机取得所选的 Codex 账号：空间里没有在线的 Codex 托管机/, method);
+    assert.ok(!f.sent.some(x => x.id === `${method}-offline`), `${method} is not sent on the account before`);
+  }
+  assert.deepEqual(f.logins.map(l => l.chatgptAccountId), ['ws-a', 'ws-b']);
+});
+
+// An account removed at the centre and another user of the same workspace signed in after it have the same identity; the
+// instance tells them apart, so a consumer that had the first never goes on with its tokens.
+test('a consumer signs in again when the centre\'s account is removed and another user of its workspace signed in with the same identity', async t => {
+  const dir = temp('coda-centre-store-'), at = { state: join(dir, 'accounts'), native: join(dir, 'native'), env: {} };
+  mkdirSync(at.native, { recursive: true });
+  const workspace = 'shared-workspace';
+  const signIn = async (user, email) => {
+    const home = join(dir, `login-${user}`); mkdirSync(home);
+    writeFileSync(join(home, 'auth.json'), JSON.stringify({ auth_mode: 'chatgpt', tokens: {
+      access_token: jwt({ exp: Date.now() / 1000 + 3600, user, 'https://api.openai.com/auth': { chatgpt_account_id: workspace, chatgpt_user_id: user, chatgpt_plan_type: 'pro' } }),
+      id_token: jwt({ email }), refresh_token: `REFRESH-${user}`, account_id: workspace } }));
+    const codex = { initialize: async () => {}, close: async () => {}, request: async () => ({ account: { type: 'chatgpt', email, planType: 'pro' }, workspaceRouting: { chatgptAccountId: workspace } }) };
+    return saveLogin(home, at, { makeServer: () => codex });
+  };
+  const first = await signIn('u-first', 'first@example.com');
+  const c = await centre(t, { at }), m = await consumer(t, c);
+  const f = bridgeFixture(t, { env: { CODA_PLUGIN_STATE: m.state }, source: m.source });
+  await f.start();
+  assert.equal(f.logins.length, 1);
+  const user = login => JSON.parse(Buffer.from(login.accessToken.split('.')[1], 'base64url').toString('utf8')).user;
+  assert.equal(user(f.logins[0]), 'u-first');
+  await remove(first.identity, at);
+  const second = await signIn('u-second', 'second@example.com');
+  assert.equal(second.identity, first.identity, 'the same identity: the workspace\'s first user again');
+  assert.notEqual(second.instanceId, first.instanceId);
+  await f.send('turn/start', { threadId: 'thread' }, 'next');
+  assert.deepEqual(f.logins.map(user), ['u-first', 'u-second'], 'the second user\'s tokens were taken and signed in before the turn');
+  assert.ok(f.sent.some(x => x.id === 'next'));
 });
 
 test('the centre\'s own sessions take their tokens from the same pool, as the other machines do', async t => {

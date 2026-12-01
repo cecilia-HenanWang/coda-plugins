@@ -24,6 +24,10 @@ export const paths = (env = process.env) => {
   if (!env.CODA_PLUGIN_STATE) throw new Error('Coda 没有提供插件状态目录');
   return { state: join(env.CODA_PLUGIN_STATE, 'accounts'), native: env.CODEX_HOME || join(homedir(), '.codex'), env };
 };
+// The store (accounts.json, selection.json) is there but cannot be read: not the same as no account chosen.
+export class StoreError extends Error { code = 'store_unreadable'; }
+// No account is chosen, or the chosen one is not signed in here: the store itself is fine.
+export class NoSelection extends Error { code = 'no_selection'; }
 const unavailable = '账号登录已失效，请在「资源」重新登录该账号';
 const missing = '此账号尚未在插件中登录，请在「资源」重新登录';
 function privateDir(dir) {
@@ -61,9 +65,9 @@ function stored(at) {
   try {
     const value = readJSON(join(at.state, 'accounts.json'));
     if (value.version !== 1 || !Array.isArray(value.accounts) || value.accounts.some(a => !ID.test(a?.identity) || typeof a.alias !== 'string'
-      || ['chatgptAccountId', 'email', 'userId'].some(key => a[key] !== undefined && typeof a[key] !== 'string'))) throw Error();
+      || ['chatgptAccountId', 'email', 'userId', 'instanceId'].some(key => a[key] !== undefined && typeof a[key] !== 'string'))) throw Error();
     return value.accounts;
-  } catch (error) { if (error.code === 'ENOENT') return null; throw new Error('读不了插件保存的账号列表'); }
+  } catch (error) { if (error.code === 'ENOENT') return null; throw new StoreError('读不了插件保存的账号列表'); }
 }
 // The accounts already stored here, read as they are: no import of this machine's own Codex login and nothing written (none yet: none).
 export const peekAccounts = at => stored(at) ?? [];
@@ -90,7 +94,7 @@ export async function list(at = paths(), { recoverImport = false } = {}) {
       const home = join(at.state, 'accounts', id);
       privateDir(home); writeJSON(join(home, 'auth.json'), login.auth);
       accounts.push({ identity: id, alias: typeof email === 'string' && email ? email : `账号 ${id.slice(0, 8)}`, plan: login.tokens.chatgptPlanType ?? null,
-        ...metadata({ chatgptAccountId: login.tokens.chatgptAccountId, email: login.email, userId: login.userId }) });
+        ...metadata({ chatgptAccountId: login.tokens.chatgptAccountId, email: login.email, userId: login.userId }), instanceId: randomUUID() });
     }
     const chosen = selection(at);
     // The old plugin's "native" choice becomes the imported identity, not a second kind of account.
@@ -101,18 +105,21 @@ export async function list(at = paths(), { recoverImport = false } = {}) {
 }
 export function selection(at = paths()) {
   try {
-    const selected = readJSON(join(at.state, 'selection.json')).account ?? null;
-    if (selected !== null && selected !== 'native' && !ID.test(selected)) throw Error();
+    const value = readJSON(join(at.state, 'selection.json'));
+    if (!value || typeof value !== 'object' || Array.isArray(value) || !Object.hasOwn(value, 'account')) throw Error();
+    const selected = value.account;
+    if (selected !== null && selected !== 'native' && !(typeof selected === 'string' && ID.test(selected))) throw Error();
     return selected;
-  } catch (error) { if (error.code === 'ENOENT') return null; throw new Error('读不了所选的账号'); }
+  } catch (error) { if (error.code === 'ENOENT') return null; throw new StoreError('读不了所选的账号'); }
 }
-// The account sessions are to use, as the account bridge asks for it: an error until one is chosen and signed in here.
+// The account sessions are to use, as the account bridge asks for it: an error until one is chosen and signed in here. Its
+// `instanceId`, where the entry has one, tells it from an account of the same identity signed in after it was removed.
 export async function chosen(at = paths()) {
   const accounts = await list(at), account = selection(at);
-  if (account === null) throw new Error('请在「资源」添加或选择一个 Codex 账号');
+  if (account === null) throw new NoSelection('请在「资源」添加或选择一个 Codex 账号');
   const found = accounts.find(a => a.identity === account);
-  if (!found) throw new Error('所选账号尚未在插件中登录，请在「资源」重新登录该账号');
-  return { id: account, name: found.alias.slice(0, 80) };
+  if (!found) throw new NoSelection('所选账号尚未在插件中登录，请在「资源」重新登录该账号');
+  return { id: account, name: found.alias.slice(0, 80), ...(found.instanceId ? { instanceId: found.instanceId } : {}) };
 }
 export async function choose(account, at = paths()) {
   await list(at);
@@ -180,20 +187,24 @@ export const rpcTokens = ({ accessToken, chatgptAccountId, chatgptPlanType }) =>
 // Renew only when needed or explicitly requested after a rejected access token. Recheck under the lock so concurrent sessions do not
 // refresh the same rotating refresh token at once: a requester that names the generation it was rejected on (`rejectedGeneration`)
 // is given the newer one when another has already renewed, and does not renew again. The full auth document never leaves this module.
-// Returns the tokens with their generation and expiry (ms), which say nothing of the secrets.
+// Returns the tokens with their generation and expiry (ms), which say nothing of the secrets. auth.json is only ever replaced whole
+// (a rename), so tokens that need no renewal are read without the lock: a slow quota reading holding it does not hold them up.
 export async function leaseTokens(account, at = paths(), { refresh = false, rejectedGeneration = null, ...options } = {}) {
   const entry = await entryOf(account, at);
+  const stale = current => current.expires <= Date.now() + 60_000 || (refresh && (!rejectedGeneration || rejectedGeneration === tokenGeneration(current.tokens.accessToken)));
+  const leaseOf = current => ({ tokens: rpcTokens(current.tokens), generation: tokenGeneration(current.tokens.accessToken), expiresAt: current.expires });
+  try { const current = readAuth(homeFor(account, at), entry); if (!stale(current)) return leaseOf(current); } catch {}
   return locked(account, at, async () => {
     const home = homeFor(account, at);
     let current = readAuth(home, entry);
-    if (current.expires <= Date.now() + 60_000 || (refresh && (!rejectedGeneration || rejectedGeneration === tokenGeneration(current.tokens.accessToken)))) {
+    if (stale(current)) {
       try {
         await withAccountHome(home, server => checked(server, { ...entry, chatgptAccountId: current.tokens.chatgptAccountId }, true), { env: at.env, ...options });
         current = readAuth(home, entry);
       } catch (error) { throw renewalFailure(error); }
     }
     if (current.expires <= Date.now() + 30_000) throw new SignInAgain(unavailable);
-    return { tokens: rpcTokens(current.tokens), generation: tokenGeneration(current.tokens.accessToken), expiresAt: current.expires };
+    return leaseOf(current);
   });
 }
 export const tokens = async (account, at, options) => (await leaseTokens(account, at, options)).tokens;
@@ -236,8 +247,9 @@ export async function saveLogin(home, at = paths(), { isCancelled = () => false,
     return locked(id, at, async () => {
       if (isCancelled()) throw new Error('登录已取消');
       const email = found.email ?? previous?.email, userId = found.userId ?? previous?.userId;
+      // A new entry is a new instance, even of an identity removed before; the same user's entry keeps its own.
       const record = { identity: id, alias: account.email || previous?.alias || found.email || `账号 ${id.slice(0, 8)}`, plan: account.planType ?? null,
-        ...metadata({ chatgptAccountId: found.chatgptAccountId, email, userId }) };
+        ...metadata({ chatgptAccountId: found.chatgptAccountId, email, userId }), instanceId: previous?.instanceId ?? randomUUID() };
       const target = join(at.state, 'accounts', id);
       privateDir(target);
       writeJSON(join(target, 'auth.json'), readAuth(home, found).auth);

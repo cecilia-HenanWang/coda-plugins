@@ -126,7 +126,7 @@
         "operations": {
           "status": {
             "safe": true,
-            "description": "托管中心的池状态：账号数、所选账号的 ID（不含名字与邮箱）、各账号的登录与冷却摘要。只读：不导入本机的 Codex 登录，不写记录，不含令牌。",
+            "description": "托管中心的池状态：账号数、所选账号的 ID（不含名字与邮箱）、各账号的登录、冷却与最近一次采集的额度摘要（各窗口剩余与重置时间、完全重置次数）。只读：不导入本机的 Codex 登录，不写记录，不含令牌；账号库读不了时 ready 为 false。",
             "input": {
               "type": "object",
               "additionalProperties": false
@@ -167,7 +167,103 @@
                     "accounts": {
                       "type": "array",
                       "items": {
-                        "type": "object"
+                        "type": "object",
+                        "properties": {
+                          "accountId": {
+                            "type": "string"
+                          },
+                          "signedIn": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "fault": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "quotaAt": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "quota": {
+                            "type": [
+                              "object",
+                              "null"
+                            ],
+                            "properties": {
+                              "windows": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "label": {
+                                      "type": "string"
+                                    },
+                                    "value": {
+                                      "type": "string"
+                                    },
+                                    "fraction": {
+                                      "type": "number",
+                                      "minimum": 0,
+                                      "maximum": 1
+                                    },
+                                    "time": {
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "label",
+                                    "value"
+                                  ],
+                                  "additionalProperties": false
+                                }
+                              },
+                              "resets": {
+                                "type": [
+                                  "object",
+                                  "null"
+                                ],
+                                "properties": {
+                                  "count": {
+                                    "type": "integer"
+                                  },
+                                  "nextExpiresAt": {
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "count"
+                                ],
+                                "additionalProperties": false
+                              }
+                            },
+                            "required": [
+                              "windows",
+                              "resets"
+                            ],
+                            "additionalProperties": false
+                          },
+                          "cooldown": {
+                            "type": [
+                              "object",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "accountId",
+                          "signedIn",
+                          "fault",
+                          "quotaAt",
+                          "quota",
+                          "cooldown"
+                        ],
+                        "additionalProperties": false
                       }
                     }
                   },
@@ -258,7 +354,7 @@
         },
         "streams": {
           "tokens": {
-            "description": "一次性请求：请求体是至多 16 KiB 的 JSON，{ op: \"selected\" } 回答 { selected: { id, name } }；{ op: \"tokens\", account, refresh?, rejectedGeneration? } 回答 { tokens: { accessToken, chatgptAccountId, chatgptPlanType? }, generation, expiresAt }。回答带 Cache-Control: no-store；失败是 { error: { code, message, retryAfterMs?, resetAt? } }，文案固定，不转述上游的话。",
+            "description": "一次性请求：请求体是至多 16 KiB 的 JSON，{ op: \"selected\" } 回答 { selected: { id, name, instanceId? } }（instanceId 区分移除后同一 id 重新登录的账号）；{ op: \"tokens\", account, refresh?, rejectedGeneration? } 回答 { tokens: { accessToken, chatgptAccountId, chatgptPlanType? }, generation, expiresAt }。回答带 Cache-Control: no-store；失败是 { error: { code, message, retryAfterMs?, resetAt? } }，文案固定，不转述上游的话。",
             "shape": "write",
             "input": {
               "type": "object",

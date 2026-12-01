@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { usesAccountBridge } from '../lib/config.mjs';
+import { isRemoteMode, usesAccountBridge } from '../lib/config.mjs';
 import { readLines } from './lines.mjs';
 import { orderedCodexTitles } from './titles.mjs';
 import { continuedCodexSubagents } from './subagents.mjs';
@@ -39,6 +39,11 @@ import { CodexUnrecognized, listenUnrecognized, reportedCodexUnrecognized } from
 const env = process.env;
 // Coda owns the permission boundary. An explicit launch mode or later ACP selection still wins.
 env.INITIAL_AGENT_MODE ??= 'agent-full-access';
+// A consumer of the space's hosting runs no Codex of its own: one given by `CODEX_PATH` would go round the centre's account.
+if (isRemoteMode(env) && env.CODEX_PATH) {
+  process.stderr.write('远端集中托管模式不支持自定义 CODEX_PATH，请移除该环境变量后重试\n');
+  process.exit(1);
+}
 // The Codex this session runs, as the handshake's `agentInfo` names it (Coda's protocol「Agent 版本」): the connection's own
 // program when it sets one, else the plugin's locked @openai/codex.
 const own = env.CODEX_PATH;

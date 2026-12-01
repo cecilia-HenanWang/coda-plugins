@@ -1,8 +1,10 @@
 // The controller of a pool of managed accounts, for the machine that hosts them: how many Codex processes run at once (a token
 // lease goes before a quota reading), each account's last quota reading (kept briefly and shared by those asking at once), and
 // which accounts are cooling down after a rate limit or an exhausted quota. Nothing here holds a token: the snapshots say
-// only what state an account is in. What reads (`readQuota`, `leaseTokens`) and the clock (`now`) are handed in.
+// only what state an account is in, and of its last quota reading only what lib/quota-summary.mjs takes of it. What reads
+// (`readQuota`, `leaseTokens`) and the clock (`now`) are handed in.
 import { SignInAgain, TransientError, faultOf } from './errors.mjs';
+import { summarizeQuota } from './quota-summary.mjs';
 
 const KINDS = ['rate_limited', 'quota_exhausted'];
 // The longest a service may ask to wait (30 days); a cooldown past what a time can say is no cooldown.
@@ -117,7 +119,7 @@ export class AccountPool {
     return { accounts: [...ids].map(accountId => {
       const state = this.#login.get(accountId) ?? { signedIn: null, fault: null }, cached = this.#quota.get(accountId);
       return { accountId, signedIn: state.signedIn, fault: state.fault, quotaAt: cached ? new Date(cached.at).toISOString() : null,
-        cooldown: this.getCooldown(accountId) };
+        quota: cached ? summarizeQuota(cached.result) : null, cooldown: this.getCooldown(accountId) };
     }) };
   }
 }

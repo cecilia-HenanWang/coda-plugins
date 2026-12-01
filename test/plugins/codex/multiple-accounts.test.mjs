@@ -76,7 +76,9 @@ test('the existing Codex login becomes the first ordinary account once, with pri
   const f = await setup(t), original = JSON.stringify(auth('existing'));
   await writeFile(join(f.native, 'auth.json'), original);
   const accounts = await Promise.all([list(f.at), list(f.at)]);
-  assert.deepEqual(accounts[0], [{ identity: identity('existing'), alias: 'existing@example.com', plan: 'pro', chatgptAccountId: 'existing', email: 'existing@example.com' }]);
+  const [{ instanceId, ...imported }] = accounts[0];
+  assert.deepEqual(imported, { identity: identity('existing'), alias: 'existing@example.com', plan: 'pro', chatgptAccountId: 'existing', email: 'existing@example.com' });
+  assert.match(instanceId, /^[0-9a-f-]{36}$/, 'the imported entry is an instance of its own');
   assert.deepEqual(accounts[1], accounts[0]); assert.equal(selection(f.at), identity('existing'));
   assert.equal((await stat(f.home('existing'))).mode & 0o777, 0o700);
   assert.equal((await stat(join(f.home('existing'), 'auth.json'))).mode & 0o777, 0o600);

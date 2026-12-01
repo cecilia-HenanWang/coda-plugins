@@ -63,24 +63,35 @@ const statusOf = error => {
 
 // Whether what Codex said is that its login is gone, expired or revoked, or its file unreadable, or a managed account's login is
 // no good: what signing in again cures. Any other failure of a reading (the network, a timeout, a server's error, Codex itself,
-// a store that cannot be read) is not, and is left to fail the command.
-export const needsSignIn = error => error instanceof SignInAgain || statusOf(error) === 401 || (!(statusOf(error) >= 500 && statusOf(error) <= 599) && /authentication required|not (logged|signed) in|unauthori[sz]ed|\b401\b|refresh_token_(reused|expired|invalidated)|token[^.]*\b(expired|invalid|revoked)\b|auth\.json|failed to (load|read) auth/i.test(said(error)));
+// a store that cannot be read) is not, and is left to fail the command. An HTTP status given as such decides; only without one are the
+// words read, and a 401 in them only as a status ("Requested 401 tokens" is none).
+export const needsSignIn = error => {
+  if (error instanceof SignInAgain) return true;
+  const status = statusOf(error);
+  if (status !== undefined) return status === 401;
+  return /authentication required|not (logged|signed) in|unauthori[sz]ed|\b(?:status(?: code)?:? ?|http ?)401\b|\b401\s+unauthori[sz]ed\b|refresh_token_(reused|expired|invalidated)|token[^.]*\b(expired|invalid|revoked)\b|auth\.json|failed to (load|read) auth/i.test(said(error));
+};
 
 const exhausted = /usage limit|quota exceeded/i;
 const limited = /\b429\b|rate.?limit|too many requests/i;
 const transient = /Codex 没有答复|Codex 提前退出了|\b(?:status(?: code)?:? ?|http ?)5\d\d\b|\b5\d\d (?:[A-Z]|error)|service unavailable|bad gateway|gateway time-?out|internal server error|overloaded|\b(ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EPIPE)\b|fetch failed|network|timed? ?out|socket hang up/i;
 
-// What kind of failure `error` is, as one of the four classes; null when it is none of them. A sign-in failure comes first, then
-// the quota's words before the 429 that carries them, then a temporary failure.
+// What kind of failure `error` is, as one of the four classes; null when it is none of them. An HTTP status given as such decides
+// first (a 429 is a quota only in the quota's words), and any other status is none of the four, whatever its words; without one,
+// a sign-in failure comes first, then the quota's words before the 429 that carries them, then a temporary failure.
 export function faultOf(error) {
   if (error instanceof Fault) return error;
-  const text = said(error);
-  if (needsSignIn(error)) return new SignInAgain();
-  const status = statusOf(error);
+  const text = said(error), status = statusOf(error);
+  const quota = data(error).codexErrorInfo === 'usageLimitExceeded' || providerQuota.test(text) || exhausted.test(text);
+  const exhaustedNow = () => new QuotaExhaustedError(undefined, { resetAt: quotaReset({ message: text }, data(error)) });
+  const limitedNow = () => new RateLimitError(undefined, { retryAfterMs: suggestedWait(text) });
+  if (status === 401) return new SignInAgain();
+  if (status === 429) return quota ? exhaustedNow() : limitedNow();
   if (status >= 500 && status <= 599) return new TransientError();
-  if (data(error).codexErrorInfo === 'usageLimitExceeded' || providerQuota.test(text) || exhausted.test(text))
-    return new QuotaExhaustedError(undefined, { resetAt: quotaReset({ message: text }, data(error)) });
-  if (status === 429 || limited.test(text)) return new RateLimitError(undefined, { retryAfterMs: suggestedWait(text) });
+  if (status !== undefined) return data(error).codexErrorInfo === 'usageLimitExceeded' ? exhaustedNow() : null;
+  if (needsSignIn(error)) return new SignInAgain();
+  if (quota) return exhaustedNow();
+  if (limited.test(text)) return limitedNow();
   if (transient.test(text)) return new TransientError();
   return null;
 }

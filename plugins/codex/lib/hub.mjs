@@ -5,7 +5,7 @@
 // from one machine holds for all. What reads (`chosen`, `list`, `leaseTokens`, `withManagedAccount`) is handed in for the tests.
 import * as manager from '../scripts/manager.mjs';
 import { AccountPool } from './pool.mjs';
-import { Fault } from './errors.mjs';
+import { Fault, TransientError } from './errors.mjs';
 import { KEY, KIND, MAX_BODY, NoAccount, PLUGIN, asFault, said, statusOf } from './wire.mjs';
 
 const NOT_HOSTED = '这台机器未开启 Codex 空间集中托管';
@@ -29,8 +29,10 @@ export class CodexHub {
     this.running = true; this.recorded = true;
     await this.syncStatus();
   }
+  // No account chosen (or the chosen one gone) is `NoAccount`; a store that cannot be read is not that, and says nothing of itself.
   async selected() {
-    try { return await this.chosen(this.at); } catch (error) { throw error instanceof Fault ? error : new NoAccount(); }
+    try { return await this.chosen(this.at); }
+    catch (error) { throw error instanceof Fault ? error : error instanceof manager.NoSelection ? new NoAccount() : new TransientError(); }
   }
   // Only what Codex takes leaves, whatever the manager's lease held.
   async lease(account, options) {
@@ -46,9 +48,11 @@ export class CodexHub {
   }
   // What the record says: whether the accounts can be read, how many there are, whether one is chosen. No email, no name, no token.
   // Reading them may import this machine's own Codex login (the manager's `list`): only starting and a told change do that.
+  // A store that cannot be read, the accounts or the selection, is not ready.
   async summary() {
-    const accounts = await this.list(this.at).catch(() => null), selected = await this.chosen(this.at).catch(() => null);
-    return { ready: accounts !== null, accountCount: accounts?.length ?? 0, hasSelection: selected !== null };
+    let accounts, id;
+    try { accounts = await this.list(this.at); id = this.selection(this.at); } catch { return { ready: false, accountCount: 0, hasSelection: false }; }
+    return { ready: true, accountCount: accounts.length, hasSelection: accounts.some(account => account.identity === id) };
   }
   // Writes the record when what it says changed.
   async #publish(status) {
@@ -70,10 +74,11 @@ export class CodexHub {
   // A query only reads: what is already stored here (nothing is imported or written, the record is left as it is) and the pool's
   // memory. Of the chosen account only its ID is said, never the name, which may be an email.
   status() {
-    const read = work => { try { return work(); } catch { return null; } };
-    const accounts = read(() => this.peekAccounts(this.at)), id = read(() => this.selection(this.at));
-    const selected = accounts?.some(account => account.identity === id) ? { id } : null;
-    return { ready: accounts !== null, accountCount: accounts?.length ?? 0, hasSelection: selected !== null, selected, pool: this.pool.statusSnapshot() };
+    let accounts, id;
+    try { accounts = this.peekAccounts(this.at); id = this.selection(this.at); }
+    catch { return { ready: false, accountCount: 0, hasSelection: false, selected: null, pool: this.pool.statusSnapshot() }; }
+    const selected = accounts.some(account => account.identity === id) ? { id } : null;
+    return { ready: true, accountCount: accounts.length, hasSelection: selected !== null, selected, pool: this.pool.statusSnapshot() };
   }
   // The whole body, up to the limit: null when it is longer (what is read of it is let go).
   async #body(request) {
@@ -119,10 +124,13 @@ export class CodexHub {
 
 // The handlers and the stream of `codex/account-pool@1`, which the manifest declares whatever the mode: they are registered once,
 // for as long as the module lives, and answer for the centre that `current()` gives while it runs. Any other mode, or a centre
-// not started or already stopping, says so; only this plugin's own other half is answered in either case.
+// not started or already stopping, says so; only this plugin's own other half is answered in either case: the Codex plugin of a
+// backend of the space (a machine named, no client, no friend). Coda names no caller of a `safe` query (`status`), having checked
+// its permission already: one that names none is let through there, and only there.
 export async function serveAccountPool(coda, current) {
-  const centre = caller => {
-    if (caller?.plugin !== PLUGIN) throw coda.error('forbidden', '托管中心只收 Codex 插件自己的来访', { effects: 'none' });
+  const centre = (caller, { safe = false } = {}) => {
+    const own = caller?.plugin === PLUGIN && typeof caller.machine === 'string' && caller.machine.length > 0 && !caller.friend && caller.role !== 'client';
+    if (!own && !(safe && caller === undefined)) throw coda.error('forbidden', '托管中心只收 Codex 插件自己的来访', { effects: 'none' });
     const hub = current();
     if (!hub?.running) throw coda.error('not_found', NOT_HOSTED, { effects: 'none' });
     return hub;
@@ -136,7 +144,7 @@ export async function serveAccountPool(coda, current) {
   const served = [];
   try {
     served.push(await coda.stream(KIND, 'tokens', (request, ctx) => centre(ctx?.caller).tokens(request)));
-    served.push(coda.handle(KIND, 'status', (input, ctx) => centre(ctx?.caller).status()));
+    served.push(coda.handle(KIND, 'status', (input, ctx) => centre(ctx?.caller, { safe: true }).status()));
     served.push(coda.handle(KIND, 'report-fault', (input, ctx) => centre(ctx?.caller).reportFault(input)));
   } catch (error) { await withdraw(served).catch(() => {}); throw error; }
   return { dispose: () => withdraw(served) };

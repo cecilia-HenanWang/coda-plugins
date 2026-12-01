@@ -34,6 +34,10 @@ function hosted(env) {
 const sourceOf = env => isRemoteMode(env) ? createIpcAccountSource(env.CODA_PLUGIN_STATE) : isHostMode(env) ? hosted(env) : managed;
 // What a source gives for tokens: a lease (`{ tokens, generation, expiresAt }`), or the tokens alone.
 const leased = value => value?.tokens && typeof value.tokens === 'object' ? value : { tokens: value };
+// Whether two choices are the same account: its ID, and the instance of it (an account removed and signed in again is another).
+const same = (a, b) => a?.id === b?.id && (a?.instanceId ?? null) === (b?.instanceId ?? null);
+// The native entry points that set the model to work: each takes the chosen account first, as a turn does.
+const TURNS = ['turn/start', 'review/start', 'thread/compact/start', 'thread/goal/set'];
 
 // A consumer's Codex home: a private directory of its own, kept between runs, in which nothing of a login stays.
 function remoteHome(env) {
@@ -79,7 +83,7 @@ export function startAccountBridge({ env = process.env, source = sourceOf(env), 
       selected = await source.selected();
       if (strict && !selected) throw new Error('托管机还没有选定可用的账号：请在托管机的「资源」添加或选择一个账号');
     } catch (error) { problem = failed(null, error); throw problem; }
-    if (!selected || selected.id === applied?.id) { problem = null; return selected; }
+    if (!selected || same(selected, applied)) { problem = null; return selected; }
     if (active.size || starting.size) return selected;
     try {
       const { tokens, generation } = leased(await source.tokens(selected.id));
@@ -143,17 +147,15 @@ export function startAccountBridge({ env = process.env, source = sourceOf(env), 
         message.params.capabilities = { ...message.params.capabilities, experimentalApi: true };
       }
       if (message.method === 'initialized') return;
-      // Account reads during ACP startup and all native thread and turn entry points take the chosen account;
-      // one that could not be taken never sends on the one before.
-      if (['account/read', 'thread/start', 'thread/resume', 'thread/fork', 'turn/start'].includes(message.method)) {
+      // Account reads during ACP startup and all native thread and turn entry points (a review, a compaction and a goal too)
+      // take the chosen account; one that could not be taken never sends on the one before.
+      if (['account/read', 'thread/start', 'thread/resume', 'thread/fork', ...TURNS].includes(message.method)) {
         const selected = await synchronize();
         if (closing) return;
         // Nothing reaches Codex before the centre's account is signed in: its own login is not to answer.
         if (strict && (problem || !applied)) throw problem ?? failed(selected);
-        if (message.method === 'turn/start') {
-          if (selected && (problem || !applied || (applied.id !== selected.id && !active.size && !starting.size))) throw problem ?? failed(selected);
-          starting.set(message.id, { threadId: message.params.threadId, completed: new Set() });
-        }
+        if (TURNS.includes(message.method) && selected && (problem || !applied || (!same(applied, selected) && !active.size && !starting.size))) throw problem ?? failed(selected);
+        if (message.method === 'turn/start') starting.set(message.id, { threadId: message.params.threadId, completed: new Set() });
       }
       // ACP's own login and logout would overwrite what the source gave, or this machine's login under it.
       if ((applied || strict) && ['account/login/start', 'account/logout'].includes(message.method))

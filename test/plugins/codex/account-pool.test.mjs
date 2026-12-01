@@ -10,8 +10,10 @@ import { join } from 'node:path';
 import { accountHost, hostingMode, isHostMode, isRemoteMode, multipleAccounts, usesAccountBridge, usesManagedStore } from '../../../plugins/codex/lib/config.mjs';
 import { QuotaExhaustedError, RateLimitError, SignInAgain, TransientError, faultFromJSON, faultOf, needsSignIn } from '../../../plugins/codex/lib/errors.mjs';
 import { AccountPool, MAX_RETRY_AFTER_MS } from '../../../plugins/codex/lib/pool.mjs';
-import { identity, leaseTokens, list, readAuth, saveLogin, tokenGeneration, tokens } from '../../../plugins/codex/scripts/manager.mjs';
-import { managedResource } from '../../../plugins/codex/scripts/quota.mjs';
+import { identity, leaseTokens, list, readAuth, saveLogin, tokenGeneration, tokens, withManagedAccount } from '../../../plugins/codex/scripts/manager.mjs';
+import { CodexHub } from '../../../plugins/codex/lib/hub.mjs';
+import { managedResource, windows } from '../../../plugins/codex/scripts/quota.mjs';
+import { summarizeQuota } from '../../../plugins/codex/lib/quota-summary.mjs';
 
 const settings = value => ({ CODA_PLUGIN_SETTINGS: JSON.stringify(value) });
 const jwt = value => `x.${Buffer.from(JSON.stringify(value)).toString('base64url')}.x`;
@@ -128,7 +130,9 @@ test('accounts.json from before (identity, alias, plan) is read, selected, renew
   // The same workspace and the same (or unknown) user: the old entry is kept and filled in.
   const home = await f.put(join(f.dir, 'again'), login(ws, { user: 'u-old', email: 'old@example.com', version: '2' }));
   const saved = await saveLogin(home, f.at, server(reading(ws, 'old@example.com')));
-  assert.deepEqual(saved, { identity: id, alias: 'old@example.com', plan: 'pro', chatgptAccountId: ws, email: 'old@example.com', userId: 'u-old' });
+  const { instanceId, ...kept } = saved;
+  assert.deepEqual(kept, { identity: id, alias: 'old@example.com', plan: 'pro', chatgptAccountId: ws, email: 'old@example.com', userId: 'u-old' });
+  assert.match(instanceId, /^[0-9a-f-]{36}$/, 'an entry from before is given an instance on its next login');
   assert.deepEqual(await list(f.at), [saved]);
   assert.equal(readAuth(f.home(id), id).tokens.chatgptAccountId, ws, 'the identity alone still names the account');
 });
@@ -166,6 +170,26 @@ test('a renewal asked for on a rejected generation is made once, however many ho
   // An expired one is renewed whatever was said.
   await f.put(f.home(id), login(ws, { email: 'first@example.com', exp: 0 }));
   await leaseTokens(id, f.at, { ...renewing, refresh: true, rejectedGeneration: 'something-else' }); assert.equal(renewals, 4);
+});
+
+test('tokens that need no renewal are leased while a slow quota reading of the same account holds its lock, at the manager and at the centre', async t => {
+  const f = await setup(t), ws = 'slow', id = identity(ws), email = 'slow@example.com';
+  await writeFile(join(f.at.state, 'accounts.json'), JSON.stringify({ version: 1, accounts: [{ identity: id, alias: email, plan: 'pro' }] }));
+  await f.put(f.home(id), login(ws, { email }));
+  const gate = Promise.withResolvers(), held = Promise.withResolvers();
+  t.after(() => gate.resolve());
+  // The centre's quota reading keeps the account's lock until the test lets it go.
+  const slow = (account, work, at) => withManagedAccount(account, async codex => { held.resolve(); await gate.promise; return work(codex); }, at, server(reading(ws, email)));
+  const hub = new CodexHub({}, { at: f.at, withManagedAccount: slow });
+  const quota = hub.quota(id);
+  await held.promise;
+  const current = tokenGeneration(readAuth(f.home(id), id).tokens.accessToken);
+  // Valid tokens, and a renewal asked for on a generation another has already replaced: neither waits for the lock.
+  const leases = [await leaseTokens(id, f.at), await leaseTokens(id, f.at, { refresh: true, rejectedGeneration: 'replaced-generation' }),
+    await hub.lease(id), await hub.lease(id, { refresh: true, rejectedGeneration: 'replaced-generation' })];
+  assert.deepEqual(leases.map(lease => [lease.generation, lease.tokens.chatgptAccountId]), Array(4).fill([current, ws]));
+  gate.resolve();
+  await quota;
 });
 
 test('only a login that is no good is "sign in again": a limit, an exhausted quota, a timeout or a server error are not', async t => {
@@ -362,4 +386,33 @@ test('what an unrecognized failure is called is the same to the caller and in th
     const error = await call().catch(error => error); assert.ok(error instanceof TransientError); assert.equal(error.code, 'transient');
   }
   assert.deepEqual(pool.statusSnapshot().accounts.map(a => [a.accountId, a.fault]), [['a', 'transient'], ['b', 'transient']]);
+});
+
+test('an HTTP status given as such decides the kind of a failure, and a 401 in the words counts only as a status', () => {
+  const words = 'Rate limit reached. Requested 401 tokens.';
+  for (const error of [Object.assign(new Error(words), { status: 429 }), { message: words, data: { httpStatusCode: 429 } }, new Error(words)]) {
+    assert.equal(needsSignIn(error), false, JSON.stringify(error));
+    assert.ok(faultOf(error) instanceof RateLimitError, JSON.stringify(error));
+  }
+  assert.ok(faultOf(Object.assign(new Error('You exceeded your current quota'), { status: 429 })) instanceof QuotaExhaustedError);
+  const failing = Object.assign(new Error('upstream unauthorized'), { status: 503 });
+  assert.equal(needsSignIn(failing), false); assert.ok(faultOf(failing) instanceof TransientError);
+  assert.ok(faultOf(Object.assign(new Error('Rate limit reached'), { status: 401 })) instanceof SignInAgain);
+  const forbidden = Object.assign(new Error('rate limit reached'), { status: 403 });
+  assert.equal(faultOf(forbidden), null, 'any other status is none of the four, whatever its words');
+  assert.ok(faultOf({ message: 'rate limit reached', data: { httpStatusCode: 403, codexErrorInfo: 'usageLimitExceeded' } }) instanceof QuotaExhaustedError);
+  for (const text of ['HTTP 401 Unauthorized', 'unexpected status 401', 'status code: 401', 'refresh_token_reused']) {
+    assert.equal(needsSignIn(new Error(text)), true, text);
+    assert.ok(faultOf(new Error(text)) instanceof SignInAgain, text);
+  }
+});
+
+test('the quota the status says of several limits names them by their place, never by what Codex called them', () => {
+  const result = { rateLimitsByLimitId: {
+    'owner@example.com': { limitId: 'owner@example.com', limitName: 'Team of owner@example.com', primary: { usedPercent: 40, windowDurationMins: 300 } },
+    other: { limitId: 'other', primary: { usedPercent: 10, windowDurationMins: 10080 } } } };
+  const summary = summarizeQuota(result);
+  assert.deepEqual(summary.windows.map(w => [w.label, w.value]), [['额度 1 · 5 小时', '剩余 60%'], ['额度 2 · 7 天', '剩余 90%']]);
+  assert.ok(!JSON.stringify(summary).includes('example.com'));
+  assert.equal(windows(result)[0].label, 'Team of owner@example.com · 5 小时', 'the resources page still shows the name');
 });

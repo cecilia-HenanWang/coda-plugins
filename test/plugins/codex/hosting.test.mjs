@@ -13,13 +13,13 @@ import { dirname, join } from 'node:path';
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { pluginDir } from '../plugin.mjs';
 import { activate, deactivate } from '../../../plugins/codex/main.mjs';
-import { QuotaExhaustedError, RateLimitError, SignInAgain } from '../../../plugins/codex/lib/errors.mjs';
+import { QuotaExhaustedError, RateLimitError, SignInAgain, TransientError } from '../../../plugins/codex/lib/errors.mjs';
 import { CodexHub, serveAccountPool } from '../../../plugins/codex/lib/hub.mjs';
 import { ADDRESS, AccountIpcServer, createIpcAccountSource, ipcRequest } from '../../../plugins/codex/lib/ipc.mjs';
 import { CodexRemote } from '../../../plugins/codex/lib/remote.mjs';
 import { KIND, MAX_BODY, MAX_LINE, NoAccount } from '../../../plugins/codex/lib/wire.mjs';
 import { MAX_RETRY_AFTER_MS } from '../../../plugins/codex/lib/pool.mjs';
-import { identity, leaseTokens, peekAccounts, selection } from '../../../plugins/codex/scripts/manager.mjs';
+import { NoSelection, identity, leaseTokens, peekAccounts, selection } from '../../../plugins/codex/scripts/manager.mjs';
 
 const protocols = JSON.parse(readFileSync(join(pluginDir('codex'), 'package.json'), 'utf8')).contributes.protocols;
 const ACCOUNT = 'a'.repeat(64), OTHER = 'b'.repeat(64), SECRET = 'SECRET-ACCESS-TOKEN', EMAIL = 'me@example.com';
@@ -42,7 +42,7 @@ function accounts({ selection = ACCOUNT, list = [{ identity: ACCOUNT, alias: EMA
     list: async () => state.list, peekAccounts: () => state.list, selection: () => state.selection,
     chosen: async () => {
       const found = state.list.find(a => a.identity === state.selection);
-      if (!found) throw new Error('请在「资源」添加或选择一个 Codex 账号');
+      if (!found) throw new NoSelection('请在「资源」添加或选择一个 Codex 账号');
       return { id: found.identity, name: found.alias };
     },
     leaseTokens: lease ?? (async (account, at, options) => {
@@ -172,10 +172,12 @@ test('only the Codex plugin is answered, whatever the stream or the call; a body
   const strangers = [{ plugin: 'relay' }, { local: true }, { device: 'phone', role: 'client' }, { friend: { author: 'ed25519:x', channel: 'link:1', scope: 's' } }, null];
   for (const caller of strangers) {
     await assert.rejects(c.post({ op: 'selected' }, { caller }), { code: 'forbidden', effects: 'none' });
-    await assert.rejects(c.mock.call(c.ref, 'status', {}, { caller }), { code: 'forbidden', effects: 'none' });
+    // Coda names no caller of the safe `status` query: one with none is let through (below), only there.
+    if (caller) await assert.rejects(c.mock.call(c.ref, 'status', {}, { caller }), { code: 'forbidden', effects: 'none' });
     await assert.rejects(c.mock.call(c.ref, 'report-fault', { accountId: ACCOUNT, kind: 'rate_limited' }, { caller }), { code: 'forbidden', effects: 'none' });
   }
   assert.equal((await c.hub.status()).pool.accounts.length, 0, 'nothing was reported');
+  assert.equal((await c.mock.call(c.ref, 'status', {})).ready, true, 'the safe status query Coda names no caller of is answered');
   const refused = async (body, status, code) => {
     const response = await c.post(body);
     assert.equal(response.status, status);
@@ -625,4 +627,81 @@ test('a centre whose first publication fails takes back the record an earlier ru
   await assert.rejects(activate(mock.coda, { hub: accounts().deps }), /replace failed/);
   assert.deepEqual(await mock.coda.list(KIND), [], 'the old record is gone from the space');
   await assert.rejects(mock.stream({ kind: KIND, id: 'x' }, 'tokens', new Request('http://stream/', { method: 'POST', body: '{}', duplex: 'half' }), { caller: CODEX }), { code: 'not_found' });
+});
+
+test('only the Codex plugin of a backend of the space is admitted; the safe status query is let through when Coda names no caller, and only it', async t => {
+  const c = await centre(t), fault = { accountId: ACCOUNT, kind: 'rate_limited' };
+  const backend = { plugin: 'codex', machine: 'peer-1', role: 'backend' };
+  assert.deepEqual(await (await c.post({ op: 'selected' }, { caller: backend })).json(), { selected: { id: ACCOUNT, name: EMAIL } });
+  assert.equal((await c.mock.call(c.ref, 'status', {}, { caller: backend })).ready, true);
+  assert.equal((await c.mock.call(c.ref, 'report-fault', fault, { caller: backend })).kind, 'rate_limited');
+  const refusedCallers = [{ plugin: 'codex' }, { plugin: 'codex', machine: '' }, { plugin: 'codex', machine: 'peer-1', role: 'client' },
+    { plugin: 'codex', machine: 'peer-1', friend: { author: 'ed25519:x', channel: 'link:1', scope: 's' } }, { plugin: 'other', machine: 'peer-1', role: 'backend' }];
+  for (const caller of refusedCallers) {
+    await assert.rejects(c.post({ op: 'selected' }, { caller }), { code: 'forbidden', effects: 'none' }, JSON.stringify(caller));
+    await assert.rejects(c.mock.call(c.ref, 'status', {}, { caller }), { code: 'forbidden', effects: 'none' }, JSON.stringify(caller));
+    await assert.rejects(c.mock.call(c.ref, 'report-fault', fault, { caller }), { code: 'forbidden', effects: 'none' }, JSON.stringify(caller));
+  }
+  const status = await c.mock.call(c.ref, 'status', {});
+  assert.deepEqual([status.ready, status.selected], [true, { id: ACCOUNT }]);
+  await assert.rejects(c.mock.call(c.ref, 'report-fault', fault), { code: 'forbidden' }, 'a call Coda names no caller of is not let through');
+});
+
+test('the status says the last quota reading of an account as its windows and resets only, with nothing else Codex answered', async t => {
+  const { deps } = accounts();
+  const answer = { rateLimits: { primary: { usedPercent: 73, windowDurationMins: 300, resetsAt: 1893456000 } },
+    rateLimitResetCredits: { availableCount: 2, credits: [{ id: 'credit-1', status: 'available', resetType: 'codexRateLimits', expiresAt: 1893459600 }] },
+    email: EMAIL, accessToken: SECRET, raw: 'UPSTREAM-RAW' };
+  const c = await centre(t, { deps: { ...deps, withManagedAccount: async (account, work) => work({ request: async () => answer }) } }), m = await consumer(t, [c]);
+  await c.hub.quota(ACCOUNT);
+  for (const status of [await m.remote.status(), await c.mock.call(c.ref, 'status', {})]) {
+    const [account] = status.pool.accounts;
+    assert.deepEqual(account.quota, { windows: [{ label: '5 小时', value: '剩余 27%', fraction: 0.27, time: '2030-01-01T00:00:00.000Z' }],
+      resets: { count: 2, nextExpiresAt: '2030-01-01T01:00:00.000Z' } });
+    assert.equal(account.quotaAt, '2030-01-01T00:00:00.000Z');
+    for (const secret of [EMAIL, SECRET, 'UPSTREAM-RAW', 'credit-1', 'usedPercent']) assert.ok(!JSON.stringify(status).includes(secret), secret);
+  }
+  await c.hub.invalidateQuota(ACCOUNT);
+  assert.deepEqual((await m.remote.status()).pool.accounts.map(a => a.quota), [null], 'none once the reading is let go');
+});
+
+test('a store that cannot be read is not "no account chosen": the centre is not ready, and neither its record nor its status says otherwise', async t => {
+  const dir = temp('coda-hosting-'), state = join(dir, 'state', 'accounts'), native = join(dir, 'native');
+  await mkdir(state, { recursive: true }); await mkdir(native);
+  await writeFile(join(state, 'accounts.json'), JSON.stringify({ version: 1, accounts: [{ identity: ACCOUNT, alias: EMAIL }] }));
+  await writeFile(join(state, 'selection.json'), JSON.stringify({ account: ACCOUNT }));
+  const c = await centre(t, { deps: { at: { state, native, env: {} } } });
+  assert.deepEqual(c.record.status, { ready: true, accountCount: 1, hasSelection: true });
+  assert.deepEqual(await c.hub.selected(), { id: ACCOUNT, name: EMAIL });
+  for (const broken of ['selection.json', 'accounts.json']) {
+    const file = join(state, broken), good = readFileSync(file, 'utf8');
+    await writeFile(file, '{broken');
+    await assert.rejects(c.hub.selected(), error => error instanceof TransientError && !(error instanceof NoAccount), broken);
+    assert.equal((await c.post({ op: 'selected' })).status, 503);
+    const status = await c.mock.call(c.ref, 'status', {});
+    assert.deepEqual([status.ready, status.accountCount, status.hasSelection, status.selected], [false, 0, false, null], broken);
+    assert.deepEqual(await c.hub.syncStatus(), { ready: false, accountCount: 0, hasSelection: false }, broken);
+    assert.deepEqual((await c.mock.coda.list(KIND, { scope: 'local' }))[0].status, { ready: false, accountCount: 0, hasSelection: false }, broken);
+    await writeFile(file, good);
+    assert.deepEqual(await c.hub.syncStatus(), { ready: true, accountCount: 1, hasSelection: true });
+  }
+  await writeFile(join(state, 'selection.json'), JSON.stringify({ account: null }));
+  await assert.rejects(c.hub.selected(), error => error instanceof NoAccount, 'none chosen is still said as such');
+});
+
+test('a selection.json that is not an object of an account is a store that cannot be read, not "no account chosen"', async t => {
+  const dir = temp('coda-hosting-'), state = join(dir, 'state', 'accounts'), native = join(dir, 'native');
+  await mkdir(state, { recursive: true }); await mkdir(native);
+  await writeFile(join(state, 'accounts.json'), JSON.stringify({ version: 1, accounts: [{ identity: ACCOUNT, alias: EMAIL }] }));
+  await writeFile(join(state, 'selection.json'), JSON.stringify({ account: ACCOUNT }));
+  const at = { state, native, env: {} }, c = await centre(t, { deps: { at } });
+  for (const broken of [[], {}, { account: 123 }]) {
+    await writeFile(join(state, 'selection.json'), JSON.stringify(broken));
+    assert.throws(() => selection(at), { code: 'store_unreadable' }, JSON.stringify(broken));
+    assert.equal(c.hub.status().ready, false, JSON.stringify(broken));
+    assert.deepEqual(await c.hub.summary(), { ready: false, accountCount: 0, hasSelection: false }, JSON.stringify(broken));
+    await assert.rejects(c.hub.selected(), error => error instanceof TransientError && error.code !== 'no_account', JSON.stringify(broken));
+  }
+  await rm(join(state, 'selection.json'));
+  assert.equal(selection(at), null, 'no file is no selection');
 });
