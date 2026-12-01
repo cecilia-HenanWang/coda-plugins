@@ -74,6 +74,7 @@ Coda 插件页的「商店」列出 Coda 自带的插件，以及 npm 上 `@coda
 模型与模式的 `_meta.coda.shortName` 供 Coda 的工具栏使用，完整名称仍供选择面板与辅助功能读取，执行始终使用原 ID。
 Claude 的短名取 SDK 的显示名（不再附上完整 ID），保留模型版本与上下文变体；Codex 的模型短名去掉重复的 GPT 前缀，审批模式提供中文短名（含新增的 `manual`「人工审批」，`read-only` 改称「按需审批」以免与它混淆）。
 Kimi 的模式提供中文短名（`yolo`「自动审批」、`auto`「全部放行」，与清单的 `auto: "yolo"`、`full: "auto"` 一致），高速模型缩短 Highspeed 文案但保留 2×用量；Grok 声明自己的审批模式名称。
+OpenCode 的四档权限模式 `coda-safe`、`coda-manual`、`coda-auto`、`coda-full` 提供中文短名（只读、人工审批、自动、完全放开），原生 `build`、`plan` 与用户自己的 Agent 不改。
 OpenCode 已按来源分组去掉模型的 provider 前缀，沿用现有名称；build／plan 是它的 Agent 模式，不改称审批。
 
 ### 会话指令与设置动作
@@ -203,7 +204,7 @@ Claude、Codex 与 OpenCode 各有一项设置「模型服务」（`claude.model
   服务给出 `context_length` / `max_output_tokens` 时用它们；不根据模型名猜测图片与推理能力。
   真 CLI 的本地验证（不使用实际模型服务与登录）：`OPENCODE_TEST_BINARY=/absolute/path/to/opencode node --test test/plugins/opencode/native.test.mjs`，
   覆盖三种接口的请求、服务与原生模型切换、进程重启后恢复，服务模型的变量模板、用户 JSONC 和 Provider 对象模板配置，以及主会话与子 Agent 里长短两种 `Retry-After`；
-  原生子会话另覆盖过程与工具、审批归属、后台完成、独立停止和嵌套父子关系。模型服务全由本地 HTTP fixture 提供。
+  原生子会话另覆盖过程与工具、审批归属、后台完成、独立停止和嵌套父子关系；四档权限模式覆盖模式目录与短名、切换后重启恢复，以及 `coda-safe` 拒绝改动与命令、`coda-manual` 在项目已有持久批准时仍询问且不带 `allow_always`、`coda-full` 自动放行。模型服务全由本地 HTTP fixture 提供。
 
 ### Claude 会话来源与订阅额度
 
