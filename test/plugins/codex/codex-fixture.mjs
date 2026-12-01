@@ -32,7 +32,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (m.method === 'account/login/start') external = fromToken(m.params.accessToken);
   if (m.method === 'account/read' && m.params?.refreshToken && !external) {
     if (process.env.FAKE_REFRESH_DELAY) await delay(Number(process.env.FAKE_REFRESH_DELAY));
-    if (process.env.FAKE_REFRESH_FAIL) { process.stdout.write(JSON.stringify({ id: m.id, error: { message: 'PRIVATE-REFRESH-ERROR' } }) + '\n'); continue; }
+    if (process.env.FAKE_REFRESH_FAIL) { process.stdout.write(JSON.stringify({ id: m.id, error: { message: 'refresh_token_reused PRIVATE-REFRESH-ERROR' } }) + '\n'); continue; }
     const current = read(), account = current?.tokens.account_id;
     if (account) writeFileSync(authFile, JSON.stringify(auth(process.env.FAKE_REFRESH_ACCOUNT ?? account, 'renewed')), { mode: 0o600 });
   }

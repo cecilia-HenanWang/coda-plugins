@@ -49,6 +49,23 @@ Codex Agent：Codex 插件提供的入口运行 codex-acp，报告子 Agent、�
 - 令牌只走账号桥与 app-server 之间的私有管道，不经 ACP，不进会话记录。连接显式指定了自己的 Codex 程序（`CODEX_PATH`）时不接账号桥。
   交令牌（`chatgptAuthTokens`）是 app-server 的实验接口：升级 codex-acp 或 Codex 时复核登录、`account/read` 的身份核对、续期请求与轮次边界。
 
+## 空间集中托管
+
+设置「账号托管」（`codex.accountHosting`，`local` / `host` / `remote`，默认 `local`）和「指定托管机」（`codex.accountHost`）。一个空间里只让一台机器当托管机（`host`），别的机器设成 `remote`，它们的 Codex 会话用托管机上的账号，不用各自登录。
+
+- **`local`（默认）**：不变。各机器用自己的 Codex 登录，开了「多账号」时用本机管理的账号。
+- **`host`（托管机）**：视同开了「多账号」（不用再勾），账号都存在这台机器上。托管机集中登录，独占账号的 `refresh_token`：续期只在这里、按账号串行进行，各机器领到的只是短期 `access_token`。
+  资源页统一报额度：「Codex」里是托管机的账号，额度经常驻模块读取并缓存（同一账号的读取合并、Codex 子进程有并发上限，慢查询不挡领令牌），页面上注明「本机托管的账号已向空间共享」；模块没运行（独立运行命令）时退回直接读取。在资源页切换、添加、移除账号和使用完全重置后，会通知常驻模块清掉缓存、更新托管记录的状态；模块没运行时忽略这条通知。托管机自己的会话也走同一个账号池，与其他机器共用按代续期和并发优先级。
+- **`remote`（消费机）**：自动发现空间里的托管机（空间里有多台时在「指定托管机」填机器 ID 或机器名）。会话仍由本机的 codex-acp 与 Codex 运行，原生 WS、提示缓存与 `service_tier` 都照旧，只是登录用的令牌向托管机领，经账号桥（`agent/accounts.mjs`）交给 Codex。
+  本机登录被隔离：Codex 在插件状态目录里私有的 `remote-home`（`0700`，每次启动先删掉里面的 `auth.json`）运行，去掉 `OPENAI_API_KEY`、`CODEX_API_KEY`、`CODEX_ACCESS_TOKEN`，凭据存储强制为文件，不读本机的 `~/.codex/auth.json`、钥匙串和环境变量里的凭据。托管机选好的账号交给 Codex 之前，`account/read`、开启、恢复、分叉线程与开始一轮都不放行；ACP 自己的登录与登出始终拒绝。
+  托管机离线、没选账号、账号失效或没有指定的托管机时，直接在那一轮报错，原因写明，**不退回本机登录**。资源页只剩一条空的「Codex」，提示在托管机管理或切换账号；本机的登录入口与动作（`sign-in`、`act`、`cli.mjs login`）都拒绝，写「当前机器已启用 Codex 空间集中托管，请在托管机管理或切换账号」。
+- **按代续期**：每份令牌带一个不含秘密的代号（`generation`）。Codex 令牌被拒要续期时，桥把它正在用的代号作为 `rejectedGeneration` 交给托管机：托管机若已经续过，直接给新的一份，不再续第二次；几台机器同时撞到同一份旧令牌，托管机只续一次。令牌的字段只有 `accessToken`、`chatgptAccountId` 和可选的 `chatgptPlanType`，代号与到期时间不交给 Codex。
+- **限流上报**：会话里 Codex 报账号被限流（429）或额度用完时，桥把这一事实（账号 ID、种类、等待时长或恢复时刻，不含错误原文）尽力告诉托管机，托管机记下这个账号的冷却，各机器经池的状态都看得到（不会据此自动换号）；上报失败不影响会话。
+
+**跨机通道与安全边界**（协议 `codex/account-pool@1`）：托管机每台发布一条记录，只说是否就绪、账号数、是否已选，没有邮箱、账号名与令牌。
+短期 `access_token` 只经一次一答的流 `coda.stream`（`tokens`）传递，不进 `coda.call`、`coda.query`、记录或 SQLite，应答带 `no-store`；非密状态（池的状态、各账号的冷却）经 `coda.query`，限流上报经 `coda.call`，两者都只收 Codex 插件自己的来访。
+本机的 agent 与资源脚本不直接连托管机，也不读账号文件，只经本机常驻模块的私有 Unix socket（`agent-socket`，0600、目录 0700）问；socket 里的每一行都不打印。
+
 「模型服务」设置、异步消息与提问见仓库根 README 的「模型服务」「Codex 异步消息与提问」。
 
 回执 `usage` 的模型身份（Coda 的 docs/plugins.md「Coda 的用量记录」）：codex-acp 向 Codex 派发模型请求时，补丁把当时实际派发的型号绑在会话上；这一轮是服务里的模型时，`usage` 顶层带 `service`（由注入地址 `…/resources/<接口种类>/<UUID><路径>` 得到的 `coda://<接口种类>/<UUID>`）与 `asked`（发给服务的裸模型 ID）。地址不是这个形状、Codex 自己的模型、以及没有派发模型请求的 prompt（如切换模型后执行 `/status`）都不带；每个 prompt 开始时清掉上一轮的绑定。`/review`、`/goal` 这类由 codex-acp 另行派发轮次的命令，在注入服务上运行时的轮次目前不带 `service`、`asked`，用量退回按执行配置的模型 ID 记，数不会错也不会丢，只是暂时归不到服务那一行。不报 `served`。

@@ -80,6 +80,34 @@ test('the bridge switches within the same process and thread, defers busy turns,
   assert.deepEqual(f.logins, ['a', 'b', 'a']);
 });
 
+// codex-acp 1.12 starts a review, a compaction and a goal through native entry points of their own: each sets the model to
+// work, so each takes the chosen account first, as a turn does, and none goes out on the one before.
+test('a review, a compaction and a goal on an idle thread switch to the chosen account first, and are refused when it cannot be taken', async t => {
+  const f = await bridgeFixture(t, 'a');
+  const native = [['review/start', { threadId: 'idle', target: { type: 'uncommittedChanges' } }], ['thread/compact/start', { threadId: 'idle' }],
+    ['thread/goal/set', { threadId: 'idle', objective: 'ship it' }]];
+  const expected = ['a'];
+  for (const [i, [method, params]] of native.entries()) {
+    const next = i % 2 ? 'a' : 'b';
+    f.choose(next); await f.send(method, params, `${method}-switched`);
+    expected.push(next);
+    assert.deepEqual(f.logins, expected, `${method} signs in to the account chosen while the thread was idle`);
+    assert.ok(f.sent.some(m => m.id === `${method}-switched`));
+  }
+  for (const [method, params] of native) {
+    f.choose('gone'); await f.send(method, params, `${method}-gone`);
+    assert.match(error(f, `${method}-gone`).message, /^没能换到所选的 Codex 账号：账号来源没有答复/);
+    assert.ok(!f.sent.some(m => m.id === `${method}-gone`), `${method} is not sent when the source does not answer`);
+  }
+  f.hooks.login = async () => { throw Error('private failure'); };
+  for (const [method, params] of native) {
+    f.choose('a'); await f.send(method, params, `${method}-failed`);
+    assert.match(error(f, `${method}-failed`).message, /^没能换到所选的 Codex 账号 a：private failure/);
+    assert.ok(!f.sent.some(m => m.id === `${method}-failed`), `${method} never goes out on the account before`);
+  }
+  assert.deepEqual(f.logins, expected);
+});
+
 test('legacy null leaves auth alone; every selected identity is explicitly handed in, including a legacy native ID', async t => {
   const f = await bridgeFixture(t, null);
   await f.send('account/read'); await f.send('thread/start');

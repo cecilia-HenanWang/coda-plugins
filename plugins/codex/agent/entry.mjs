@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { multipleAccounts } from '../scripts/manager.mjs';
+import { isRemoteMode, usesAccountBridge } from '../lib/config.mjs';
 import { readLines } from './lines.mjs';
 import { orderedCodexTitles } from './titles.mjs';
 import { continuedCodexSubagents } from './subagents.mjs';
@@ -39,6 +39,11 @@ import { CodexUnrecognized, listenUnrecognized, reportedCodexUnrecognized } from
 const env = process.env;
 // Coda owns the permission boundary. An explicit launch mode or later ACP selection still wins.
 env.INITIAL_AGENT_MODE ??= 'agent-full-access';
+// A consumer of the space's hosting runs no Codex of its own: one given by `CODEX_PATH` would go round the centre's account.
+if (isRemoteMode(env) && env.CODEX_PATH) {
+  process.stderr.write('远端集中托管模式不支持自定义 CODEX_PATH，请移除该环境变量后重试\n');
+  process.exit(1);
+}
 // The Codex this session runs, as the handshake's `agentInfo` names it (Coda's protocol「Agent 版本」): the connection's own
 // program when it sets one, else the plugin's locked @openai/codex.
 const own = env.CODEX_PATH;
@@ -46,10 +51,10 @@ function codexVersion() {
   if (own) return /\d+\.\d+\.\d+[\w.+-]*/.exec(spawnSync(own, ['--version'], { encoding: 'utf8', timeout: 3000 }).stdout ?? '')?.[0] ?? null;
   try { return JSON.parse(readFileSync(createRequire(import.meta.url).resolve('@openai/codex/package.json'), 'utf8')).version; } catch { return null; }
 }
-// With「多账号」on (the setting `codex.multipleAccounts`) the managed account chosen is the one (accounts.mjs): codex-acp then
+// With「多账号」on (the setting `codex.multipleAccounts`) or the accounts hosted by the space (`codex.accountHosting`, host or remote) the managed account chosen is the one (accounts.mjs): codex-acp then
 // runs the account bridge as its Codex, through a small program written into this plugin's state, named for what it runs. A Codex
 // program of the connection's own (`CODEX_PATH`) keeps its own login.
-if (!env.CODEX_PATH && multipleAccounts(env) && env.CODA_PLUGIN_STATE) {
+if (!env.CODEX_PATH && usesAccountBridge(env) && env.CODA_PLUGIN_STATE) {
   const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
   const program = `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fileURLToPath(new URL('./accounts.mjs', import.meta.url)))} "$@"\n`;
   const shim = join(env.CODA_PLUGIN_STATE, `account-bridge-${createHash('sha256').update(program).digest('hex').slice(0, 12)}`);

@@ -188,13 +188,13 @@ export function createMockCoda({ plugin = {}, settings = {}, records = [], proto
 
   return {
     coda,
-    // 调用方调本插件登记的操作（`coda.handle`）：输入、结果按协议定义校验，失败带 `code`。
-    async call(record, operation, input = {}) {
+    // 调用方调本插件登记的操作（`coda.handle`）：输入、结果按协议定义校验，失败带 `code`；`caller` 给了就是处理函数的 `ctx.caller`。
+    async call(record, operation, input = {}, { caller } = {}) {
       const found = handlers.get(`${record?.kind}/${operation}`);
       if (!found) throw fail('not_found', `插件没有登记 ${record?.kind}/${operation}`);
       const definition = definitions.get(record.kind)?.operations?.[operation];
       check(definition?.input, input, '输入');
-      const result = await found.fn(structuredClone(input), { record: recordFor(record), signal: found.ended.signal });
+      const result = await found.fn(structuredClone(input), { record: recordFor(record), signal: found.ended.signal, ...(caller ? { caller } : {}) });
       check(definition?.result, result ?? null, '结果');
       return structuredClone(result ?? null);
     },

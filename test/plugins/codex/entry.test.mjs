@@ -5,6 +5,11 @@
 // of codex-acp the AIR way. End to end, the real codex-acp with its patches talks to a fixture app-server.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { CodexWaits } from '../../../plugins/codex/agent/waits.mjs';
 
 const update = (sessionId, u) => ({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: u } });
@@ -70,4 +75,17 @@ test('a stop of a command is asked of the session that keeps it; one of nothing 
     { agent: [{ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'kept' } }], coda: [{ jsonrpc: '2.0', id: 'stop-2', result: {} }] });
   const refused = waits.fromCoda({ jsonrpc: '2.0', id: 'stop-3', method: '_coda/wait/stop', params: { sessionId: 'root', waitId: 'unknown' } });
   assert.deepEqual([refused.agent, refused.coda[0].error.code], [[], -32602]);
+});
+
+test('a consumer of the space\'s hosting refuses a Codex program of its own (`CODEX_PATH`), runs nothing and says why', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'coda-codex-entry-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ran = join(dir, 'ran'), program = join(dir, 'codex');
+  writeFileSync(program, `#!/bin/sh\ntouch '${ran}'\necho 'codex-cli 9.9.9'\n`, { mode: 0o755 });
+  const entry = fileURLToPath(new URL('../../../plugins/codex/agent/entry.mjs', import.meta.url));
+  const run = spawnSync(process.execPath, [entry], { input: '', encoding: 'utf8', timeout: 10_000,
+    env: { PATH: process.env.PATH, CODA_PLUGIN_STATE: dir, CODA_PLUGIN_SETTINGS: JSON.stringify({ 'codex.accountHosting': 'remote' }), CODEX_PATH: program } });
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /远端集中托管模式不支持自定义 CODEX_PATH，请移除该环境变量后重试/);
+  assert.equal(existsSync(ran), false, 'the program given was never run');
 });
