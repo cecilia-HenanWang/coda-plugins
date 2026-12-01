@@ -1,7 +1,7 @@
 // 群管理页（view/）的后端：把群引擎的读写收成一张动作表，既登记为 `coda.self.handle`，也经页面消息桥（main.mjs）供页面调用。
 // 全局拉黑名单直接读本机 Accord 的原始 status.blocked（含不是好友的公钥），只在这里读写，不进 friends/machine@1。
 import { identityTitles, isAuthor } from '@coda-console/protocol/accord';
-import { ACCORD, accordView, carriers } from './group-accord.mjs';
+import { ACCORD, accordView, invitees } from './group-accord.mjs';
 import { isGroupId } from './group-events.mjs';
 import { resolveAccordPeers } from './identity.mjs';
 
@@ -30,7 +30,7 @@ export function createGroupViewBridge(coda, groups) {
     const certActive = resolveAccordPeers(entry).canSign;
     const listed = (await groups.listGroups()).filter(info => info.active || info.history);
     const invites = new Map((await groups.listPendingInvites()).map(one => [one.group, one]));
-    const friends = carriers(view), blocked = entry?.status?.blocked ?? [];
+    const friends = invitees(view), blocked = entry?.status?.blocked ?? [];
     const titles = identityTitles([...new Set([...(root ? [root] : []), ...friends.map(one => one.author), ...blocked.map(one => one.author),
       ...[...invites.values()].map(one => one.from.author),
       ...listed.flatMap(info => [...info.members.map(member => member.author), ...Object.entries(info.neighbors).flat(2)])])]);
@@ -54,10 +54,10 @@ export function createGroupViewBridge(coda, groups) {
   return {
     groupSnapshot,
     groupCreate: async input => groups.createGroup({ title: text(input?.title, '群名') }),
-    // 只能邀请此刻的直连未拉黑好友：通道、范围以本机 Accord 为准，不信页面给的。
+    // 只能邀请此刻绑定了个人身份的直连未拉黑好友：通道、范围以本机 Accord 为准，不信页面给的。
     async groupInvite(input) {
       const group = groupId(input), view = accordView(await coda.get(ACCORD));
-      const friend = carriers(view).find(one => one.author === input?.author && one.machine === input.machine && one.channel === input.channel && one.scope === input.scope);
+      const friend = invitees(view).find(one => one.author === input?.author && one.machine === input.machine && one.channel === input.channel && one.scope === input.scope);
       if (!friend) throw fail('invalid_input', '对方不是可邀请的直连好友');
       return groups.inviteFriend(group, friend);
     },

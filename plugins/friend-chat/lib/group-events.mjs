@@ -100,3 +100,29 @@ export function neighborsProblem(record, group) {
     || body.peers.includes(record.author)) return 'peers 不合法';
   return Buffer.byteLength(JSON.stringify(body)) > MAX_BODY_BYTES ? '快照太大' : null;
 }
+
+/**
+ * 让 `author` 资格链前 `upTo` 条可验所需的资格事件（按 `records` 的入账顺序）：本人这一段链，加上其中每条 join 引用的 admit
+ * 的签发人到那条 admit 为止的链，递归直到 create。
+ */
+export function qualification(records, author, upTo) {
+  const byHash = new Map(), chains = new Map(), seen = new Map(), needed = new Set();
+  for (const record of records) {
+    if (!MEMBERSHIP.has(record.body.type)) continue;
+    byHash.set(eventHash(record), record);
+    if (!chains.has(record.author)) chains.set(record.author, []);
+    chains.get(record.author)[record.body.seq - 1] = record;
+  }
+  const need = (who, seq) => {
+    const done = seen.get(who) ?? 0;
+    if (seq <= done) return;
+    seen.set(who, seq);
+    for (const record of (chains.get(who) ?? []).slice(done, seq)) {
+      needed.add(record);
+      const admit = record.body.type === 'join' ? byHash.get(record.body.admitHash) : null;
+      if (admit) need(admit.author, admit.body.seq);
+    }
+  };
+  need(author, upTo);
+  return records.filter(record => needed.has(record));
+}

@@ -120,6 +120,17 @@ test('入参拒绝：群 ID、群名、公钥不合法，邀请不是此刻的�
   assert.deepEqual((await view.a.groupSnapshot()).blocked.map(one => one.author), [c.root]);
 });
 
+test('裸机器钥匙好友（certified: false）不可邀请：快照的可邀请列表里没有它，直接 groupInvite 也被拒，不签 admit', async t => {
+  const { net, a, b, c, group, view } = await trio(t);
+  c.certified = false;
+  net.touch(a);
+  assert.deepEqual((await view.a.groupSnapshot()).friends.map(one => one.author), [b.root]);
+  const signed = a.signs.length;
+  await rejects(view.a.groupInvite({ group, ...a.friend(c) }), 'invalid_input');
+  assert.equal(a.signs.length, signed);
+  assert.deepEqual(await c.engine.listPendingInvites(), []);
+});
+
 test('个人证书过期：快照标 certActive 为假，建群、邀请、改名、退群被宿主拒绝，拉黑与读取不受影响', async t => {
   const { net, a, c, group, view } = await trio(t);
   const friend = a.friend(c);

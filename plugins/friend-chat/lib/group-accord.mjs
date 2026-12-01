@@ -25,6 +25,9 @@ export function carriers({ friends, blocked }) {
     .map(f => ({ author: f.author, machine: f.machine, channel: f.node, scope: f.scope }));
 }
 
+/** 可邀请入群的直连好友：能搬运、且绑定了个人身份（`certified: true`，裸机器钥匙好友不算）；形状同 carriers。 */
+export const invitees = view => carriers({ ...view, friends: view.friends.filter(f => f.certified === true) });
+
 /** 好友来访放行：`ctx.caller.friend` 的机器钥匙与绑定作者都在、都没被拉黑（此刻作者可以为 null），给 `{ author, machine, channel, scope }`，否则 null。 */
 export function visitor(caller, blocked) {
   const f = caller?.friend;

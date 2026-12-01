@@ -6,6 +6,8 @@
 // 以及好友流：`openStream` 拨 accord `local` 的 `friend` 流，到对端的 `coda.stream` 处理函数，`ctx.caller.friend` 取自绑定
 // （对端个人证书过期时 `author: null`，`machine`、`bindingAuthor` 照给），中止或断网时两头一起断。
 // 每台后端的记录 ID 照宿主那样由（后端 ID、插件、种类、key）派生，各不相同；拨的记录 ID 不是对端那条就 404。
+// 测试可给一端设 `gate(sent)`：打进来的每条流先等它；它给出 Response 就替处理函数作答（模拟对端挂起或拒收）。
+// 一端的 `certified` 为 false 时，它在好友表里是裸机器钥匙好友（`certified: false`）。
 import assert from 'node:assert/strict';
 import { createHash, createPublicKey, generateKeyPairSync, randomUUID, sign as edSign, verify as edVerify } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -66,7 +68,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
         certificate: { key: node.machine, root: node.root, active: certActive(node), from: node.cert.from, until: node.cert.until },
         friends: [...node.friends].map(name => nodes.get(name)).map(other => (blocks(node, other)
           ? { node: `link:${other.name}`, mode: 'link', scope: SCOPE, author: other.root, bound: false, machine: null, certified: true }
-          : { node: `link:${other.name}`, mode: 'link', scope: SCOPE, author: other.root, bound: certActive(other), machine: other.machine, certified: true })),
+          : { node: `link:${other.name}`, mode: 'link', scope: SCOPE, author: other.root, bound: certActive(other), machine: other.machine, certified: other.certified })),
         networkRemovals: [],
         blocked: [...node.blocked].map(([author, since]) => ({ author, since })),
       } };
@@ -144,7 +146,10 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     pipes.add(pipe);
     let response;
     try {
-      response = await to.host.stream({ kind, id }, stream, request, { caller: { friend } });
+      const handling = (async () => (await to.gate?.(sent)) ?? to.host.stream({ kind, id }, stream, request, { caller: { friend } }))();
+      to.handling.add(handling);
+      handling.catch(() => {}).finally(() => to.handling.delete(handling));
+      response = await handling;
     } catch (e) { pipes.delete(pipe); throw e; }
     sent.status = response.status;
     const { readable, writable } = new TransformStream();
@@ -158,7 +163,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     const cert = { from: START, until: START + certHours * HOUR };
     cert.sig = signText(keys.root.privateKey, canonicalJson({ key: keys.machine.key, from: cert.from, until: cert.until }));
     const node = { name, keys, root: keys.root.key, machine: keys.machine.key, cert, friends: new Set(), blocked: new Map(), listeners: new Set(),
-      signs: [], publishes: [], holdCard, online: true, engine: null, dir: await mkdtemp(join(tmpdir(), `friend-chat-group-${name}-`)) };
+      signs: [], publishes: [], holdCard, certified: true, online: true, handling: new Set(), engine: null, dir: await mkdtemp(join(tmpdir(), `friend-chat-group-${name}-`)) };
     // 这台后端：自己的后端 ID，记录 ID 由它派生。
     node.syncRecordId = derivedId(`backend:${randomUUID()}`, 'friend-chat', GROUP_SYNC, 'local');
     // `records`：宿主里别处已有的记录，可以按本端的钥匙现算（给函数）。
@@ -200,6 +205,12 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
       openStream: (...args) => openStream(node, ...args),
     };
     node.coda = coda;
+    // 本机换绑一个新的个人身份（同一台机器、证书时段不变），不通知监听：测试自己决定何时让引擎看到。
+    node.rebind = () => {
+      node.keys.root = keypair();
+      node.root = node.keys.root.key;
+      cert.sig = signText(node.keys.root.privateKey, canonicalJson({ key: node.machine, from: cert.from, until: cert.until }));
+    };
     node.start = async () => {
       const timing = { now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer };
       node.engine = await startGroupEngine(coda, timing);
@@ -212,6 +223,8 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
       cutPipes(pipe => pipe.from === node || pipe.to === node);
       await service?.stop();
       await engine?.stop();
+      // 停之前已打进来的请求让它处理完（它可能还在写盘）。
+      await Promise.allSettled([...node.handling]);
     };
     // 本机发布的 coda/session@1 记录（key → 记录）与对它们的 read / post（post 照 Coda 给处理函数的 ctx 调）。
     node.sessions = async () => Object.fromEntries((await node.host.coda.list(SESSION, { scope: 'local' })).map(one => [one.key, one]));

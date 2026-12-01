@@ -39,7 +39,7 @@ test('落盘布局：events.ndjson 每条永久原件一行、只追加；state.
   assert.deepEqual(lines, records);
   assert.equal(lines.length, (await store.info(GROUP)).size);
   const saved = JSON.parse(await readFile(join(groupDir(stateDir), 'state.json'), 'utf8'));
-  assert.deepEqual(saved, { v: 1, group: GROUP, root: SELF, neighbors: { [KB]: neighbors }, peerCursors: {}, pendingInvites: {}, headSeq: 4 });
+  assert.deepEqual(saved, { v: 1, group: GROUP, root: SELF, neighbors: { [KB]: neighbors }, peerCursors: {}, pendingInvites: {}, pendingLeavePeers: [], headSeq: 4 });
   assert.equal((await stat(groupDir(stateDir))).mode & 0o777, 0o700);
   for (const name of ['events.ndjson', 'state.json']) assert.equal((await stat(join(groupDir(stateDir), name))).mode & 0o777, 0o600);
   assert.deepEqual((await readdir(groupDir(stateDir))).sort(), ['events.ndjson', 'state.json']);
@@ -54,7 +54,7 @@ test('重启恢复：重放 events.ndjson 与 state.json 后 localSeq、成员�
   const before = await snapshot(store);
   assert.equal(before.info.title, '新名');
   assert.deepEqual(Object.keys(before.info.neighbors), [KB]);
-  assert.deepEqual(before.meta, { peerCursors: { [KB]: '7' }, pendingInvites: { [KX]: { machine: MX } } });
+  assert.deepEqual(before.meta, { peerCursors: { [KB]: '7' }, pendingInvites: { [KX]: { machine: MX } }, pendingLeavePeers: [] });
   const reopened = createGroupStore(stateDir, SELF);
   assert.deepEqual(await snapshot(reopened), before);
   // 重启后接着收：localSeq 接着涨，已有的不重复。

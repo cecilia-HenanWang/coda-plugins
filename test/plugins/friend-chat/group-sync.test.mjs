@@ -1,7 +1,7 @@
 // 群同步引擎在多端测试宿主里整段跑（./group-network-host.mjs）：A—B—C—D 各一台，只经相邻好友的三条窄流同步。
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { rm, stat } from 'node:fs/promises';
+import { mkdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { isDeepStrictEqual } from 'node:util';
@@ -261,24 +261,60 @@ test('离线断流与重启：C 离线期间的消息重连后从 peerCursors �
   assert.deepEqual((await c.engine.readMessages(group, { limit: 100 })).messages.map(message => message.cursor), ['1', '2', '3', '4', '5', '6']);
 });
 
-test('非成员推 join 夹带本机没入账的 admit：403，正式群状态零写入、零转发', async t => {
+test('A 拉黑 B 时还没收到 B 给 C 的 admit：C 经 A—C 推完整资格链自证，A 验真接纳 C、双方正常收发，B 的正文仍隐藏；夹带正文、激活不了自己或验签不过的一律 403、零写入', async t => {
   const net = groupNetwork(t);
   const [a, b, c, e] = await Promise.all(['A', 'B', 'C', 'E'].map(name => net.node(name)));
   for (const [x, y] of [[a, b], [b, c], [a, c], [a, e]]) net.befriend(x, y);
   const { group } = await a.engine.createGroup({ title: '小组' });
   await invite(a, b, group);
   await invite(a, e, group);
+  await b.engine.sendText(group, 'b 拉黑前');
+  await until(has(e, group, 'b 拉黑前'), 'E 经 A 收到');
   await a.engine.blockAuthor(b.root);
-  const size = (await a.engine.getGroup(group)).size, seen = (await e.engine.getGroup(group)).size;
-  // A 拉黑 B 之后 B 才拉 C：B 的 admit 从没到过 A。C 入群后向 A 自证，推来的 join 与夹带的 B 的 admit 一起被拒。
+  // 先挡住 C 推给 A 的一切：拿到 C 的自证包，逐个试反例。
+  let guard = true;
+  a.gate = sent => (guard && sent.from === 'C' && sent.body?.op === 'push' ? Response.json({ error: '测试挡住' }, { status: 503 }) : undefined);
+  // A 拉黑 B 之后 B 才拉 C：B 的 admit 从没到过 A。
   await invite(b, c, group);
-  await until(() => net.log.some(one => one.from === 'C' && one.to === 'A' && one.stream === 'sync' && one.body.op === 'push' && one.status === 403), 'C 向 A 推 join 被拒');
-  const pushed = net.log.find(one => one.from === 'C' && one.to === 'A' && one.body?.op === 'push' && one.status === 403);
-  assert.ok(pushed.body.events.some(record => record.author === b.root && record.body.type === 'admit'), '夹带了 B 的 admit');
-  assert.equal((await a.engine.getGroup(group)).size, size, 'A 一条没写');
-  assert.equal(await memberOf(a, group, c), false);
-  assert.equal(await ask(c, a, 'sync', { body: pushed.body }), 403);
+  await c.engine.sendText(group, 'c 自证前');
+  await until(() => net.log.some(one => one.from === 'C' && one.to === 'A' && one.body?.op === 'push' && one.body.events.some(record => record.author === c.root && record.body.type === 'join')), 'C 向 A 推资格链');
+  const proof = net.log.find(one => one.from === 'C' && one.to === 'A' && one.body?.op === 'push' && one.body.events.some(record => record.body.type === 'join' && record.author === c.root)).body;
+  const admit = proof.events.find(record => record.author === b.root && record.body.type === 'admit');
+  assert.ok(admit, '自证包里有 B 的 admit');
+  const text = net.log.find(one => one.from === 'C' && one.body?.op === 'push' && one.body.events.some(record => record.body.type === 'text')).body.events[0];
+  const offered = net.log.find(one => one.stream === 'invite' && one.to === 'C').body.events;
+  const { group: other } = await c.engine.createGroup({ title: '别的群' });
+  const [foreign] = (await createGroupStore(c.dir, c.root).exportEvents(other, { limit: 10 })).events;
+  guard = false;
+  const size = (await a.engine.getGroup(group)).size, seen = (await e.engine.getGroup(group)).size;
+  const join = proof.events.find(record => record.author === c.root && record.body.type === 'join');
+  for (const events of [
+    [...proof.events, text], // 夹带正文
+    offered, // B 的资格链本身有效，但激活不了 C
+    [...proof.events, foreign], // 夹带验签通过、但属于别的群的资格事件
+    proof.events.map(record => (record === join ? { ...record, sig: record.sig.replace(/^./, x => (x === 'A' ? 'B' : 'A')) } : record)), // 验签不过
+  ]) {
+    assert.equal(await ask(c, a, 'sync', { body: { op: 'push', group, events } }), 403);
+    assert.equal((await a.engine.getGroup(group)).size, size, 'A 一条没写');
+    assert.equal(await memberOf(a, group, c), false);
+  }
+  assert.equal(await logged(a, e, group, eventHash(admit)), false, 'B 的 admit 也没写');
   assert.equal((await e.engine.getGroup(group)).size, seen, '也没转发给 E');
+  // 放行：C 的同步重连后自证成功，A 写入 B 的 admit 与 C 的 join，随后照常同步。
+  await reconnect(net, () => memberOf(a, group, c), 'A 认下 C');
+  assert.ok(await logged(a, e, group, eventHash(admit)));
+  await until(has(a, group, 'c 自证前'), 'A 补齐 C 之前的发言');
+  await c.engine.sendText(group, 'c1');
+  await until(has(a, group, 'c1'), 'A 收到 c1');
+  await a.engine.sendText(group, 'a1');
+  await until(has(c, group, 'a1'), 'C 收到 a1');
+  await until(has(e, group, 'c1'), 'E 经 A 收到 c1');
+  await b.engine.sendText(group, 'b 拉黑后');
+  await until(has(c, group, 'b 拉黑后'), 'C 自己照常收 B 的');
+  await a.engine.sendText(group, 'a2');
+  await until(has(e, group, 'a2'), 'E 收到 a2');
+  assert.ok(!(await a.texts(group)).some(one => one.startsWith('b ')), 'A 不显示 B 的正文');
+  assert.ok(!(await e.texts(group)).includes('b 拉黑后'), 'A 不替 B 传播');
 });
 
 test('拉黑机器钥匙：被拉黑机器签的正文与邻居快照不显示、不对外导出，资格链照常给', async t => {
@@ -372,4 +408,122 @@ test('名片首次发不出去：不等 Accord 变化，退避重试自动发出
   await a.engine.sendText(group, '通了');
   await until(has(b, group, '通了'), 'B 收到');
   assert.ok(net.log.filter(one => one.to === 'B').every(one => one.id === b.syncRecordId));
+});
+
+test('所有邻居离线时退群：leave 记进待投清单，双方重启、A 上线后 B 自动补送，A 确认 B 不在籍后可再邀请 B 重入', async t => {
+  const { net, a, b } = await chain(t);
+  const { group } = await a.engine.createGroup({ title: '小组' });
+  await invite(a, b, group);
+  net.offline(a);
+  const { hash } = await b.engine.leaveGroup(group);
+  assert.equal(await ask(b, a, 'sync', { body: { op: 'pull', group, limit: 10 } }).catch(error => error.code), 'peer_offline');
+  await a.stop();
+  await b.stop();
+  const pending = async () => (await createGroupStore(b.dir, b.root).meta(group)).pendingLeavePeers;
+  assert.deepEqual(await pending(), [{ author: a.root, machine: a.machine, leaveHash: hash }], '待投清单落盘');
+  await b.start();
+  await a.start();
+  assert.equal(await memberOf(a, group, b), true, 'A 还不知道 B 退了');
+  net.online(a);
+  await reconnect(net, async () => !(await memberOf(a, group, b)), 'B 补送 leave，A 看到 B 退群');
+  assert.ok(net.log.some(one => one.from === 'B' && one.to === 'A' && one.body?.op === 'push' && one.body.events.some(record => eventHash(record) === hash) && one.status === 200));
+  await until(async () => (await pending()).length === 0, 'B 划掉已确认的 A');
+  // 退了的人照旧读不到、也同步不了。
+  assert.equal(await ask(b, a, 'sync', { body: { op: 'pull', group, limit: 10 } }), 403);
+  assert.equal(await ask(a, b, 'events', { search: `?group=${group}` }), 403);
+  await invite(a, b, group);
+  await a.engine.sendText(group, '回来了');
+  await until(has(b, group, '回来了'), 'B 重入后收到');
+});
+
+test('同意邀请不等远端：邀请人的 push 挂起时 acceptInvite 立即返回、本机已入群且邀请清掉，放开后同步照常完成', async t => {
+  const { a, b } = await chain(t);
+  const { group } = await a.engine.createGroup({ title: '小组' });
+  await a.engine.inviteFriend(group, a.friend(b));
+  await until(async () => (await b.engine.listPendingInvites()).length === 1, 'B 收到邀请');
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  a.gate = sent => (sent.from === 'B' && sent.stream === 'sync' ? held : undefined);
+  let done = false;
+  const accepted = b.engine.acceptInvite(group).then(result => { done = true; return result; });
+  await until(() => done, 'acceptInvite 不等远端就返回');
+  assert.deepEqual(await accepted, { group });
+  assert.equal((await b.engine.getGroup(group)).active, true);
+  assert.deepEqual(await b.engine.listPendingInvites(), []);
+  assert.equal(await memberOf(a, group, b), false, 'A 还没收到');
+  release();
+  await until(() => memberOf(a, group, b), 'A 看到 B 入群');
+  await a.engine.sendText(group, '通了');
+  await until(has(b, group, '通了'), 'B 收到');
+});
+
+test('邀请被对端确定性拒收（400）：不再重试，Accord 变化与 60 秒定时都不再投', async t => {
+  const net = groupNetwork(t), a = await net.node('A'), b = await net.node('B');
+  net.befriend(a, b);
+  const { group } = await a.engine.createGroup({ title: '小组' });
+  b.gate = sent => (sent.stream === 'invite' ? Response.json({ error: '邀请不合法' }, { status: 400 }) : undefined);
+  const invites = () => net.log.filter(one => one.stream === 'invite' && one.to === 'B');
+  await a.engine.inviteFriend(group, a.friend(b));
+  await until(() => invites().length === 1 && invites()[0].status === 400, '投出一次、被拒');
+  for (let i = 0; i < 3; i++) {
+    net.touch(a);
+    await net.clock.advance(60_000);
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(invites().length, 1, '没有再投');
+});
+
+test('首次载入群目录失败：启动报错而不是给一张空列表；修好后重启照常列出', async t => {
+  const net = groupNetwork(t), a = await net.node('A');
+  const { group } = await a.engine.createGroup({ title: '小组' });
+  await a.stop();
+  const groups = join(a.dir, 'roots', digest(a.root), 'groups');
+  await rename(groups, `${groups}.bak`);
+  await writeFile(groups, '');
+  await assert.rejects(a.start(), error => error.code === 'ENOTDIR');
+  assert.equal(a.engine, null);
+  await rm(groups);
+  await rename(`${groups}.bak`, groups);
+  await a.start();
+  assert.deepEqual((await a.engine.listGroups()).map(one => one.group), [group]);
+});
+
+test('离群补投带本人资格链前缀：A 离线期间 B 先签 admit(C) 再退群，A 重连后照样当场收下 leave，B 清空待投清单', async t => {
+  const { net, a, b, c } = await chain(t);
+  const { group } = await a.engine.createGroup({ title: '小组' });
+  await invite(a, b, group);
+  net.offline(a);
+  const { admitHash } = await b.engine.inviteFriend(group, b.friend(c));
+  const { hash } = await b.engine.leaveGroup(group);
+  const pending = async () => (await createGroupStore(b.dir, b.root).meta(group)).pendingLeavePeers;
+  assert.deepEqual(await pending(), [{ author: a.root, machine: a.machine, leaveHash: hash }]);
+  net.online(a);
+  await reconnect(net, async () => !(await memberOf(a, group, b)), 'A 收下 B 的 leave');
+  const notice = net.log.find(one => one.from === 'B' && one.to === 'A' && one.status === 200 && one.body?.events?.some(record => eventHash(record) === hash)).body;
+  assert.ok(notice.events.some(record => eventHash(record) === admitHash), '补投带上了 A 漏掉的 admit(C)');
+  assert.ok(notice.events.every(record => ['create', 'admit', 'join', 'leave'].includes(record.body.type)), '只带资格事件');
+  await until(async () => (await pending()).length === 0, 'B 清空待投清单');
+});
+
+test('切换个人身份时新身份的群目录载入失败：引擎整套保留旧身份与旧 Accord 快照，修好后再变化才一并换上', async t => {
+  const net = groupNetwork(t), a = await net.node('A'), b = await net.node('B');
+  net.befriend(a, b);
+  const { group } = await a.engine.createGroup({ title: '小组' });
+  await invite(a, b, group);
+  await b.engine.sendText(group, 'b 说');
+  await until(has(a, group, 'b 说'), 'A 收到');
+  const before = a.root;
+  a.rebind();
+  const groups = join(a.dir, 'roots', digest(a.root), 'groups');
+  await mkdir(join(groups, '..'), { recursive: true });
+  await writeFile(groups, '');
+  // 同一份新 Accord 快照里还拉黑了 B：载入失败时这一份不生效，B 的话照常显示，不出现旧群列表配新快照。
+  await a.engine.blockAuthor(b.root);
+  assert.equal(a.engine.selfRoot(), before);
+  assert.deepEqual((await a.engine.listGroups()).map(one => [one.group, one.active]), [[group, true]]);
+  assert.deepEqual(await a.texts(group), ['b 说']);
+  await rm(groups);
+  await a.engine.unblockAuthor(b.root);
+  assert.equal(a.engine.selfRoot(), a.root);
+  assert.deepEqual(await a.engine.listGroups(), []);
 });

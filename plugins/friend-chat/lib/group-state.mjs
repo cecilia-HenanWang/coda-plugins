@@ -169,13 +169,6 @@ export function createGroupState(group) {
       return { status: 'accepted', appended: appended.map(one => ({ record: structuredClone(one.record), hash: one.hash })), neighbors: neighborsChanged };
     },
 
-    /** 这条 join 此刻能直接入账：不缺前置（引用的 admit 已入账）、不冲突、有资格。只看不改状态。 */
-    joinable(input, signer) {
-      const record = originalOf(input);
-      if (signer === undefined || signer !== signerOf(record) || record?.body?.type !== 'join' || groupEventProblem(record, group)) return false;
-      return judge({ record, signer, hash: eventHash(record) }).status === 'accept';
-    },
-
     /**
      * 当前群名与它的 revision：未作废的 profile 里 revision 最高者，同 revision 取 eventHash 字典序最大者；没有用 create 的（revision 0）；
      * 还没收到 create 为 null。

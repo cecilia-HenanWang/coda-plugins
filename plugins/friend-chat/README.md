@@ -84,12 +84,12 @@
 
 | 动作 | 入参 | 说明 |
 | --- | --- | --- |
-| `groupSnapshot` | 无 | `{ root, machine, certActive, certUntil?, provideSessions, groups, pendingInvites, friends, blocked }`；`groups` 含在籍的群与有历史的已退群（成员带展示名、`self`、`link`（按（公钥，机器）对的直连状态：`ready` 直连可达（名片已发现或同步已建立）、`pending` 有直连通道、名片还在查、`no_card` 有直连通道但对方的群同步名片读不到、`none` 非直连；同一个人换了机器不算直连；自己为 `null`）、`blocked`、机器公钥，`neighbors` 为成员公布的邻居）；`friends` 是此刻可邀请的直连未拉黑好友（带 `channel`、`scope`）；`blocked` 取自 `status.blocked`（`{ author, since, name }`） |
+| `groupSnapshot` | 无 | `{ root, machine, certActive, certUntil?, provideSessions, groups, pendingInvites, friends, blocked }`；`groups` 含在籍的群与有历史的已退群（成员带展示名、`self`、`link`（按（公钥，机器）对的直连状态：`ready` 直连可达（名片已发现或同步已建立）、`pending` 有直连通道、名片还在查、`no_card` 有直连通道但对方的群同步名片读不到、`none` 非直连；同一个人换了机器不算直连；自己为 `null`）、`blocked`、机器公钥，`neighbors` 为成员公布的邻居）；`friends` 是此刻可邀请的直连未拉黑、绑定了个人身份（`certified: true`）的好友（带 `channel`、`scope`；裸机器钥匙好友不列）；`blocked` 取自 `status.blocked`（`{ author, since, name }`） |
 | `groupCreate` | `{ title }` | 建群，回 `{ group }` |
-| `groupInvite` | `{ group, author, machine, channel, scope }` | 须与本机 Accord 此刻的某个直连未拉黑好友通道完全一致，否则 `invalid_input`；签 `admit` 并落盘登记后立即回 `{ admitHash }`，投递在后台进行、送不到自动补投（页面不会因对端网络卡住而超时） |
-| `groupAcceptInvite` / `groupDeclineInvite` | `{ group }` | 同意（签 `join`）/ 拒绝待处理邀请 |
+| `groupInvite` | `{ group, author, machine, channel, scope }` | 须与本机 Accord 此刻的某个绑定了个人身份（`certified: true`）的直连未拉黑好友通道完全一致，否则 `invalid_input`；签 `admit` 并落盘登记后立即回 `{ admitHash }`，投递在后台进行、送不到自动补投，对端确定性拒收（4xx，408、429 除外）就本次运行内不再投（重启后至多再试一次）（页面不会因对端网络卡住而超时） |
+| `groupAcceptInvite` / `groupDeclineInvite` | `{ group }` | 同意（签 `join`，落盘后立即返回，推给邀请人在后台进行）/ 拒绝待处理邀请 |
 | `groupRename` | `{ group, title }` | 签 `profile` 改群名 |
-| `groupLeave` | `{ group }` | 退群（签 `leave`） |
+| `groupLeave` | `{ group }` | 退群（签 `leave`，立即停掉该群同步；同群直连好友连同这条 `leave` 的哈希记进 `state.json` 的 `pendingLeavePeers`，后台带上本人资格链前缀补投，对方答 200 且这条 `leave` 已入账（`accepted` / `duplicate`）才划掉） |
 | `groupBlock` / `groupUnblock` | `{ author }` | 全局拉黑 / 解除一把 `ed25519:…` 公钥；不能拉黑自己的个人根或机器钥匙 |
 
 页面每次读快照都领递增代次，旧的读取晚到会被丢弃，10 秒自动轮询遇到还没回来的读取就跳过（写后刷新与切换机器仍作废旧读取）；写操作等不到回复时写明「请求已发出但响应超时，结果待确认，请刷新核对」，并立即重读核对。入参不合法一律 `invalid_input`（`effects: none`）；签发类动作在个人证书过期时由宿主回 `invalid_state`。
