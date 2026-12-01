@@ -1,4 +1,5 @@
 // 模块的接线：策略同步、本地路由器、向 Coda 登记三个本机逻辑模型服务、协议 model-router/policy@1 的三个操作与 model-router/models@1 的 names。
+import { LeafMetadata } from './metadata.mjs';
 import { fetchModelIds } from './models.mjs';
 import { APIS, MODELS, POLICY, groupNames } from './policy.mjs';
 import { revisionOf } from './revision.mjs';
@@ -9,8 +10,8 @@ const message = error => String(error?.message ?? error).slice(0, 200);
 const defaultLog = text => console.error(`model-router：${text}`);
 
 export class ModelRouter {
-  constructor(coda, { now = Date.now, log = defaultLog, refreshMs, limits, listing, timers = { set: setTimeout, clear: clearTimeout } } = {}) {
-    Object.assign(this, { coda, now, log, refreshMs, limits, listing, timers });
+  constructor(coda, { now = Date.now, log = defaultLog, refreshMs, limits, listing, timers = { set: setTimeout, clear: clearTimeout }, metadataTtlMs, metadataRetryMs } = {}) {
+    Object.assign(this, { coda, now, log, refreshMs, limits, listing, timers, metadataTtlMs, metadataRetryMs });
     this.leaves = []; this.handles = new Map(); this.disposables = []; this.stopped = false;
     this.refreshing = null; this.again = false; this.failures = 0; this.retry = null;
   }
@@ -19,11 +20,15 @@ export class ModelRouter {
     const { coda } = this;
     if (!coda.modelServices) throw new Error('这台机器的 Coda 太旧：没有 coda.modelServices（需要 API Level 30 及以上），模型路由不能启动');
     this.cooldowns = new Cooldowns(this.now);
+    this.metadata = new LeafMetadata({
+      getPolicy: () => this.sync.applied, getLeaves: () => this.leaves, onChange: () => this.revise(),
+      now: this.now, log: this.log, timers: this.timers, listing: this.listing, ttlMs: this.metadataTtlMs, retryMs: this.metadataRetryMs,
+    });
     this.sync = new PolicySync(coda, {
       now: this.now, log: this.log, refreshMs: this.refreshMs,
-      summary: () => ({ cooldowns: this.cooldowns.size }), onApplied: () => this.revise(),
+      summary: () => ({ cooldowns: this.cooldowns.size }), onApplied: () => { this.revise(); this.metadata.kick(); },
     });
-    this.server = new RouterServer({ getPolicy: () => this.sync.applied, getLeaves: () => this.leaves, cooldowns: this.cooldowns, now: this.now, log: this.log, limits: this.limits });
+    this.server = new RouterServer({ getPolicy: () => this.sync.applied, getLeaves: () => this.leaves, getLimits: this.getLimits, cooldowns: this.cooldowns, now: this.now, log: this.log, limits: this.limits });
     try {
       this.disposables.push(
         coda.handle(POLICY, 'status', () => this.status()),
@@ -37,19 +42,22 @@ export class ModelRouter {
       this.disposables.push(coda.modelServices.onPhysicalChanged(() => { this.refreshLeaves(); }));
       await this.refreshLeaves();
       for (const { id, api, base } of SERVICES) {
-        const revision = revisionOf(this.sync.applied, api);
+        const revision = revisionOf(this.sync.applied, api, this.getLimits);
         const handle = coda.modelServices.registerLocal(id, { url: `http://127.0.0.1:${port}${base}`, revision });
         this.handles.set(api, { handle, revision });
         this.log(`本机逻辑模型服务 ${id}：${handle.name}（监听 127.0.0.1:${port}${base}）`);
       }
       await coda.put({ kind: MODELS, key: 'local' }, { spec: { version: 1 } });
+      this.metadata.begin();
     } catch (error) { await this.stop(); throw error; }
   }
 
-  // 只有某个接口下可见的组名集合变了才更新 revision：成员、tier、冷却变化都不触发。
+  getLimits = (name, api) => this.metadata.limits(name, api);
+
+  // 只有某个接口下可见的组名集合或组的窗口上限变了才更新 revision：成员、tier、冷却变化都不触发。
   revise() {
     for (const [api, entry] of this.handles) {
-      const revision = revisionOf(this.sync.applied, api);
+      const revision = revisionOf(this.sync.applied, api, this.getLimits);
       if (revision === entry.revision) continue;
       entry.revision = revision;
       entry.handle.update({ revision });
@@ -69,6 +77,7 @@ export class ModelRouter {
           failed = true;
           this.log(`列不出物理模型服务：${message(error)}`);
         }
+        if (!failed) { this.metadata.sync(); this.revise(); }
       } while (this.again && !this.stopped);
       if (failed && !this.stopped) {
         const delay = Math.min(1000 * 2 ** this.failures++, 60_000);
@@ -112,6 +121,7 @@ export class ModelRouter {
     if (this.stopped) return;
     this.stopped = true;
     this.timers.clear(this.retry); this.retry = null;
+    this.metadata?.stop();
     for (const { handle } of this.handles.values()) handle.dispose();
     this.handles.clear();
     for (const disposable of this.disposables.splice(0)) disposable.dispose();
