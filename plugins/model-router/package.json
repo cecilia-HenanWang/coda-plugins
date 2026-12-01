@@ -205,9 +205,50 @@
           "read": { "title": "查看本机的路由状态（策略版本、组名、叶子、冷却与最近的路由记录）、叶子的型号名与各机的策略记录", "read": true, "operations": ["status", "models"] },
           "write": { "title": "修改模型路由策略", "operations": ["save"] }
         }
+      },
+      {
+        "name": "model-router/models@1",
+        "title": "模型路由同型号映射",
+        "description": "本机模型路由的同型号映射：逻辑模型组名（Agent 请求的模型 ID）到该组声明的底层型号名（策略里的 `canonicalModel`，不论组配在哪些接口下），连同本机三个逻辑模型服务的资源引用（映射只对走这些服务的请求有效）。与 `magpie/models@1` 同形，Token 榜等据此把走本机模型路由的请求归并成一行。",
+        "spec": {
+          "type": "object",
+          "properties": { "version": { "const": 1 } },
+          "required": ["version"],
+          "additionalProperties": false
+        },
+        "status": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "operations": {
+          "names": {
+            "safe": true,
+            "description": "组名 → 底层型号名，只含声明了 canonicalModel 的组；services 是本机已登记的逻辑模型服务的引用（尚未登记的不列）。只读，不含密钥。",
+            "input": { "type": "object", "additionalProperties": false },
+            "result": {
+              "type": "object",
+              "properties": {
+                "names": {
+                  "type": "object",
+                  "additionalProperties": { "type": "string", "minLength": 1, "maxLength": 200 }
+                },
+                "services": {
+                  "type": "array",
+                  "items": { "type": "string", "minLength": 1 }
+                }
+              },
+              "required": ["names", "services"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "permissions": {
+          "read": { "title": "读取本机模型路由的同型号映射", "read": true, "operations": ["names"] }
+        }
       }
     ],
-    "protocolImplementations": ["model-router/policy@1"],
+    "protocolImplementations": ["model-router/policy@1", "model-router/models@1"],
     "directoryViews": ["manage"],
     "views": [
       {

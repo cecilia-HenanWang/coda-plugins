@@ -1,6 +1,6 @@
-// 模块的接线：策略同步、本地路由器、向 Coda 登记三个本机逻辑模型服务、协议 model-router/policy@1 的三个操作。
+// 模块的接线：策略同步、本地路由器、向 Coda 登记三个本机逻辑模型服务、协议 model-router/policy@1 的三个操作与 model-router/models@1 的 names。
 import { fetchModelIds } from './models.mjs';
-import { APIS, POLICY, groupNames } from './policy.mjs';
+import { APIS, MODELS, POLICY, groupNames } from './policy.mjs';
 import { revisionOf } from './revision.mjs';
 import { PolicySync } from './sync.mjs';
 import { Cooldowns, RouterServer, SERVICES } from './router.mjs';
@@ -29,6 +29,7 @@ export class ModelRouter {
         coda.handle(POLICY, 'status', () => this.status()),
         coda.handle(POLICY, 'models', input => this.models(input)),
         coda.handle(POLICY, 'save', input => this.sync.save(input)),
+        coda.handle(MODELS, 'names', () => this.names()),
       );
       await this.sync.start();
       const port = await this.server.listen();
@@ -41,6 +42,7 @@ export class ModelRouter {
         this.handles.set(api, { handle, revision });
         this.log(`本机逻辑模型服务 ${id}：${handle.name}（监听 127.0.0.1:${port}${base}）`);
       }
+      await coda.put({ kind: MODELS, key: 'local' }, { spec: { version: 1 } });
     } catch (error) { await this.stop(); throw error; }
   }
 
@@ -75,6 +77,15 @@ export class ModelRouter {
       leaves: this.leaves.map(({ kind, id, name, owner, location, ref, title, local, offline, heardAt }) => ({ kind, id, name, owner, location, ref, title, local, offline, heardAt })),
       cooldowns: this.cooldowns.entries(),
       recent: this.server.recent(),
+    };
+  }
+
+  // 同型号映射（与 magpie/models@1 同形）：已应用策略里声明了 canonicalModel 的组名 → 底层型号名，services 是本机已登记的三个逻辑模型服务。
+  names() {
+    const groups = Object.entries(this.sync.applied?.groups ?? {});
+    return {
+      names: Object.fromEntries(groups.filter(([, { canonicalModel }]) => canonicalModel).map(([name, { canonicalModel }]) => [name, canonicalModel])),
+      services: [...this.handles.values()].map(({ handle }) => handle.service),
     };
   }
 

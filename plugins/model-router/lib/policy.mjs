@@ -2,6 +2,7 @@
 //   { version: { generation, editor }, groups: { <组名>: { canonicalModel?, paidFallback, apis: { <api>: { tiers: [{ name, cost, preferLocal?, members: [{ leafId, model, pool?, enabled }] }] } } } } }
 
 export const POLICY = 'model-router/policy@1';
+export const MODELS = 'model-router/models@1';
 export const APIS = ['openai-completions', 'openai-responses', 'anthropic-messages'];
 // 单条记录须小于 Coda 的 64 KiB（含状态与外壳）：快照序列化后留出余量。
 export const LIMITS = { groups: 100, tiers: 8, members: 64, text: 200, bytes: 56 * 1024 };

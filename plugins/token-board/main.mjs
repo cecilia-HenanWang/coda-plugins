@@ -2,8 +2,8 @@
 // - 读本机用量（coda/usage@1 的 buckets，只读、不推送，所以按需拉取）；本机用量与当天曲线只靠本机用量，不依赖签名发布；
 // - 好友能力只经可选的 friends/social@1 网关：分享开着时，每 10 分钟把月块日归档（`coda/token-day`）和 48 小时曲线（`coda/token-today`）交给网关发布，
 //   规范哈希去重、证书过期与暂停的排队、恢复后自动补发都由网关负责；没装或停用好友插件时，本机统计与曲线照常，分享状态报 no_gateway；
-// - 同型号映射只来自可选的 magpie/models@1（本机 Magpie 插件）：取数时读一次，只套本机自己的行；发布的记录各行带上归并名（`u`），别台读到后直接用，不拿本机映射去套别人的行；
-//   没装 Magpie 插件或读不到时没有映射；
+// - 同型号映射只来自可选的 magpie/models@1（本机 Magpie 插件）与 model-router/models@1（本机模型路由插件）：取数时各读一次，各自的映射只套在各自提供的服务的行上，且只套本机自己的行；发布的记录各行带上归并名（`u`），别台读到后直接用，不拿本机映射去套别人的行；
+//   两个都没装或读不到时没有映射；
 // - 来源 ID 优先用 coda/machine@1 里本机的稳定 ID，读不到就沿用上次的，不会因为一时读不到换成新的随机 UUID；
 // - 关掉分享或手动撤回，就按本机 sourceId 筛出自己的记录，逐条（带 id）经网关撤回，好友不再看得到；绝不按 kind 批量撤回，免得误撤同作者其他设备的记录；
 // - 页面（view `board`）是目录聚合视图，只读目录里本模块写的记录（协议 token-board/usage@1）：本机用量（月块日归档与 48 小时曲线）、这台的状态、
@@ -22,7 +22,7 @@ import {
 const KIND = 'token-board/usage@1';
 const USAGE = { kind: 'coda/usage@1', id: 'local' };
 const SOCIAL = 'friends/social@1';
-const SAME = 'magpie/models@1';
+const SAME = ['magpie/models@1', 'model-router/models@1'];   // 排前面的先套：同一个服务（不该发生）出现在两路里时先到者生效
 const MACHINE = 'coda/machine@1';
 export const SYNC_INTERVAL_MS = 10 * 60_000;
 export const FIRST_SYNC_DELAY_MS = 5_000;
@@ -35,7 +35,7 @@ export const PRICE_RULES = 2;
 const CURVE_HOURS = 48;
 // 目录里一条记录不超过 64 KiB（含持有方、ID 等外壳）；replace 一条超限整份都写不进去，所以镜像来的记录按 spec 的序列化大小留足余量。
 const MAX_RECORD_BYTES = 62 * 1024;
-const SAME_TIMEOUT_MS = 10_000;   // Magpie 插件自己 8 秒读不完就交空映射
+const SAME_TIMEOUT_MS = 10_000;   // 每一路各自的期限；Magpie 插件自己 8 秒读不完就交空映射
 const ARCHIVE_DAYS = 32;   // 归档从 32 天前所在的月初起，盖住「近 30 天」
 const MAX_PAGES = 50;
 const SOURCE_ID = /^[^\s/]{1,100}$/;
@@ -262,7 +262,7 @@ class Board {
   // 本机桶里算作当前作者的：有好友网关就按它的身份（没有身份只含无身份的行）；没装好友插件时没有作者可归属，不按身份切。
   async ownRows(gateway, from, to) {
     const fetched = (await fetchUsageBuckets(input => this.coda.query(USAGE, 'buckets', input), { from, to })).buckets;
-    const buckets = markSame(fetched, ...await this.sameNames(fetched));
+    const buckets = (await this.sameNames(fetched)).reduce((rows, [names, services]) => markSame(rows, names, services), fetched);
     return gateway ? ownBuckets(buckets, gateway.status.author ?? null) : buckets;
   }
   usageSpec(kind, id, body, author) { return { record: 'usage', kind, id, author, sourceId: this.sourceId, legacy: this.source.legacy, body }; }
@@ -330,15 +330,18 @@ class Board {
     }
   }
 
-  // 本机 Magpie 插件的同型号映射，`[names, services]`：`names` 是 `{ [asked]: 名字 }`，`services` 是本机 Magpie 插件提供的模型服务的引用（只有走这些服务的行才套映射）。
-  // 只在有行用得上时读，没装、没启动、读不到或超时都是没有映射，不抛错。
+  // 本机 Magpie 插件与本机模型路由插件各自的同型号映射，每一路一个 `[names, services]`（顺序同 SAME）：`names` 是 `{ [asked]: 名字 }`，`services` 是这个插件提供的模型服务的引用；
+  // 每一路的 names 只套在它自己的 services 上（两路不合并：同一个 asked 名在两个插件里可能指向不同的型号）。
+  // 只在有行用得上时读，两路并行、各自超时；没装、没启动、读不到或超时的那一路就是没有映射，不抛错，也不影响另一路。
   async sameNames(buckets) {
-    if (!needsSame(buckets)) return [{}, []];
-    try {
-      const entry = (await this.coda.list(SAME, { scope: 'local' }))?.[0];
-      const { names, services } = await this.coda.query({ kind: SAME, id: entry.id }, 'names', {}, { timeout: SAME_TIMEOUT_MS });
-      return [names, services];
-    } catch { return [{}, []]; }
+    if (!needsSame(buckets)) return [];
+    return Promise.all(SAME.map(async kind => {
+      try {
+        const entry = (await this.coda.list(kind, { scope: 'local' }))?.[0];
+        const { names, services } = await this.coda.query({ kind, id: entry.id }, 'names', {}, { timeout: SAME_TIMEOUT_MS });
+        return [names, services];
+      } catch { return [{}, []]; }
+    }));
   }
   // 好友网关（friends/social@1）：本机记录里取第一条；没装、没权限、服务没就绪，或没有记录，都是 null（没有网关），不抛错。
   async gateway() {

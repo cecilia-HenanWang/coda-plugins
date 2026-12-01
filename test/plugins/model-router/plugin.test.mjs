@@ -351,6 +351,45 @@ test('重新 activate 先收掉上一次的资源', async t => {
   assert.equal(h.services.state.listeners.size, 0);
 });
 
+// ——— 协议 model-router/models@1：同型号映射（与 magpie/models@1 同形）———
+const MODELS = 'model-router/models@1';
+const names = h => h.host.call({ kind: MODELS, id: 'self' }, 'names', {});
+const SERVICES = ['coda://openai-completions/openai', 'coda://openai-responses/responses', 'coda://anthropic-messages/anthropic'];
+
+test('同型号映射：本机一条记录（spec { version: 1 }），没有策略时 names 为空，services 恰为三个本机逻辑服务', async t => {
+  const h = await start(t);
+  const entries = await h.coda.list(MODELS, { scope: 'local' });
+  assert.equal(entries.length, 1);
+  assert.deepEqual(entries[0].spec, { version: 1 });
+  assert.deepEqual(await names(h), { names: {}, services: SERVICES });
+  assert.deepEqual(SERVICES, h.services.state.handles.map(({ service }) => service));
+});
+
+test('同型号映射：只列声明了非空 canonicalModel 的组，不论配在哪个接口；策略更新后随之变化', async t => {
+  const h = await start(t);
+  h.emit(snapshot(1, 'm', {
+    fast: { canonicalModel: 'deepseek-v4.1-flash', tiers: free([[1, 'm']]) },
+    smart: { api: 'anthropic-messages', canonicalModel: 'claude-x', tiers: free([[1, 'm']]) },
+    plain: { tiers: free([[1, 'm']]) },
+  }));
+  await settle(); await settle();
+  const first = await names(h);
+  assert.deepEqual(first.names, { fast: 'deepseek-v4.1-flash', smart: 'claude-x' });
+  assert.equal(Object.getPrototypeOf(first.names), Object.prototype);
+  assert.deepEqual(first.services, SERVICES);
+  h.emit(snapshot(2, 'm', { fast: { canonicalModel: 'other-model', tiers: free([[1, 'm']]) } }));
+  await settle(); await settle();
+  assert.deepEqual((await names(h)).names, { fast: 'other-model' });
+  await h.call('save', { groups: groups(one) });
+  assert.deepEqual((await names(h)).names, {});
+});
+
+test('同型号映射：deactivate 撤销 handle', async t => {
+  const h = await start(t);
+  await deactivate();
+  await assert.rejects(names(h), { code: 'not_found' });
+});
+
 // ——— 操作 models：替管理页向叶子要型号名 ———
 const models = ids => json(200, { object: 'list', data: ids.map(id => ({ id, object: 'model' })) });
 

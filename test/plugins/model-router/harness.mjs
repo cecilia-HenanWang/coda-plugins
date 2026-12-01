@@ -52,7 +52,7 @@ export function fakeModelServices(leaves = []) {
   return { state, api, change(next) { if (next) state.leaves = next; for (const fn of [...state.listeners]) fn(); } };
 }
 
-// 带假 modelServices 的 mock coda：本机有一条机器记录；`emit` 往 watch 里送别台的记录变化；`puts` 数本模块写了几次记录。
+// 带假 modelServices 的 mock coda：本机有一条机器记录；`emit` 往 watch 里送别台的记录变化；`puts` 数本模块写了几次策略记录。
 export function createHarness({ state, leaves = [], records = [], machine = MACHINE_ID, withServices = true } = {}) {
   const host = createMockCoda({
     plugin: { id: 'model-router', state, protocols: manifest.contributes.protocols },
@@ -61,7 +61,7 @@ export function createHarness({ state, leaves = [], records = [], machine = MACH
   const services = fakeModelServices(leaves), watchers = new Set(), counts = { puts: 0 }, fail = { put: false };
   const coda = { ...host.coda };
   const put = host.coda.put;
-  coda.put = async (...args) => { counts.puts++; if (fail.put) throw new Error('put 被拒绝'); return put(...args); };
+  coda.put = async (ref, ...args) => { if (ref.kind === 'model-router/policy@1') { counts.puts++; if (fail.put) throw new Error('put 被拒绝'); } return put(ref, ...args); };
   coda.watch = async (kind, fn, filter) => {
     const inner = await host.coda.watch(kind, fn, filter);
     const entry = { kind, fn };

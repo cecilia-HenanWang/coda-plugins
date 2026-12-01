@@ -35,6 +35,18 @@
 - 操作 `models`（safe，读权限组）：输入 `{ leafId }`，在被调用的节点上用本机的叶子表找到该叶子（找不到回 `not_found`），以占位凭据 GET 它的模型列表，只回 `{ ids }`：去重、排序、至多 2000 个型号名（超过 200 个字符的丢掉，填不进成员型号）。路径同转发规则：OpenAI 两种是 `叶子地址/models`，Anthropic 是 `叶子地址/v1/models`（`has_more` / `last_id` 翻页，至多 3 页）；超时 10 秒、响应体至多 4 MiB、不跟随重定向。叶子没有回答、非 2xx、响应不是 JSON 或没有 `data` 列表回 `upstream_failed`，消息里只有状态码或原因，不含上游的头与正文。管理页不能直接发 HTTP，拉型号靠它。
 - 登记给 Coda 的 `revision` 取「该接口下可见组名的集合」的摘要，只在集合变化时更新；成员、tier、冷却的变化不触发。
 
+## 同型号映射（`model-router/models@1`）
+
+与 `magpie/models@1` 同形，让 Token 消耗榜等把走本机模型路由的请求归并成一行：协议的 spec 是 `{ version: 1 }`，模块启动后在本机发布一条记录（key `local`），一个只读的安全查询 `names`（权限组 `read`，输入 `{}`），返回
+
+```
+{ names: { "<组名>": "<底层型号名>" }, services: ["coda://<接口>/<UUID>", …] }
+```
+
+- `names`：本机已应用的策略里所有声明了非空 `canonicalModel` 的组，组名 → `canonicalModel`（不论组配在哪些接口下）；没有策略、没有声明时是 `{}`。策略更新后下一次查询就是新的。
+- `services`：本机已登记的三个逻辑模型服务的资源引用（`registerLocal` 返回的 `service`），尚未登记的不列；映射只对走这些服务的请求有效。
+- 只读、无副作用，不含叶子的地址、密钥与请求内容。
+
 ## 管理页
 
 插件页里的「模型路由」页面（目录聚合视图，手机竖屏单列、Mac 宽屏分两栏，随 coda-dark / coda-light）。页面只靠一个不带 machine 的 `watch` 读空间里各节点的策略记录，第一次读齐才画；`status`、`models`、`save` 都调**锚点**那个节点的记录。
