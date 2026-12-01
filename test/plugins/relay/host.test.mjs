@@ -20,10 +20,10 @@ async function waitFor(check, what) {
   throw new Error(`等不到：${what}`);
 }
 
-// 起插件：`agents` 里 `relay` 也给了假 Agent，拒绝它的不是 mock 而是插件。
+// 起插件：spawnAgent 认 `fake` 与 `silent` 两个假 Agent。
 async function setup(t, { keepAliveMs = 60_000 } = {}) {
   const state = mkdtempSync(join(tmpdir(), 'relay-test-'));
-  const host = createMockCoda({ plugin: { id: 'relay', state, protocols: manifest.contributes.protocols }, agents: { fake: FAKE, silent: [...FAKE, '--silent'], relay: FAKE } });
+  const host = createMockCoda({ plugin: { id: 'relay', state, protocols: manifest.contributes.protocols }, agents: { fake: FAKE, silent: [...FAKE, '--silent'] } });
   await activate(host.coda, { keepAliveMs });
   // Readers of out left unread (a test that failed halfway) are let go first: an agent whose output nobody reads never ends.
   t.after(async () => {
@@ -208,7 +208,7 @@ test('out ends when the agent exits; its stderr goes to the log, not to out', as
   await assert.rejects(write('exits', [{ id: 'z', method: 'ping' }]), { code: 'not_found', effects: 'none' });
 });
 
-test('refused: a caller that is not relay, a bad session key, the agent relay, in to a session with no agent, an agent not installed', async t => {
+test('refused: a caller that is not relay, a bad session key, in to a session with no agent, an agent not installed', async t => {
   const { out, write } = await setup(t);
   for (const caller of [{ plugin: 'other', machine: 'm-2' }, { local: true }, { device: 'd-1', role: 'client' }]) {
     await assert.rejects(out('s', { caller }), { code: 'forbidden', effects: 'none' });
@@ -218,7 +218,6 @@ test('refused: a caller that is not relay, a bad session key, the agent relay, i
     await assert.rejects(out(session), { code: 'invalid_input' }, session);
     await assert.rejects(write(session, [{}]), { code: 'invalid_input' }, session);
   }
-  await assert.rejects(out('s', { agent: 'relay' }), { code: 'invalid_input', effects: 'none' });
   await assert.rejects(write('nobody', [{}]), { code: 'not_found', effects: 'none' });
   await assert.rejects(out('s', { agent: 'not-installed' }), { code: 'not_found' });
   // No agent was left behind for the refused ones.

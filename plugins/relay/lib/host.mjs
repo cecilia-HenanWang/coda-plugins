@@ -70,7 +70,6 @@ export class RelayHost {
   }
   async out({ input: { session, agent }, caller, signal }) {
     this.admit(caller);
-    if (agent === RELAY) throw this.coda.error('invalid_input', '不能经 relay 起 relay 自己的 Agent', { effects: 'none' });
     let ended;
     const run = { stop: new AbortController(), child: null, ended: new Promise(resolve => { ended = resolve; }), writing: Promise.resolve() };
     const { signal: stop } = run.stop, previous = this.sessions.get(session);

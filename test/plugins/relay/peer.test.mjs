@@ -1,9 +1,9 @@
-// relay 的路径换算（lib/peer.mjs）：按目录边界换，文件 URI 先解码再换、换了再编码；两个方向共用一份对应关系。
+// relay 的路径换算（lib/peer.mjs）：按目录边界换，文件 URI 先解码再换、换了再编码；两个方向共用一份对应关系。会话 ID 不换。
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { down, mapping, up } from '../../../plugins/relay/lib/peer.mjs';
 
-const way = (here, there) => mapping({ sessions: ['local', 'peer'], dirs: [here, there] });
+const way = (here, there) => mapping([here, there]);
 const prompt = (way, uri) => up({ method: 'session/prompt', params: { sessionId: 'local', prompt: [{ type: 'resource_link', uri, name: 'a' }] } }, way.up).params.prompt[0].uri;
 const located = (way, path) => down({ method: 'session/update', params: { sessionId: 'peer',
   update: { sessionUpdate: 'tool_call', toolCallId: 't', locations: [{ path }] } } }, way.down).params.update.locations[0].path;

@@ -1,6 +1,6 @@
-// 假的真 Agent：按 ACP 回答，收到的每一行先记进 `--log` 的文件（一行一条 JSON）再处理。
+// 假的真 Agent：按 ACP 回答，收到的每一行先记进 `--log` 的文件（一行一条 JSON）再处理；经 `send` 写出的每一行原样记进旁边的 `<log>.out`。
 //   --no-system-prompt：不声明在 session/new 里收会话指令；--legacy-models：只报旧式的 `models`，没有模型配置项；
-//   --hold <方法>：这个方法一直不回答；--refuse <方法>：这个方法回错误；--fast：开关 fast 原本是开着的。
+//   --session <ID>：session/new 回答这个会话 ID（不给是 peer-<pid>）；--hold <方法>：这个方法一直不回答；--refuse <方法>：这个方法回错误；--fast：开关 fast 原本是开着的。
 // 配置项里的 speed 像 Codex 的速度档位：只在模型 gpt-5、constructor 上才有（没标默认，原值 default，`--speed` 给别的原值）。
 // session/prompt 按最后一个文本块做事：
 //   chunks：分三条回复，每条分两次写；tools：报一个工具步骤（位置、改动对比、原始输入输出都带会话目录下的路径）与它的更新；
@@ -16,9 +16,9 @@ import { createInterface } from 'node:readline';
 const flag = name => process.argv.includes(name), value = name => process.argv[process.argv.indexOf(name) + 1];
 const log = value('--log'), hold = flag('--hold') ? value('--hold') : null, refuse = flag('--refuse') ? value('--refuse') : null;
 const line = message => `${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`;
-const send = message => process.stdout.write(line(message));
+const send = message => { const text = line(message); if (log) appendFileSync(`${log}.out`, text); process.stdout.write(text); };
 const sessions = join(dirname(log), 'peer-sessions');
-let sessionId = `peer-${process.pid}`, cwd = null, cancel = null, said = [];
+let sessionId = flag('--session') ? value('--session') : `peer-${process.pid}`, cwd = null, cancel = null, said = [];
 const remember = () => {
   mkdirSync(sessions, { recursive: true });
   writeFileSync(join(sessions, `${sessionId}.json`), JSON.stringify({ said, values: [...options, speed].map(one => [one.id, one.currentValue]) }));
@@ -79,7 +79,7 @@ async function prompt(id, params) {
 }
 
 function answer(id, method, params) {
-  if (method === 'initialize') return { protocolVersion: 1, agentCapabilities: { loadSession: false, sessionCapabilities: flag('--no-system-prompt') ? {} : { systemPrompt: {} } } };
+  if (method === 'initialize') return { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: flag('--no-system-prompt') ? {} : { systemPrompt: {} } } };
   if (method === 'session/new') {
     cwd = params.cwd;
     remember();
