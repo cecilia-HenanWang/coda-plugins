@@ -11,10 +11,13 @@ import { createHash, createPublicKey, generateKeyPairSync, randomUUID, sign as e
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createMockCoda } from '../../helpers/mock-coda.mjs';
+import { SESSION_PROTOCOL } from '@coda-console/protocol/protocol';
+import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
+import { EVENT_KIND } from '../../../plugins/friend-chat/lib/envelope.mjs';
 import { canonicalJson } from '../../../plugins/friend-chat/lib/group-events.mjs';
 import { ENDPOINT_KIND, GROUP_SYNC, startGroupEngine } from '../../../plugins/friend-chat/lib/group-engine.mjs';
-import { manualClock, START } from './host.mjs';
+import { startService } from '../../../plugins/friend-chat/lib/service.mjs';
+import { manualClock, SESSION, START } from './host.mjs';
 
 export const ACCORD = 'coda/accord@1', SCOPE = 'coda-tailnet/test', HOUR = 3_600_000;
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/friend-chat/package.json', import.meta.url), 'utf8'));
@@ -51,7 +54,8 @@ export async function until(check, what = '条件成立') {
 /** 一张网：`node()` 起一端，`befriend()` 互加好友，`offline()`/`online()` 断网与恢复，`pipes()` 数两端之间还开着的流。 */
 export function groupNetwork(t, { clock = manualClock() } = {}) {
   const nodes = new Map(), pipes = new Set(), log = [], cards = new Map();
-  const net = { clock, nodes, log, cards };
+  // events：好友单聊的 friend-chat/event 记录（账本），本端看得到作者是它或在 audience 里的。
+  const net = { clock, nodes, log, cards, events: [] };
   const certActive = node => clock.now() >= node.cert.from && clock.now() <= node.cert.until;
   const blocks = (node, other) => node.blocked.has(other.root) || node.blocked.has(other.machine);
   const cutPipes = test => { for (const pipe of [...pipes]) if (test(pipe)) pipe.ctrl.abort(fail('interrupted', '连接断了', 'unknown')); };
@@ -106,6 +110,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
   }
   // 本机读得到的名片：自己的，和没被拉黑的好友的。
   function records(node, { kind, author, id }) {
+    if (kind === EVENT_KIND) return { records: net.events.filter(record => record.author === node.root || record.audience?.includes(node.root)).map(record => structuredClone(record)), truncated: false };
     const found = [...cards].filter(([name, card]) => card.kind === kind && card.author === author && card.id === id
       && (name === node.name || (node.friends.has(name) && !blocks(node, nodes.get(name))))).map(([, card]) => structuredClone(card));
     return { records: found, truncated: false };
@@ -147,8 +152,8 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     return new Response(response.body ? readable : null, { status: response.status, headers: response.headers });
   }
 
-  /** 起一端：`name`，个人证书 `certHours` 小时后到期；`dir` 给了就沿用（重启）。 */
-  net.node = async (name, { certHours = 48, holdCard = false } = {}) => {
+  /** 起一端：`name`，个人证书 `certHours` 小时后到期；`sessions` 为真时一并起好友对话服务（coda/session@1 投影，群由引擎供给）。 */
+  net.node = async (name, { certHours = 48, holdCard = false, sessions = false, settings, records: elsewhere = [] } = {}) => {
     const keys = { root: keypair(), machine: keypair() };
     const cert = { from: START, until: START + certHours * HOUR };
     cert.sig = signText(keys.root.privateKey, canonicalJson({ key: keys.machine.key, from: cert.from, until: cert.until }));
@@ -156,9 +161,14 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
       signs: [], publishes: [], holdCard, online: true, engine: null, dir: await mkdtemp(join(tmpdir(), `friend-chat-group-${name}-`)) };
     // 这台后端：自己的后端 ID，记录 ID 由它派生。
     node.syncRecordId = derivedId(`backend:${randomUUID()}`, 'friend-chat', GROUP_SYNC, 'local');
-    node.host = createMockCoda({ plugin: { id: 'friend-chat', state: node.dir, protocols: manifest.contributes.protocols } });
+    // `records`：宿主里别处已有的记录，可以按本端的钥匙现算（给函数）。
+    node.host = createMockCoda({ plugin: { id: 'friend-chat', state: node.dir, protocols: [...manifest.contributes.protocols, ...(sessions ? [SESSION_PROTOCOL] : [])] }, settings,
+      records: typeof elsewhere === 'function' ? elsewhere(node) : elsewhere });
+    node.handlers = new Map();
     const coda = {
       ...node.host.coda,
+      handle(kind, operation, fn) { node.handlers.set(operation, fn); return node.host.coda.handle(kind, operation, fn); },
+      pointer: (service, path, extra) => ({ owner: TEST_OWNER, path: `plugins/friend-chat/services/${service}/${path}`, ...extra }),
       get: ref => (ref.kind === ACCORD ? Promise.resolve(entry(node)) : node.host.coda.get(ref)),
       // 宿主给的记录 ID 是这台后端派生的。
       async put(ref, value) {
@@ -173,6 +183,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
       },
       async query(ref, operation, input) {
         assert.deepEqual(ref, { kind: ACCORD, id: 'local' });
+        if (operation === 'records' && input.kind === EVENT_KIND && node.queryFault) throw node.queryFault;
         if (operation === 'records') return records(node, input);
         assert.equal(operation, 'verify');
         return verify(node, structuredClone(input));
@@ -187,15 +198,24 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
       openStream: (...args) => openStream(node, ...args),
     };
     node.start = async () => {
-      node.engine = await startGroupEngine(coda, { now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+      const timing = { now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer };
+      node.engine = await startGroupEngine(coda, timing);
+      if (sessions) node.service = await startService(coda, { ...timing, groups: node.engine });
       return node;
     };
     node.stop = async () => {
-      const engine = node.engine;
-      node.engine = null;
+      const { engine, service } = node;
+      node.engine = node.service = null;
       cutPipes(pipe => pipe.from === node || pipe.to === node);
+      await service?.stop();
       await engine?.stop();
     };
+    // 本机发布的 coda/session@1 记录（key → 记录）与对它们的 read / post（post 照 Coda 给处理函数的 ctx 调）。
+    node.sessions = async () => Object.fromEntries((await node.host.coda.list(SESSION, { scope: 'local' })).map(one => [one.key, one]));
+    node.self = (name, input) => node.host.self(name, input);
+    node.read = async (key, input = {}) => node.host.call({ kind: SESSION, id: (await node.sessions())[key].id }, 'read', input);
+    node.post = async (key, input, { id = `call-${randomUUID()}` } = {}) => node.handlers.get('post')(structuredClone(input),
+      { id, record: { kind: SESSION, id: 'rec', key }, signal: new AbortController().signal });
     /** 本端眼里的好友 `other`：inviteFriend 要的 `{ author, machine, channel, scope }`。 */
     /** 本端经好友通道直接开一条流（测试替对端发请求）。 */
     node.accord = () => entry(node);

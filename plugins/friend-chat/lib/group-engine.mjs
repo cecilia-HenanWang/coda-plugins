@@ -120,7 +120,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   }
   // 本机签出的原件直接入账（签名者是宿主给的证书机器钥匙）。
   async function own(group, record) {
-    const [result] = await store.ingest(group, [{ record, signer: signerOf(record) }]);
+    const [result] = await store.ingest(group, [{ record, signer: signerOf(record) }], { blocked: view.blocked });
     if (result.status !== 'accepted') throw coda.error('internal_error', `本机签出的事件没能入账：${result.reason ?? result.status}`, { effects: 'unknown' });
     changed(group);
     return record;
@@ -168,7 +168,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       if (signer) items.push({ record: originalOf(record), signer });
     }
     if (!items.length) return [];
-    const results = await store.ingest(group, items);
+    const results = await store.ingest(group, items, { blocked: view.blocked });
     if (results.some(result => result.status === 'accepted')) changed(group);
     return results;
   }
@@ -379,6 +379,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   }
   // 换上一份 Accord 快照；个人身份换了就整套重来。
   async function adopt(entry) {
+    const rootBefore = root;
     view = accordView(entry);
     unsigned.clear();
     endpoints.clear();
@@ -394,6 +395,8 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
         if (isMember(await store.info(group), root, self())) await recoverInvites(group);
       }
     }
+    // 换了个人身份，本机的群随之变，通知监听重算（group 为 null：不指某个群）。
+    if (root !== rootBefore) emit(null);
     cut();
     // 缺名片而在退避的同步，Accord 一变就补拨。
     for (const link of links.values()) if (link.missing) link.retry();
@@ -537,10 +540,10 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   } catch (e) { await stop(); throw e; }
 
   const refresh = async () => adoptSoon(await coda.get(ACCORD));
-  /** 群概况：`{ group, title, active, members, neighbors: { [author]: peers }, size }`，邻居只列没被拉黑的。 */
+  /** 群概况：`{ group, title, active, history（本地有过文本消息）, members, neighbors: { [author]: peers }, size }`，邻居只列没被拉黑的。 */
   async function getGroup(group) {
     const info = await requireStore().info(group);
-    return { group, title: info.title, active: isMember(info, root, self()), members: info.members,
+    return { group, title: info.title, active: isMember(info, root, self()), history: info.texts > 0, members: info.members,
       neighbors: Object.fromEntries(Object.entries(visibleNeighbors(info)).map(([author, record]) => [author, record.body.peers])), size: info.size };
   }
 
@@ -605,9 +608,9 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     },
 
     async sendText(group, text) {
-      const record = await lock(group, () => signContent(group, 'text', { text }));
+      const record = await lock(group, () => signContent(group, 'text', { text })), hash = eventHash(record);
       pushOut(group, [record]);
-      return { id: record.id, hash: eventHash(record) };
+      return { id: record.id, hash, cursor: String(await store.localSeq(group, hash)) };
     },
 
     async updateTitle(group, title) {
@@ -643,6 +646,10 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       return groups;
     },
     getGroup,
+    /** 会话 head：本机已发布的最大消息游标，没有为 null；只增不减，拉黑不让它退。 */
+    head: group => requireStore().head(group),
+    /** 引擎此刻认的个人身份根；没绑为 null。 */
+    selfRoot: () => root,
     readMessages: (group, options = {}) => requireStore().readTexts(group, { ...options, blocked: view.blocked }),
     async listPendingInvites() {
       if (!store) return [];

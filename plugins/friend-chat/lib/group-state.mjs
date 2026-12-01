@@ -248,13 +248,10 @@ export function createGroupState(group) {
       return { messages: page, cursor: page.at(-1)?.cursor ?? null, more: page.length < found.length || texts.slice(0, index + 1).some(shown) };
     },
 
-    /**
-     * 会话 head：最新一条可见消息的 localSeq，没有为 null。localSeq 入账即定、不复用，所以拉黑只让 head 退到更早的可见消息，
-     * 已读游标（≥ head 即读完）不会因此失效；之后任何人的新消息 localSeq 都更大，head 照常前进。
-     */
-    head({ blocked = NONE } = {}) {
-      for (let index = texts.length - 1; index >= 0; index--) if (visible(texts[index], blocked)) return String(texts[index].localSeq);
-      return null;
-    },
+    /** 已入账的 text 事件的 localSeq（即读消息用的游标），不是 text 或没入账为 null。 */
+    localSeqOf: hash => byHash.get(hash)?.localSeq ?? null,
+
+    /** 已入账的 text 条数（含被拉黑隐藏的）。 */
+    textCount: () => texts.length,
   };
 }

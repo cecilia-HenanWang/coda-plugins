@@ -292,7 +292,6 @@ test('lastEventSeq：退群封存本任期内容上限，之后补到的历史�
   for (const state of [early, late]) {
     assert.deepEqual(texts(state), ['b1', 'b2'], '封存范围内晚到的 b2 照收');
     assert.equal(state.title(), 't', '越界的改名不算');
-    assert.equal(state.head(), state.readTexts().messages.at(-1).cursor);
     assert.ok(!state.exportEvents({ limit: 100 }).events.some(e => e.body.text === '退群后' || e.body.title === '越界改名'));
   }
 });
@@ -360,23 +359,6 @@ test('拉黑后读消息：跨连续空洞凑满一页、不空页中断，解�
   assert.equal(page.messages[0].id, `${KA}/1/3`);
   assert.equal(state.readTexts({ limit: 100 }).messages.length, 9);
   assert.deepEqual(texts(state, { blocked: new Set() }).slice(-2), ['m3', 'x6']);
-});
-
-test('head：取最新可见消息；拉黑只让它退到更早的可见消息，已读游标不失效，新消息照常推进', () => {
-  const { state, a, x } = withX();
-  assert.equal(state.head(), null);
-  feed(state, a.sign('text', { text: 'm1' }), x.sign('text', { text: 'x1' }));
-  const read = state.head();
-  assert.equal(read, '2');
-  const blocked = new Set([KX]);
-  assert.equal(state.head({ blocked }), '1');
-  assert.ok(Number(read) >= Number(state.head({ blocked })), '读到 2 的客户端仍是全部已读');
-  feed(state, x.sign('text', { text: 'x2' }));
-  assert.equal(state.head({ blocked }), '1', '被拉黑者的新消息不推进可见 head');
-  feed(state, a.sign('text', { text: 'm2' }));
-  assert.equal(state.head({ blocked }), '4');
-  assert.ok(Number(state.head({ blocked })) > Number(read));
-  assert.equal(state.head({ blocked: new Set([KX, KA]) }), null);
 });
 
 test('对外导出同步页：跳过被拉黑者的 text、保留资格事件，游标推进过跳过项', () => {

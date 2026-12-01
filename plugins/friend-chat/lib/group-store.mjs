@@ -2,7 +2,7 @@
 // - events.ndjson：每条已验收的永久原件一行，只追加不重写；重启按行重放进状态机，localSeq 与 logSeq 随之确定性恢复。
 //   末尾没写完的半截行（无换行，或最后一行解析不了）按它在原始字节里的起点截掉，前面的历史不动；
 //   其余每条完整行都必须直接入账，否则报带行号的损坏错误，不静默丢历史。
-// - state.json：临时文件 + rename 原子替换的易变状态 `{ v: 1, group, root, neighbors, peerCursors, pendingInvites }`。
+// - state.json：临时文件 + rename 原子替换的易变状态 `{ v: 1, group, root, neighbors, peerCursors, pendingInvites, headSeq }`。
 // 每个群一条串行队列；一批的事件合成一块追加，追加或随后写 state.json 任一步失败，都把 events.ndjson 截回这批之前的长度、
 // 丢掉该群的内存状态（下次访问从磁盘重建），调用报错就一定没留下这批的任何事件。待决池只在内存，重启后靠重新同步补回。
 import { createHash } from 'node:crypto';
@@ -14,7 +14,7 @@ import { isGroupId, signerOf } from './group-events.mjs';
 import { createGroupState } from './group-state.mjs';
 
 const digest = text => createHash('sha256').update(text).digest('hex').slice(0, 24);
-const EVENTS = 'events.ndjson', STATE = 'state.json';
+const EVENTS = 'events.ndjson', STATE = 'state.json', NONE = new Set();
 
 const corrupt = (line, reason) => new Error(`events.ndjson 第 ${line} 行损坏：${reason}`);
 const readOrNull = async path => {
@@ -55,14 +55,14 @@ export function createGroupStore(stateDir, selfRoot) {
     if (bytes && size < bytes.length) await truncate(path, size);
     const saved = JSON.parse((await readOrNull(join(dir, STATE))) ?? 'null');
     for (const record of Object.values(saved?.neighbors ?? {})) state.accept(record, signerOf(record));
-    const entry = { state, size, peerCursors: saved?.peerCursors ?? {}, pendingInvites: saved?.pendingInvites ?? {} };
+    const entry = { state, size, peerCursors: saved?.peerCursors ?? {}, pendingInvites: saved?.pendingInvites ?? {}, headSeq: saved?.headSeq ?? 0 };
     loaded.set(group, entry);
     return entry;
   }
 
   async function saveState(group, entry) {
     const target = join(dirOf(group), STATE), temporary = `${target}.${process.pid}.${++counter}.tmp`;
-    const content = { v: 1, group, root: selfRoot, neighbors: entry.state.neighbors(), peerCursors: entry.peerCursors, pendingInvites: entry.pendingInvites };
+    const content = { v: 1, group, root: selfRoot, neighbors: entry.state.neighbors(), peerCursors: entry.peerCursors, pendingInvites: entry.pendingInvites, headSeq: entry.headSeq };
     try {
       await writeFile(temporary, `${JSON.stringify(content)}\n`, { mode: 0o600 });
       await rename(temporary, target);
@@ -89,13 +89,18 @@ export function createGroupStore(stateDir, selfRoot) {
     }
   }
 
-  async function accept(group, entry, items) {
+  async function accept(group, entry, items, blocked = NONE) {
     const results = [], appended = [];
     let changed = false;
     for (const { record, signer } of items) {
       const { appended: added, neighbors, ...result } = entry.state.accept(record, signer);
       appended.push(...added);
       changed ||= neighbors;
+      // 会话 head 只被作者与签名机器都没被拉黑的新消息推进。
+      for (const one of added) {
+        const seq = entry.state.localSeqOf(one.hash);
+        if (seq > entry.headSeq && !blocked.has(one.record.author) && !blocked.has(signerOf(one.record))) { entry.headSeq = seq; changed = true; }
+      }
       results.push(result);
     }
     await persist(group, entry, appended, changed);
@@ -103,8 +108,11 @@ export function createGroupStore(stateDir, selfRoot) {
   }
 
   return {
-    /** 一批已验签的 `{ record, signer }` 依次验收并落盘：各自的 `{ status, reason? }`（status 见 createGroupState）。 */
-    ingest: (group, items) => serial(group, entry => accept(group, entry, items)),
+    /**
+     * 一批已验签的 `{ record, signer }` 依次验收并落盘：各自的 `{ status, reason? }`（status 见 createGroupState）。
+     * `blocked`：此刻拉黑的公钥；这批里新入账的 text 只有作者与签名机器都不在其中，才推进会话 head。
+     */
+    ingest: (group, items, { blocked } = {}) => serial(group, entry => accept(group, entry, items, blocked)),
 
     /**
      * 非成员推来的入群：`items[0]` 是它的 join，此刻就能入账（见 createGroupState 的 joinable）才把这批依次验收落盘、给各自的结果；
@@ -112,10 +120,10 @@ export function createGroupStore(stateDir, selfRoot) {
      */
     enter: (group, items) => serial(group, entry => (entry.state.joinable(items[0].record, items[0].signer) ? accept(group, entry, items) : null)),
 
-    /** 群的当前概况：`{ title, revision, members, neighbors, conflicts, pending, size }`。 */
+    /** 群的当前概况：`{ title, revision, members, neighbors, conflicts, pending, size, texts }`。 */
     info: group => serial(group, ({ state }) => ({
       title: state.title(), revision: state.profile()?.revision ?? 0, members: state.members(), neighbors: state.neighbors(), conflicts: state.conflicts(),
-      pending: state.pendingCount(), size: state.size(),
+      pending: state.pendingCount(), size: state.size(), texts: state.textCount(),
     })),
 
     /** 作者在群里已入账链的最后一条 `{ seq, hash }`，没有为 null。 */
@@ -146,8 +154,14 @@ export function createGroupStore(stateDir, selfRoot) {
     /** coda/session@1 read 的消息页，见 createGroupState 的 readTexts。 */
     readTexts: (group, options) => serial(group, ({ state }) => state.readTexts(options)),
 
-    /** 会话 head，见 createGroupState 的 head。 */
-    head: (group, options) => serial(group, ({ state }) => state.head(options)),
+    /** text 事件的 localSeq，见 createGroupState 的 localSeqOf。 */
+    localSeq: (group, hash) => serial(group, ({ state }) => state.localSeqOf(hash)),
+
+    /**
+     * 会话 head：已发布过的最大消息 localSeq（落盘在 state.json 的 headSeq），没有为 null。只增不减：拉黑隐藏历史发言不让它退，
+     * 被拉黑者之后的新消息不让它进（不误触发未读与提醒），其他人的新消息 localSeq 更大、照常推进。
+     */
+    head: group => serial(group, ({ headSeq }) => (headSeq ? String(headSeq) : null)),
 
     /** state.json 里给同步用的 `{ peerCursors, pendingInvites }`。 */
     meta: group => serial(group, ({ peerCursors, pendingInvites }) => ({ peerCursors, pendingInvites })),

@@ -9,7 +9,7 @@ import { deriveGroupId, eventHash, signerOf } from '../../../plugins/friend-chat
 import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
 import { createStore, storedRoots } from '../../../plugins/friend-chat/lib/store.mjs';
 import { dmConversationId } from '../../../plugins/friend-chat/lib/identity.mjs';
-import { GROUP, KA, KB, KX, MB, MX, NONCE, actor, chain } from './group-fixtures.mjs';
+import { GROUP, KA, KB, KD, KX, MB, MX, NONCE, actor, chain } from './group-fixtures.mjs';
 
 const SELF = KA;
 const digest = text => createHash('sha256').update(text).digest('hex').slice(0, 24);
@@ -39,7 +39,7 @@ test('落盘布局：events.ndjson 每条永久原件一行、只追加；state.
   assert.deepEqual(lines, records);
   assert.equal(lines.length, (await store.info(GROUP)).size);
   const saved = JSON.parse(await readFile(join(groupDir(stateDir), 'state.json'), 'utf8'));
-  assert.deepEqual(saved, { v: 1, group: GROUP, root: SELF, neighbors: { [KB]: neighbors }, peerCursors: {}, pendingInvites: {} });
+  assert.deepEqual(saved, { v: 1, group: GROUP, root: SELF, neighbors: { [KB]: neighbors }, peerCursors: {}, pendingInvites: {}, headSeq: 4 });
   assert.equal((await stat(groupDir(stateDir))).mode & 0o777, 0o700);
   for (const name of ['events.ndjson', 'state.json']) assert.equal((await stat(join(groupDir(stateDir), name))).mode & 0o777, 0o600);
   assert.deepEqual((await readdir(groupDir(stateDir))).sort(), ['events.ndjson', 'state.json']);
@@ -137,6 +137,7 @@ test('落盘失败：日志已追加但 state.json 写不进，日志截回这�
   const stateDir = await fresh(), store = createGroupStore(stateDir, SELF), { records, a } = chain();
   await store.ingest(GROUP, items(records));
   const path = join(groupDir(stateDir), 'events.ndjson'), statePath = join(groupDir(stateDir), 'state.json'), before = await readFile(path);
+  await rm(statePath);
   await mkdir(join(statePath, 'blocker'), { recursive: true });
   const batch = [a.sign('text', { text: '这批' }), a.sign('text', { text: '都不留' }), a.neighbors([KB])];
   await assert.rejects(store.ingest(GROUP, items(batch)));
@@ -180,8 +181,6 @@ test('拉黑只影响读：存储里保留被拉黑者的事件，读与导出�
   await store.ingest(GROUP, items([...records, b.sign('text', { text: 'b2' })]));
   const blocked = new Set([KB]);
   assert.deepEqual((await store.readTexts(GROUP, { blocked })).messages.map(m => m.text), ['a1', 'c1', 'd1']);
-  assert.equal(await store.head(GROUP, { blocked }), '4');
-  assert.equal(await store.head(GROUP), '5');
   const exported = await store.exportEvents(GROUP, { blocked, limit: 100 });
   assert.ok(exported.events.some(e => e.author === KB && e.body.type === 'admit'));
   assert.ok(!exported.events.some(e => e.author === KB && e.body.type === 'text'));
@@ -197,4 +196,19 @@ test('群 ID 不合法抛 invalid_input；群目录与单聊会话文件并存�
   assert.deepEqual(await storedRoots(stateDir), []);
   await createStore(stateDir, SELF).ingest({ status: 'ok', conv: dmConversationId(KA, KB), id: 'm1', author: KB, sentAt: 1, text: 'hi' });
   assert.deepEqual(await storedRoots(stateDir), [SELF]);
+});
+
+test('会话 head 落盘且只增不减：被拉黑者的新消息不推进，拉黑历史发言者不让它退，重启不变', async () => {
+  const stateDir = await fresh(), store = createGroupStore(stateDir, SELF), { records, a, b } = chain();
+  assert.equal(await store.head(GROUP), null);
+  await store.ingest(GROUP, items(records), { blocked: new Set([KD]) });
+  assert.equal(await store.head(GROUP), '3', 'd1（localSeq 4）作者被拉黑，不推进');
+  await store.ingest(GROUP, items([b.sign('text', { text: 'b2' })]), { blocked: new Set([KB]) });
+  assert.equal(await store.head(GROUP), '3');
+  await store.ingest(GROUP, items([a.sign('text', { text: 'a2' })]), { blocked: new Set([KB]) });
+  assert.equal(await store.head(GROUP), '6');
+  assert.equal((await store.readTexts(GROUP, { blocked: new Set([KA]) })).messages.length, 4, '拉黑只影响读');
+  const again = createGroupStore(stateDir, SELF);
+  assert.equal(await again.head(GROUP), '6');
+  assert.equal((await again.info(GROUP)).texts, 6);
 });
