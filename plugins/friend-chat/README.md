@@ -10,6 +10,21 @@
 - **单聊会话**：两个公钥之间一个会话，ID 是 `dm:` 加两把公钥排序后 SHA-256 的前 32 位十六进制，对称、确定，不含通道。会话记录的 key 是 `<本机个人身份>:<对方公钥>`，`spec.container` 是本机个人身份，名字和头像都由公钥推出（与「好友」页同一套算法）。
 - **只发文字**：`post` 收到图片、语音等媒体片段，或带 `replyTo`、非空 `mentions`，回 `unsupported`（`effects: none`），不静默丢掉；收到的附件指针照协议透给读的一方，不在这里取内容。
 
+## 本机开关：`friend-chat.provideSessions`
+
+设置项，默认开。关掉后这台不再收 Accord 记录、不再把好友对话投影成会话：本机发布的会话记录撤下（状态目录里的历史不删），本机的对话从查询列表里消失，也不能经代发能力选中。本机仍能用 `friend-chat-list` / `friend-chat-send` 查询并代发**空间里其他开着投影的机器**上的好友对话。同一好友绑在多台机器上时，可只在一台打开，客户端里就不会有重复会话。
+
+## Agent 代发（纯文本）
+
+两项能力给会话里的 Agent 用，不经客户端会话，也不读私聊正文：
+
+- `friend-chat-list`（`query` 可选）：经 `coda self list-sessions` 列出空间里各台机器上的好友对话（好友、机器、状态）。多条同名、同一好友在多台上或无匹配时，要先问用户，不要猜。
+- `friend-chat-send`（`record`、`text`）：先预检（目标须仍 `active`、文本合规），再发出。来源会话只认宿主给的 `CODA_THREAD_ID`，不在会话里运行一律拒绝。
+  - **默认弹确认卡**，逐字展示收件人、发件账号与机器和正文；用户可取消，取消不写授权、不发信。
+  - **免确认**只在勾选「本会话对该联系人免确认」后生效，按（会话、对话记录、发件身份、对端公钥）记在状态目录 `agent-send-grants.json`：换会话、换机器、换发件身份或对端公钥都回到弹卡。
+  - 发出前再核对一次目标仍可用、身份没变；用运行 ID 派生的稳定调用 ID 调 `post`，同一运行重来不会发两条。
+  - 结果 `result`：`sent`（含 `messageId`、`cursor`）、`failed`（确定没发出，`effects=none`）、`cancelled`（用户取消）、`unknown`（失败信息没标明 `effects: none`、超时或回包异常，`effects=unknown`）。`unknown` 要先核对对话，不要换新请求重发。
+
 ## 消息：`friend-chat/event` 不可变信封
 
 每条消息一条 Accord 记录，种类 `friend-chat/event`（只归本插件），记录 ID 是 `<会话 ID>/<事件 ID>`，`audience` 只有对方，发布时带 `expectAuthor`（本机个人身份），署名不符 Accord 拒签。记录体：

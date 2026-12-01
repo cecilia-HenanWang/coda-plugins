@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Agent 代用户给好友发纯文本私信。来源会话只认宿主注入的 CODA_THREAD_ID；默认弹确认卡，用户可勾选「本会话对该联系人免确认」。
+     终态：sent（已发出）、failed（确定没发出，effects=none）、cancelled（用户取消，effects=none）、unknown（结果未知，effects=unknown，不要盲目重发）。 -->
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0" targetNamespace="https://coda.pub/plugins/friend-chat" id="friend-chat-send-definitions">
+  <process id="friend-chat-send" name="代发好友私信" isExecutable="true" coda:inline="true">
+    <extensionElements>
+      <coda:input name="record" required="true" description="好友对话的记录 ID（UUID 或 coda://sessions/UUID），须先用 friend-chat-list 确认是唯一目标" />
+      <coda:input name="text" required="true" description="要发送的纯文本，原样发出" />
+    </extensionElements>
+    <startEvent id="start" />
+    <sequenceFlow id="to-preflight" sourceRef="start" targetRef="preflight" />
+    <scriptTask id="preflight" name="预检" scriptFormat="bash" coda:checkout="false" coda:timeout="2">
+      <extensionElements>
+        <coda:env name="PAYLOAD" value="={ record: inputs.record, text: inputs.text }" />
+        <coda:output name="ok" />
+        <coda:output name="allowed" />
+        <coda:output name="recordId" />
+        <coda:output name="title" />
+        <coda:output name="machine" />
+        <coda:output name="senderId" />
+        <coda:output name="senderName" />
+        <coda:output name="peerId" />
+        <coda:output name="peerName" />
+        <coda:output name="reason" />
+      </extensionElements>
+      <script>node "$CODA_PLUGIN_PATH/scripts/send-preflight.mjs"</script>
+    </scriptTask>
+    <sequenceFlow id="preflighted" sourceRef="preflight" targetRef="gate" />
+    <!-- 宿主把步骤输出的 "true"/"false" 转成布尔值，条件按布尔比较；预检没通过（含任何意外）走默认流到 failed。 -->
+    <exclusiveGateway id="gate" default="to-failed" />
+    <sequenceFlow id="to-send" sourceRef="gate" targetRef="send"><conditionExpression>=preflight.ok = true and preflight.allowed = true</conditionExpression></sequenceFlow>
+    <sequenceFlow id="to-ask" sourceRef="gate" targetRef="ask"><conditionExpression>=preflight.ok = true and preflight.allowed = false</conditionExpression></sequenceFlow>
+    <sequenceFlow id="to-failed" sourceRef="gate" targetRef="failed" />
+
+    <userTask id="ask" name="确认代发好友私信" coda:assignee="user">
+      <documentation>收件人：{{preflight.title}}（公钥 {{preflight.peerId}}）
+发件账号：{{preflight.senderName}}，发件机器：{{preflight.machine}}
+确认后由该机器上的好友对话以这个个人身份签名发出。下面的消息正文会原样发送。</documentation>
+      <extensionElements>
+        <coda:field id="message" type="code" label="消息正文" text="=inputs.text" />
+        <coda:field id="note" type="text" label="拒绝理由" required="false" maxLength="2000" />
+        <coda:choice id="send" name="发送" primary="true" fields="">
+          <coda:option id="remember" name="本会话对该联系人免确认" detail="后续在本会话经同一机器、同一账号发给这位好友时不再弹确认卡" />
+        </coda:choice>
+        <coda:choice id="cancel" name="取消" fields="note" />
+      </extensionElements>
+    </userTask>
+    <sequenceFlow id="asked" sourceRef="ask" targetRef="choice" />
+    <exclusiveGateway id="choice" default="declined" />
+    <sequenceFlow id="remembered" sourceRef="choice" targetRef="grant"><conditionExpression>=ask.choice = "send" and ask.options.remember = true</conditionExpression></sequenceFlow>
+    <sequenceFlow id="once" sourceRef="choice" targetRef="send"><conditionExpression>=ask.choice = "send" and not(ask.options.remember = true)</conditionExpression></sequenceFlow>
+    <sequenceFlow id="declined" sourceRef="choice" targetRef="cancelled" />
+
+    <scriptTask id="grant" name="记免确认" scriptFormat="bash" coda:checkout="false" coda:timeout="1">
+      <extensionElements>
+        <coda:env name="RECORD_ID" value="=preflight.recordId" />
+        <coda:env name="SENDER_ID" value="=preflight.senderId" />
+        <coda:env name="PEER_ID" value="=preflight.peerId" />
+      </extensionElements>
+      <script>node "$CODA_PLUGIN_PATH/scripts/send-grant.mjs"</script>
+    </scriptTask>
+    <sequenceFlow id="granted-then-send" sourceRef="grant" targetRef="send" />
+
+    <scriptTask id="send" name="发送" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
+      <extensionElements>
+        <coda:env name="RECORD_ID" value="=preflight.recordId" />
+        <coda:env name="SENDER_ID" value="=preflight.senderId" />
+        <coda:env name="PEER_ID" value="=preflight.peerId" />
+        <coda:env name="TITLE" value="=preflight.title" />
+        <coda:env name="MACHINE" value="=preflight.machine" />
+        <coda:env name="PAYLOAD" value="={ text: inputs.text }" />
+        <coda:output name="result" />
+        <coda:output name="effects" />
+        <coda:output name="recordId" />
+        <coda:output name="title" />
+        <coda:output name="machine" />
+        <coda:output name="messageId" />
+        <coda:output name="cursor" />
+        <coda:output name="reason" />
+        <coda:output name="message" />
+      </extensionElements>
+      <script>node "$CODA_PLUGIN_PATH/scripts/send-execute.mjs"</script>
+    </scriptTask>
+    <sequenceFlow id="sent" sourceRef="send" targetRef="done" />
+
+    <endEvent id="done"><extensionElements>
+      <coda:output name="result" value="=send.result" />
+      <coda:output name="effects" value="=send.effects" />
+      <coda:output name="recordId" value="=send.recordId" />
+      <coda:output name="title" value="=send.title" />
+      <coda:output name="machine" value="=send.machine" />
+      <coda:output name="messageId" value="=send.messageId" />
+      <coda:output name="cursor" value="=send.cursor" />
+      <coda:output name="reason" value="=send.reason" />
+      <coda:output name="message" value="=send.message" />
+    </extensionElements></endEvent>
+    <endEvent id="failed"><extensionElements>
+      <coda:output name="result" value="failed" />
+      <coda:output name="effects" value="none" />
+      <coda:output name="reason" value="=preflight.reason" />
+      <coda:output name="message" value="没有发送：{{preflight.reason}}" />
+    </extensionElements></endEvent>
+    <endEvent id="cancelled"><extensionElements>
+      <coda:output name="result" value="cancelled" />
+      <coda:output name="effects" value="none" />
+      <coda:output name="note" value="{{ask.values.note}}" />
+      <coda:output name="message" value="用户取消了发送，没有发出任何消息。{{ask.values.note}}" />
+    </extensionElements></endEvent>
+  </process>
+</definitions>

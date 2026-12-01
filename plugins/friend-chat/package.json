@@ -31,6 +31,11 @@
     ]
   },
   "contributes": {
+    "capabilities": [
+      "friend-chat-list",
+      "friend-chat-send"
+    ],
+    "instructions": "代发好友纯文本私信：先 workflow_run friend-chat-list（query 可选）找目标，同名、多条或无匹配先问用户；再 friend-chat-send，给 record 与 text，默认弹确认卡。result 为 unknown 时先请用户核对对话，勿盲目重发。",
     "configuration": {
       "title": "好友对话",
       "properties": {
@@ -39,7 +44,7 @@
           "type": "boolean",
           "order": 0,
           "default": true,
-          "description": "关闭后，这台不再把好友对话投影成会话，已显示的也会撤下（磁盘上的历史消息不删）；仍能代发消息、查询好友对话。同一好友绑在多台机器上时，可只在一台打开，避免客户端里出现重复会话。"
+          "description": "关闭后，这台不再把好友对话投影成会话，已发布的会话记录撤下（磁盘上的历史消息不删）：本机的对话不再出现在查询列表里，也不能经代发能力选中；仍能查询并代发空间里其他开着投影的机器上的好友对话。同一好友绑在多台机器上时，可只在一台打开，避免客户端里出现重复会话。"
         }
       }
     },
@@ -61,7 +66,9 @@
   },
   "files": [
     "main.mjs",
-    "lib"
+    "lib",
+    ".coda",
+    "scripts"
   ],
   "dependencies": {
     "@coda-console/protocol": "6.29.0"
