@@ -139,7 +139,9 @@ export function createGroupState(group) {
     return { status: 'accepted', neighbors: true };
   }
 
-  const visible = (entry, blocked) => !entry.void && !blocked.has(entry.record.author);
+  // 拉黑按作者与实际签名的机器钥匙两头认。
+  const blockedBy = (record, blocked) => blocked.has(record.author) || blocked.has(signerOf(record));
+  const visible = (entry, blocked) => !entry.void && !blockedBy(entry.record, blocked);
 
   return {
     group,
@@ -167,16 +169,27 @@ export function createGroupState(group) {
       return { status: 'accepted', appended: appended.map(one => ({ record: structuredClone(one.record), hash: one.hash })), neighbors: neighborsChanged };
     },
 
-    /** 当前群名：未作废的 profile 里 revision 最高者，同 revision 取 eventHash 字典序最大者；没有用 create 的；还没收到 create 为 null。 */
-    title() {
+    /** 这条 join 此刻能直接入账：不缺前置（引用的 admit 已入账）、不冲突、有资格。只看不改状态。 */
+    joinable(input, signer) {
+      const record = originalOf(input);
+      if (signer === undefined || signer !== signerOf(record) || record?.body?.type !== 'join' || groupEventProblem(record, group)) return false;
+      return judge({ record, signer, hash: eventHash(record) }).status === 'accept';
+    },
+
+    /**
+     * 当前群名与它的 revision：未作废的 profile 里 revision 最高者，同 revision 取 eventHash 字典序最大者；没有用 create 的（revision 0）；
+     * 还没收到 create 为 null。
+     */
+    profile() {
       if (!created) return null;
       let best = { revision: 0, hash: created.hash, title: created.record.body.title };
       for (const entry of profiles) {
         const { revision, title } = entry.record.body;
         if (!entry.void && (revision > best.revision || (revision === best.revision && entry.hash > best.hash))) best = { revision, hash: entry.hash, title };
       }
-      return best.title;
+      return { title: best.title, revision: best.revision };
     },
+    title() { return this.profile()?.title ?? null; },
     /** 当前活跃成员：`[{ author, machine }]`。 */
     members: () => [...authors].filter(([, m]) => m.active).map(([author, m]) => ({ author, machine: m.machine })),
     isActive: author => authors.get(author)?.active === true,
@@ -184,6 +197,13 @@ export function createGroupState(group) {
     tip(author) {
       const chain = authors.get(author)?.chain ?? [];
       return chain.length ? { seq: chain.length, hash: chain.at(-1) } : null;
+    },
+    /** 作者当前任期：`{ hash, seq, contentSeq }`（入群事件的哈希与资格链 seq、本任期已入账的最大内容 seq），不是活跃成员为 null。 */
+    term(author) {
+      const m = authors.get(author);
+      if (!m?.active) return null;
+      const term = m.terms.get(m.term);
+      return { hash: m.term, seq: term.seq, contentSeq: Math.max(0, ...term.contents.keys()) };
     },
     /** 各活跃成员当前任期的最新邻居快照原件（拷贝）：`{ [author]: record }`。 */
     neighbors: () => structuredClone(Object.fromEntries(neighbors)),
@@ -193,20 +213,20 @@ export function createGroupState(group) {
     size: () => log.length,
 
     /**
-     * 对外同步页：logSeq 在 `after` 之后的原件（拷贝），按入账顺序，至多 `limit` 条；`blocked` 里作者的 text 与作废的内容跳过不出，
+     * 对外同步页：logSeq 在 `after` 之后的原件（拷贝），按入账顺序，至多 `limit` 条；`blocked` 里作者或签名机器的 text 与作废的内容跳过不出，
      * 资格事件照常给。`nextCursor` 是扫过的最后一条的 logSeq（含跳过的），`more` 表示其后还有要给的。
      */
     exportEvents({ after, limit = 50, blocked = NONE } = {}) {
       limitOf(limit);
       let index = after === undefined ? 0 : cursorOf('after', after);
-      const events = [], skip = entry => entry.void || (entry.record.body.type === 'text' && blocked.has(entry.record.author));
+      const events = [], skip = entry => entry.void || (entry.record.body.type === 'text' && blockedBy(entry.record, blocked));
       for (; index < log.length && events.length < limit; index++) if (!skip(log[index])) events.push(structuredClone(log[index].record));
       while (index < log.length && skip(log[index])) index++;
       return { events, nextCursor: index ? String(index) : null, more: index < log.length };
     },
 
     /**
-     * coda/session@1 read 的消息页：`{ messages, cursor, more }`，按 localSeq 升序。`blocked` 里作者的消息与作废的不出，
+     * coda/session@1 read 的消息页：`{ messages, cursor, more }`，按 localSeq 升序。`blocked` 里作者或签名机器的消息与作废的不出，
      * 跳过连续空洞凑满 `limit` 条或直到真正尽头；`more` 只在那一头还有可见消息（或因字节预算裁掉了）时为真。
      */
     readTexts({ after, before, limit = 50, blocked = NONE } = {}) {

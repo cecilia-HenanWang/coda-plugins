@@ -1,0 +1,230 @@
+// 群同步的多端测试宿主：每一端是一台装了 friend-chat 的机器（../../helpers/mock-coda.mjs 的内存 coda，跑 group-engine.mjs），
+// 各有自己的状态目录、个人根钥匙、机器钥匙与 24h 证书（真实 Ed25519 签名，到期时刻可各设），共用一个可推进的时钟。
+// 这里替主仓模拟 coda/accord@1 Level 35：`sign`（个人身份代签，证书不在有效期即 invalid_state）、`verify`（纯验签，只验本插件保留种类）、
+// `block`/`unblock` 与 `status.blocked`（拉黑的通道 bound: false、machine: null，拉黑即断它打进来的流），
+// `publish`（这里只收群同步名片：机器钥匙签、公开）与 `records`（好友看得到对方机器钥匙签的名片，拉黑了就看不到），
+// 以及好友流：`openStream` 拨 accord `local` 的 `friend` 流，到对端的 `coda.stream` 处理函数，`ctx.caller.friend` 取自绑定
+// （对端个人证书过期时 `author: null`，`machine`、`bindingAuthor` 照给），中止或断网时两头一起断。
+// 每台后端的记录 ID 照宿主那样由（后端 ID、插件、种类、key）派生，各不相同；拨的记录 ID 不是对端那条就 404。
+import assert from 'node:assert/strict';
+import { createHash, createPublicKey, generateKeyPairSync, randomUUID, sign as edSign, verify as edVerify } from 'node:crypto';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createMockCoda } from '../../helpers/mock-coda.mjs';
+import { canonicalJson } from '../../../plugins/friend-chat/lib/group-events.mjs';
+import { ENDPOINT_KIND, GROUP_SYNC, startGroupEngine } from '../../../plugins/friend-chat/lib/group-engine.mjs';
+import { manualClock, START } from './host.mjs';
+
+export const ACCORD = 'coda/accord@1', SCOPE = 'coda-tailnet/test', HOUR = 3_600_000;
+const manifest = JSON.parse(await readFile(new URL('../../../plugins/friend-chat/package.json', import.meta.url), 'utf8'));
+const RESERVED = new Set(manifest.contributes.reservedAccordKinds);
+
+const fail = (code, message, effects = 'none') => Object.assign(new Error(message), { code, effects });
+function keypair() {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  return { key: `ed25519:${Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url').toString('hex')}`, privateKey };
+}
+const publicOf = key => createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: Buffer.from(key.slice(8), 'hex').toString('base64url') }, format: 'jwk' });
+const signText = (privateKey, text) => edSign(null, Buffer.from(text), privateKey).toString('base64url');
+function checks(key, text, sig) {
+  try { return edVerify(null, Buffer.from(text), publicOf(key), Buffer.from(sig, 'base64url')); } catch { return false; }
+}
+const signedPart = ({ author, kind, id, version, body, cert }) => canonicalJson({ author, kind, id, version, body, ...(cert ? { cert } : {}) });
+// 宿主派生记录 ID 的写法（UUID 形状）。
+function derivedId(...parts) {
+  const b = createHash('sha256').update(JSON.stringify(parts)).digest().subarray(0, 16);
+  b[6] = (b[6] & 0x0f) | 0x50; b[8] = (b[8] & 0x3f) | 0x80;
+  const h = b.toString('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+/** 轮询到 `check()` 为真（真实时间，至多约 3 秒）。 */
+export async function until(check, what = '条件成立') {
+  for (let i = 0; i < 600; i++) {
+    if (await check()) return;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.fail(`等不到：${what}`);
+}
+
+/** 一张网：`node()` 起一端，`befriend()` 互加好友，`offline()`/`online()` 断网与恢复，`pipes()` 数两端之间还开着的流。 */
+export function groupNetwork(t, { clock = manualClock() } = {}) {
+  const nodes = new Map(), pipes = new Set(), log = [], cards = new Map();
+  const net = { clock, nodes, log, cards };
+  const certActive = node => clock.now() >= node.cert.from && clock.now() <= node.cert.until;
+  const blocks = (node, other) => node.blocked.has(other.root) || node.blocked.has(other.machine);
+  const cutPipes = test => { for (const pipe of [...pipes]) if (test(pipe)) pipe.ctrl.abort(fail('interrupted', '连接断了', 'unknown')); };
+
+  function entry(node) {
+    return { kind: ACCORD, id: 'local', local: true, spec: { author: node.root },
+      status: {
+        certificate: { key: node.machine, root: node.root, active: certActive(node), from: node.cert.from, until: node.cert.until },
+        friends: [...node.friends].map(name => nodes.get(name)).map(other => (blocks(node, other)
+          ? { node: `link:${other.name}`, mode: 'link', scope: SCOPE, author: other.root, bound: false, machine: null, certified: true }
+          : { node: `link:${other.name}`, mode: 'link', scope: SCOPE, author: other.root, bound: certActive(other), machine: other.machine, certified: true })),
+        networkRemovals: [],
+        blocked: [...node.blocked].map(([author, since]) => ({ author, since })),
+      } };
+  }
+  const notify = node => { for (const listener of [...node.listeners]) listener({ type: 'MODIFIED', id: 'local', entry: entry(node) }); };
+
+  function verify(node, { record, checkCertNow }) {
+    if (!RESERVED.has(record?.kind)) throw fail('forbidden', `种类 ${record?.kind} 不是插件 friend-chat 声明保留的，不能验`);
+    const { author, kind, id, version, body, sig, cert } = record;
+    if (typeof author !== 'string' || typeof sig !== 'string' || !Number.isSafeInteger(version)) return { ok: false, reason: '结构不合法' };
+    if (cert) {
+      if (!checks(author, canonicalJson({ key: cert.key, from: cert.from, until: cert.until }), cert.sig)) return { ok: false, reason: '证书签名不对' };
+      if (version < cert.from || version > cert.until) return { ok: false, reason: '版本不在证书有效期内' };
+      if (checkCertNow && (clock.now() < cert.from || clock.now() > cert.until)) return { ok: false, reason: '证书此刻无效' };
+    }
+    const signer = cert ? cert.key : author;
+    if (!checks(signer, signedPart(record), sig)) return { ok: false, reason: '签名不对' };
+    return { ok: true, author, signer, certified: Boolean(cert), kind, id, version };
+  }
+
+  function sign(node, input) {
+    node.signs.push(structuredClone(input));
+    if (!RESERVED.has(input.kind)) throw fail('forbidden', '不是本插件保留的种类');
+    if (input.signer !== undefined) throw fail('invalid_input', '测试宿主不该收到 signer');
+    if (input.expectAuthor !== node.root) throw fail('invalid_state', '预期作者不是本机个人身份');
+    if (!certActive(node)) throw fail('invalid_state', '本机签名证书已过期');
+    const cert = { key: node.machine, from: node.cert.from, until: node.cert.until, sig: node.cert.sig };
+    const record = { author: node.root, kind: input.kind, id: input.id, version: Math.max(clock.now(), cert.from), body: structuredClone(input.body), cert };
+    return { record: { ...record, sig: signText(node.keys.machine.privateKey, signedPart(record)) } };
+  }
+
+  // 群同步名片：机器钥匙署名、公开；发布后告诉它的好友（目录同步过去，Accord 变了）。
+  function publish(node, input) {
+    node.publishes.push(structuredClone(input));
+    if (node.holdCard) throw fail('unavailable', '测试里暂不发名片');
+    assert.deepEqual([input.kind, input.id, input.signer, input.audience], [ENDPOINT_KIND, 'local', 'machine', ['public']]);
+    cards.set(node.name, { author: node.machine, kind: input.kind, id: input.id, version: clock.now(), body: structuredClone(input.body) });
+    for (const name of node.friends) notify(nodes.get(name));
+    notify(node);
+    return { author: node.machine, kind: input.kind, id: input.id, version: clock.now(), audience: input.audience };
+  }
+  // 本机读得到的名片：自己的，和没被拉黑的好友的。
+  function records(node, { kind, author, id }) {
+    const found = [...cards].filter(([name, card]) => card.kind === kind && card.author === author && card.id === id
+      && (name === node.name || (node.friends.has(name) && !blocks(node, nodes.get(name))))).map(([, card]) => structuredClone(card));
+    return { records: found, truncated: false };
+  }
+
+  function setBlocked(node, author, on) {
+    if (on && !node.blocked.has(author)) node.blocked.set(author, clock.now());
+    if (!on) node.blocked.delete(author);
+    // 宿主拉黑即断：被拉黑的一方打进本机的流立刻断开。
+    if (on) cutPipes(pipe => pipe.to === node && (pipe.from.root === author || pipe.from.machine === author));
+    notify(node);
+    return on ? { ok: true, author, since: node.blocked.get(author) } : { ok: true, author };
+  }
+
+  // `from` 经好友通道开 `to` 的记录的流；对端处理函数的 ctx.caller.friend 取自 `from` 的绑定。
+  async function openStream(from, ref, name, { suffix, search, body, method, headers, signal } = {}) {
+    assert.deepEqual([ref, name], [{ kind: ACCORD, id: 'local' }, 'friend']);
+    const [channel, scope, kind, id, streams, stream] = suffix.slice(1).split('/').map(decodeURIComponent);
+    assert.equal(streams, 'streams');
+    const to = nodes.get(channel.slice('link:'.length));
+    if (!from.online) throw fail('service_unavailable', '本机还没连上网络');
+    if (!to || !from.friends.has(to.name) || scope !== SCOPE || blocks(from, to)) throw fail('not_found', '没有这位好友');
+    if (!to.online || !to.engine) throw fail('peer_offline', '好友不在线');
+    if (!to.friends.has(from.name) || blocks(to, from) || kind !== GROUP_SYNC || id !== to.syncRecordId) throw fail('not_found', '接口不存在');
+    const ctrl = new AbortController(), pipe = { from, to, ctrl };
+    signal?.addEventListener('abort', () => ctrl.abort(signal.reason), { once: true });
+    const request = new Request(`http://stream/${search ?? ''}`, { method: method ?? (body === undefined ? 'GET' : 'POST'), body, headers, duplex: 'half', signal: ctrl.signal });
+    const friend = { author: certActive(from) ? from.root : null, machine: from.machine, bindingAuthor: from.root, channel: `link:${from.name}`, scope: SCOPE };
+    const sent = { from: from.name, to: to.name, id, stream, method: request.method, body: typeof body === 'string' ? JSON.parse(body) : undefined, ...friend };
+    log.push(sent);
+    pipes.add(pipe);
+    let response;
+    try {
+      response = await to.host.stream({ kind, id }, stream, request, { caller: { friend } });
+    } catch (e) { pipes.delete(pipe); throw e; }
+    sent.status = response.status;
+    const { readable, writable } = new TransformStream();
+    (response.body ? response.body.pipeTo(writable, { signal: ctrl.signal }) : writable.close()).catch(() => {}).finally(() => pipes.delete(pipe));
+    return new Response(response.body ? readable : null, { status: response.status, headers: response.headers });
+  }
+
+  /** 起一端：`name`，个人证书 `certHours` 小时后到期；`dir` 给了就沿用（重启）。 */
+  net.node = async (name, { certHours = 48, holdCard = false } = {}) => {
+    const keys = { root: keypair(), machine: keypair() };
+    const cert = { from: START, until: START + certHours * HOUR };
+    cert.sig = signText(keys.root.privateKey, canonicalJson({ key: keys.machine.key, from: cert.from, until: cert.until }));
+    const node = { name, keys, root: keys.root.key, machine: keys.machine.key, cert, friends: new Set(), blocked: new Map(), listeners: new Set(),
+      signs: [], publishes: [], holdCard, online: true, engine: null, dir: await mkdtemp(join(tmpdir(), `friend-chat-group-${name}-`)) };
+    // 这台后端：自己的后端 ID，记录 ID 由它派生。
+    node.syncRecordId = derivedId(`backend:${randomUUID()}`, 'friend-chat', GROUP_SYNC, 'local');
+    node.host = createMockCoda({ plugin: { id: 'friend-chat', state: node.dir, protocols: manifest.contributes.protocols } });
+    const coda = {
+      ...node.host.coda,
+      get: ref => (ref.kind === ACCORD ? Promise.resolve(entry(node)) : node.host.coda.get(ref)),
+      // 宿主给的记录 ID 是这台后端派生的。
+      async put(ref, value) {
+        const written = await node.host.coda.put(ref, value);
+        return ref.kind === GROUP_SYNC ? { ...written, id: node.syncRecordId } : written;
+      },
+      watch(kind, listener, filter) {
+        if (kind !== ACCORD) return node.host.coda.watch(kind, listener, filter);
+        node.listeners.add(listener);
+        listener({ type: 'ADDED', id: 'local', entry: entry(node) });
+        return { dispose: () => node.listeners.delete(listener) };
+      },
+      async query(ref, operation, input) {
+        assert.deepEqual(ref, { kind: ACCORD, id: 'local' });
+        if (operation === 'records') return records(node, input);
+        assert.equal(operation, 'verify');
+        return verify(node, structuredClone(input));
+      },
+      async call(ref, operation, input) {
+        assert.deepEqual(ref, { kind: ACCORD, id: 'local' });
+        if (operation === 'sign') return sign(node, input);
+        if (operation === 'publish') return publish(node, input);
+        if (operation === 'block' || operation === 'unblock') return setBlocked(node, input.author, operation === 'block');
+        throw fail('not_found', `测试宿主没有 ${operation}`);
+      },
+      openStream: (...args) => openStream(node, ...args),
+    };
+    node.start = async () => {
+      node.engine = await startGroupEngine(coda, { now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+      return node;
+    };
+    node.stop = async () => {
+      const engine = node.engine;
+      node.engine = null;
+      cutPipes(pipe => pipe.from === node || pipe.to === node);
+      await engine?.stop();
+    };
+    /** 本端眼里的好友 `other`：inviteFriend 要的 `{ author, machine, channel, scope }`。 */
+    /** 本端经好友通道直接开一条流（测试替对端发请求）。 */
+    node.accord = () => entry(node);
+    node.open = options => openStream(node, { kind: ACCORD, id: 'local' }, 'friend', options);
+    node.friend = other => ({ author: other.root, machine: other.machine, channel: `link:${other.name}`, scope: SCOPE });
+    node.texts = async group => (await node.engine.readMessages(group, { limit: 100 })).messages.map(message => message.text);
+    nodes.set(name, node);
+    t.after(async () => { await node.stop(); node.host.close(); await rm(node.dir, { recursive: true, force: true }); });
+    return node.start();
+  };
+
+  net.befriend = (a, b) => {
+    a.friends.add(b.name);
+    b.friends.add(a.name);
+    notify(a);
+    notify(b);
+  };
+  // 这台的 Accord 记录变了（如名片这才发出去）：告诉它的监听。
+  net.touch = node => notify(node);
+  net.offline = node => { node.online = false; cutPipes(pipe => pipe.from === node || pipe.to === node); };
+  net.online = node => { node.online = true; };
+  net.pipes = (a, b) => [...pipes].filter(pipe => (pipe.from === a && pipe.to === b) || (pipe.from === b && pipe.to === a)).length;
+  return net;
+}
+
+/** `from` 邀请好友 `to` 入群，`to` 收到邀请后同意，直到 `from` 看到它入群。 */
+export async function invite(from, to, group) {
+  await from.engine.inviteFriend(group, from.friend(to));
+  await until(async () => (await to.engine.listPendingInvites()).some(one => one.group === group), `${to.name} 收到邀请`);
+  await to.engine.acceptInvite(group);
+  await until(async () => (await from.engine.getGroup(group)).members.some(member => member.author === to.root), `${from.name} 看到 ${to.name} 入群`);
+}

@@ -6,7 +6,7 @@
 // 每个群一条串行队列；一批的事件合成一块追加，追加或随后写 state.json 任一步失败，都把 events.ndjson 截回这批之前的长度、
 // 丢掉该群的内存状态（下次访问从磁盘重建），调用报错就一定没留下这批的任何事件。待决池只在内存，重启后靠重新同步补回。
 import { createHash } from 'node:crypto';
-import { appendFile, mkdir, readFile, rename, rm, truncate, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, readdir, rename, rm, truncate, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isAuthor } from '@coda-console/protocol/accord';
 import { invalidInput } from './envelope.mjs';
@@ -89,28 +89,56 @@ export function createGroupStore(stateDir, selfRoot) {
     }
   }
 
+  async function accept(group, entry, items) {
+    const results = [], appended = [];
+    let changed = false;
+    for (const { record, signer } of items) {
+      const { appended: added, neighbors, ...result } = entry.state.accept(record, signer);
+      appended.push(...added);
+      changed ||= neighbors;
+      results.push(result);
+    }
+    await persist(group, entry, appended, changed);
+    return results;
+  }
+
   return {
     /** 一批已验签的 `{ record, signer }` 依次验收并落盘：各自的 `{ status, reason? }`（status 见 createGroupState）。 */
-    ingest: (group, items) => serial(group, async entry => {
-      const results = [], appended = [];
-      let changed = false;
-      for (const { record, signer } of items) {
-        const { appended: added, neighbors, ...result } = entry.state.accept(record, signer);
-        appended.push(...added);
-        changed ||= neighbors;
-        results.push(result);
-      }
-      await persist(group, entry, appended, changed);
-      return results;
-    }),
+    ingest: (group, items) => serial(group, entry => accept(group, entry, items)),
 
-    /** 群的当前概况：`{ title, members, neighbors, conflicts, pending, size }`。 */
+    /**
+     * 非成员推来的入群：`items[0]` 是它的 join，此刻就能入账（见 createGroupState 的 joinable）才把这批依次验收落盘、给各自的结果；
+     * 否则什么也不写，给 null。判断与写入在同一个串行里。
+     */
+    enter: (group, items) => serial(group, entry => (entry.state.joinable(items[0].record, items[0].signer) ? accept(group, entry, items) : null)),
+
+    /** 群的当前概况：`{ title, revision, members, neighbors, conflicts, pending, size }`。 */
     info: group => serial(group, ({ state }) => ({
-      title: state.title(), members: state.members(), neighbors: state.neighbors(), conflicts: state.conflicts(), pending: state.pendingCount(), size: state.size(),
+      title: state.title(), revision: state.profile()?.revision ?? 0, members: state.members(), neighbors: state.neighbors(), conflicts: state.conflicts(),
+      pending: state.pendingCount(), size: state.size(),
     })),
 
     /** 作者在群里已入账链的最后一条 `{ seq, hash }`，没有为 null。 */
     tip: (group, author) => serial(group, ({ state }) => state.tip(author)),
+
+    /** 作者在群里的当前任期，见 createGroupState 的 term。 */
+    term: (group, author) => serial(group, ({ state }) => state.term(author)),
+
+    /** 磁盘上的群 ID：取自 state.json，没有它（如建群落盘了日志、还没写 state.json 就中断）就取 events.ndjson 第一行的群。 */
+    async groups() {
+      let dirs;
+      try { dirs = await readdir(base); } catch (e) { if (e?.code === 'ENOENT') return []; throw e; }
+      const found = [];
+      for (const dir of dirs) {
+        let group = JSON.parse((await readOrNull(join(base, dir, STATE))) ?? 'null')?.group;
+        if (group === undefined) {
+          const bytes = await readOrNull(join(base, dir, EVENTS)), end = bytes?.indexOf(0x0a) ?? -1;
+          try { group = end > 0 ? JSON.parse(bytes.subarray(0, end).toString('utf8'))?.body?.group : undefined; } catch {}
+        }
+        if (isGroupId(group) && digest(group) === dir) found.push(group);
+      }
+      return found;
+    },
 
     /** 对外同步页，见 createGroupState 的 exportEvents。 */
     exportEvents: (group, options) => serial(group, ({ state }) => state.exportEvents(options)),

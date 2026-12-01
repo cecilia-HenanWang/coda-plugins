@@ -11,7 +11,7 @@
   "type": "module",
   "engines": {
     "node": ">=24",
-    "coda": 17
+    "coda": 35
   },
   "main": "main.mjs",
   "activationEvents": [
@@ -20,7 +20,9 @@
   "uses": {
     "coda/accord@1": [
       "read",
-      "publish"
+      "publish",
+      "manage",
+      "friend-streams"
     ],
     "coda/session@1": [
       "read",
@@ -48,13 +50,82 @@
         }
       }
     },
+    "protocols": [
+      {
+        "name": "friend-chat/group-sync@1",
+        "title": "好友群同步",
+        "description": "本机的无群主群组同步端点，每台一条（key 为 local，记录 ID 由宿主派生，经机器钥匙签的公开名片 friend-chat/group-endpoint 告诉好友）：相邻的直连好友经它投递首跳邀请、按游标补齐与推送群事件、长读新事件。只对好友开放，不对别的插件开放。",
+        "spec": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "status": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "operations": {},
+        "streams": {
+          "invite": {
+            "description": "POST 完整的 JSON 请求体 { group, events, admitHash }：直连好友投递给本机的首跳邀请与最小资格链；验收后只记为待处理邀请。",
+            "shape": "write",
+            "input": {
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          "sync": {
+            "description": "POST 完整的 JSON 请求体：{ op: 'pull', group, after?, limit? } 按游标分页补齐，{ op: 'push', group, events, neighbors? } 推送事件；回答 JSON。",
+            "shape": "write",
+            "input": {
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          "events": {
+            "description": "长读群里 after 之后新入账的事件与最新邻居快照，ndjson 一行一帧，空行是心跳。",
+            "frames": true,
+            "input": {
+              "type": "object",
+              "properties": {
+                "group": {
+                  "type": "string",
+                  "pattern": "^grp:[0-9a-f]{32}$"
+                },
+                "after": {
+                  "type": "string",
+                  "pattern": "^[1-9][0-9]{0,15}$"
+                }
+              },
+              "required": [
+                "group"
+              ],
+              "additionalProperties": false
+            }
+          }
+        }
+      }
+    ],
     "protocolImplementations": [
-      "coda/session@1"
+      "coda/session@1",
+      "friend-chat/group-sync@1"
+    ],
+    "friendStreams": [
+      {
+        "kind": "friend-chat/group-sync@1",
+        "streams": [
+          "invite",
+          "events",
+          "sync"
+        ]
+      }
     ],
     "reservedAccordKinds": [
       "friend-chat/event",
       "friend-chat/group-event",
-      "friend-chat/group-neighbors"
+      "friend-chat/group-neighbors",
+      "friend-chat/group-endpoint"
     ]
   },
   "license": "MIT",
