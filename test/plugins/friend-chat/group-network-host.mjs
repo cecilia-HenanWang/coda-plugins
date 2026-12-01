@@ -249,6 +249,12 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     notify(a);
     notify(b);
   };
+  net.unfriend = (a, b) => {
+    a.friends.delete(b.name);
+    b.friends.delete(a.name);
+    notify(a);
+    notify(b);
+  };
   // 这台的 Accord 记录变了（如名片这才发出去）：告诉它的监听。
   net.touch = node => notify(node);
   net.offline = node => { node.online = false; cutPipes(pipe => pipe.from === node || pipe.to === node); };

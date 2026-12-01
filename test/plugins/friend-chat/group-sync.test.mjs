@@ -200,6 +200,25 @@ test('A 拉黑 B 不破坏 C：A—B 长读立即断开，B 之后的发言 A �
   await until(() => net.pipes(a, b) > 0, 'A—B 重新连上');
 });
 
+test('好友通道移除：已建的 events 长读流立即终止，之后的新消息不再经它推送', async t => {
+  const net = groupNetwork(t);
+  const [a, b] = await Promise.all(['A', 'B'].map(name => net.node(name)));
+  net.befriend(a, b);
+  const { group } = await a.engine.createGroup({ title: '小组' });
+  await invite(a, b, group);
+  await until(() => net.pipes(a, b) > 0, 'A—B 连着');
+  const opened = await open(b, a, 'events', { search: `?group=${group}` });
+  assert.equal(opened.status, 200);
+  const reader = opened.body.getReader();
+  net.unfriend(a, b);
+  await a.engine.sendText(group, '移除后');
+  const ended = await Promise.race([
+    (async () => { for (;;) { const { done, value } = await reader.read(); if (done) return 'done'; if (new TextDecoder().decode(value).includes('移除后')) return 'leaked'; } })(),
+    new Promise(resolve => setTimeout(() => resolve('hung'), 3000)),
+  ]);
+  assert.equal(ended, 'done');
+});
+
 test('24h 个人证书过期：中间人 B 照常搬运 A 的新消息到 C，B 自己签发发言与邀请都被 invalid_state 拒绝', async t => {
   const net = groupNetwork(t);
   const [a, b, c, d] = await Promise.all([net.node('A'), net.node('B', { certHours: 1 }), net.node('C'), net.node('D')]);

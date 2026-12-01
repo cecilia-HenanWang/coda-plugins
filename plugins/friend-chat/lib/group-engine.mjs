@@ -228,8 +228,10 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   const abortSends = test => { for (const one of [...inflight]) if (test(one)) one.ctrl.abort(); };
   // 本机新签的事件向已连上的群友推一遍；对方不在就算了，它重连 pull 时补齐。
   function pushOut(group, events) {
-    return Promise.allSettled([...links.values()].filter(link => link.group === group)
+    const task = Promise.allSettled([...links.values()].filter(link => link.group === group)
       .map(link => post(link.peer, 'sync', { op: 'push', group, events }, link.ctrl.signal)));
+    track(task);
+    return task;
   }
 
   // 一条出站同步：先 pull 补齐，再挂 events 长读；断了按 1 秒起翻倍、封顶 60 秒退避重连，`end()` 立即停下。
@@ -502,7 +504,8 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   async function onEvents(request, ctx) {
     const peer = visitor(ctx.caller, view.blocked), { group, after } = ctx.input;
     if (!peer || !store) return refuse(403, '不与这位好友同步');
-    const allowed = info => isMember(info, root, self()) && isMember(info, peer.author, peer.machine) && !blockedPeer(peer);
+    const allowed = info => isMember(info, root, self()) && isMember(info, peer.author, peer.machine) && !blockedPeer(peer)
+      && carriers(view).some(one => one.author === peer.author && one.machine === peer.machine);
     if (!allowed(await store.info(group))) return refuse(403, '双方须都是这个群的成员');
     const encoder = new TextEncoder(), sub = { group, peer, ended: false, wake() {}, close() {} };
     const body = new ReadableStream({
@@ -521,7 +524,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
             while (!sub.ended) {
               const woke = new Promise(resolve => { sub.wake = resolve; });
               const page = await store.exportEvents(group, { after: cursor, limit: PAGE, blocked: view.blocked });
-              // 导出之后、写帧之前再看一次：流没关、双方仍在籍、来访者没被拉黑。
+              // 导出之后、写帧之前再看一次：流没关、双方仍在籍、来访者没被拉黑且仍是直连好友。
               const info = await store.info(group);
               if (sub.ended || !allowed(info)) break;
               const neighbors = visibleNeighbors(info), seen = JSON.stringify(neighbors);
