@@ -9,7 +9,7 @@ const { CODA_THREAD_ID: threadId, CODA_PLUGIN_STATE: stateDir } = process.env;
 const payload = JSON.parse(process.env.PAYLOAD), record = payload.record ?? '', text = payload.text ?? '';
 // 确认卡的 code 字段只收 1–16384 个字、不能全是空白。
 const CARD_LIMIT = 16384;
-const empty = { recordId: '', title: '', machine: '', senderId: '', senderName: '', peerId: '', peerName: '' };
+const empty = { threadId: '', recordId: '', title: '', machine: '', senderId: '', senderName: '', peerId: '', peerName: '' };
 
 function refuse(reason) {
   writeOutputs({ ok: false, allowed: false, ...empty, reason });
@@ -26,7 +26,7 @@ async function main() {
   const allowed = await hasSendGrant(stateDir, { threadId, recordId: session.recordId, senderId: session.sender.id, peerId: session.peer.id });
   if (!allowed && (!text.trim() || text.length > CARD_LIMIT)) return refuse(`消息${text.trim() ? `超过 ${CARD_LIMIT} 个字` : '全是空白'}，确认卡无法完整展示`);
   writeOutputs({
-    ok: true, allowed, recordId: session.recordId, title: session.title, machine: session.machineName,
+    ok: true, allowed, threadId, recordId: session.recordId, title: session.title, machine: session.machineName,
     senderId: session.sender.id, senderName: session.sender.name, peerId: session.peer.id, peerName: session.peer.name, reason: '',
   });
   console.log(`${session.title}（${session.machineName}）：${allowed ? '本会话已免确认' : '需要确认'}`);

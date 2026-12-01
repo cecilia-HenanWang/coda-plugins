@@ -14,6 +14,7 @@
         <coda:env name="PAYLOAD" value="={ record: inputs.record, text: inputs.text }" />
         <coda:output name="ok" />
         <coda:output name="allowed" />
+        <coda:output name="threadId" />
         <coda:output name="recordId" />
         <coda:output name="title" />
         <coda:output name="machine" />
@@ -53,6 +54,7 @@
 
     <scriptTask id="grant" name="记免确认" scriptFormat="bash" coda:checkout="false" coda:timeout="1">
       <extensionElements>
+        <coda:env name="EXPECTED_THREAD_ID" value="=preflight.threadId" />
         <coda:env name="RECORD_ID" value="=preflight.recordId" />
         <coda:env name="SENDER_ID" value="=preflight.senderId" />
         <coda:env name="PEER_ID" value="=preflight.peerId" />
@@ -63,6 +65,7 @@
 
     <scriptTask id="send" name="发送" scriptFormat="bash" coda:checkout="false" coda:timeout="5">
       <extensionElements>
+        <coda:env name="EXPECTED_THREAD_ID" value="=preflight.threadId" />
         <coda:env name="RECORD_ID" value="=preflight.recordId" />
         <coda:env name="SENDER_ID" value="=preflight.senderId" />
         <coda:env name="PEER_ID" value="=preflight.peerId" />

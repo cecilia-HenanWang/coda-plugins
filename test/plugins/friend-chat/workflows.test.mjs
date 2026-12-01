@@ -63,6 +63,10 @@ test('预检不通过直接 failed，已授权直接发，其余弹确认卡；�
   assert.deepEqual([ends.failed.result, ends.failed.effects], ['failed', 'none']);
   assert.deepEqual([ends.cancelled.result, ends.cancelled.effects], ['cancelled', 'none']);
   assert.deepEqual(Object.keys(ends.done).sort(), ['cursor', 'effects', 'machine', 'message', 'messageId', 'reason', 'recordId', 'result', 'title']);
+  // 预检固化发起会话，授权与发送都带着它核对当前会话。
+  const outputNames = values(node('preflight')).filter(value => value.$type === 'coda:Output').map(value => value.name);
+  assert.ok(outputNames.includes('threadId'));
+  for (const id of ['grant', 'send']) assert.ok(values(node(id)).some(value => value.$type === 'coda:Env' && value.name === 'EXPECTED_THREAD_ID' && value.value === '=preflight.threadId'), id);
   // 发送与预检之后直达的步骤只读 preflight、inputs，不读 ask。
   for (const id of ['send']) assert.ok(!values(node(id)).some(value => String(value.value).includes('ask.')));
   assert.ok(!values(node('failed')).some(value => String(value.value).includes('ask.')));

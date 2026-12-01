@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { failureOf, resolveSession, runCoda, writeOutputs } from '../lib/step.mjs';
 
-const { RECORD_ID: recordId = '', SENDER_ID: senderId, PEER_ID: peerId, TITLE: title = '', MACHINE: machine = '', GITHUB_RUN_ID: runId } = process.env;
+const { CODA_THREAD_ID: threadId, EXPECTED_THREAD_ID: expectedThreadId, RECORD_ID: recordId = '', SENDER_ID: senderId, PEER_ID: peerId, TITLE: title = '', MACHINE: machine = '', GITHUB_RUN_ID: runId } = process.env;
 // 正文经 FEEL 对象的 JSON 传入，不被环境变量截断。
 const text = JSON.parse(process.env.PAYLOAD).text ?? '';
 const base = { recordId, title, machine, messageId: '', cursor: '' };
@@ -21,6 +21,7 @@ function callId() {
 }
 
 function main() {
+  if (!threadId || !expectedThreadId || threadId !== expectedThreadId) return failed('当前会话与预检发起会话不一致，未发送，请在当前会话重新发起并确认');
   if (!runId) return failed('缺少运行 ID（GITHUB_RUN_ID），无法保证不重复发送');
   const { session, error } = resolveSession({ record: recordId, requireActive: true });
   if (error) return failed(`发送前复核失败：${error}`);

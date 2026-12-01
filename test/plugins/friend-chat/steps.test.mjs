@@ -150,7 +150,7 @@ test('send-preflight：无授权要确认；授权只对同一会话、记录、
   const s = scene(t);
   const first = await preflight(s);
   assert.equal(first.code, 0, first.stderr);
-  assert.deepEqual(first.outputs, { ok: 'true', allowed: 'false', recordId: RECORD, title: '小乙 · 7a7a', machine: 'Mac mini',
+  assert.deepEqual(first.outputs, { ok: 'true', allowed: 'false', threadId: THREAD, recordId: RECORD, title: '小乙 · 7a7a', machine: 'Mac mini',
     senderId: ME, senderName: '我', peerId: PEER, peerName: '小乙', reason: '' });
 
   await saveSendGrant(s.state, { threadId: THREAD, recordId: RECORD, senderId: ME, peerId: PEER, now: 1 });
@@ -171,11 +171,19 @@ test('send-preflight：无授权要确认；授权只对同一会话、记录、
 
 test('send-grant：只用宿主的会话 ID 与预检固化的值写授权，缺会话 ID 报错且不写', async t => {
   const s = scene(t);
-  const env = { RECORD_ID: RECORD, SENDER_ID: ME, PEER_ID: PEER };
+  const env = { RECORD_ID: RECORD, SENDER_ID: ME, PEER_ID: PEER, EXPECTED_THREAD_ID: THREAD };
   const noThread = await s.step('send-grant', { ...env, CODA_THREAD_ID: undefined });
   assert.equal(noThread.code, 1);
   assert.match(noThread.stderr, /不在会话里/);
   assert.equal(await hasSendGrant(s.state, { threadId: THREAD, recordId: RECORD, senderId: ME, peerId: PEER }), false);
+
+  // 预检发起会话与当前会话不一致（如被另一会话原地 resume），或没有预检会话，都不落盘授权。
+  for (const [what, extra] of [['会话不一致', { CODA_THREAD_ID: 'thread-2' }], ['缺预检会话', { EXPECTED_THREAD_ID: undefined }], ['预检会话为空', { EXPECTED_THREAD_ID: '' }]]) {
+    const refused = await s.step('send-grant', { ...env, ...extra });
+    assert.equal(refused.code, 1, what);
+    assert.match(refused.stderr, /当前会话与预检发起会话不一致，拒绝写入免确认授权，请在当前会话重新发起/, what);
+    for (const threadId of [THREAD, 'thread-2']) assert.equal(await hasSendGrant(s.state, { threadId, recordId: RECORD, senderId: ME, peerId: PEER }), false, what);
+  }
 
   const done = await s.step('send-grant', env);
   assert.equal(done.code, 0, done.stderr);
@@ -185,7 +193,7 @@ test('send-grant：只用宿主的会话 ID 与预检固化的值写授权，缺
   assert.equal(await hasSendGrant(s.state, { ...key, peerId: OTHER }), false);
 });
 
-const execute = (s, { text = '你好', ...extra } = {}) => s.step('send-execute', { RECORD_ID: RECORD, SENDER_ID: ME, PEER_ID: PEER, TITLE: '小乙 · 7a7a', MACHINE: 'Mac mini', PAYLOAD: JSON.stringify({ text }), coda: { ...resolved(), ...POSTED }, ...extra });
+const execute = (s, { text = '你好', ...extra } = {}) => s.step('send-execute', { RECORD_ID: RECORD, SENDER_ID: ME, PEER_ID: PEER, EXPECTED_THREAD_ID: THREAD, TITLE: '小乙 · 7a7a', MACHINE: 'Mac mini', PAYLOAD: JSON.stringify({ text }), coda: { ...resolved(), ...POSTED }, ...extra });
 const callId = runId => { const h = createHash('sha256').update(`friend-chat-send/call\n${runId}`).digest('hex'); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`; };
 
 test('send-execute：发出前复核，稳定的 --id 由运行 ID 派生，成功时给出消息 ID 与游标，正文逐字透传', async t => {
@@ -213,6 +221,10 @@ test('send-execute：缺运行 ID，或发送前复核发现目标失格、换�
   const s = scene(t);
   const cases = [
     ['缺运行 ID', { GITHUB_RUN_ID: undefined }, /GITHUB_RUN_ID/],
+    ['会话不一致', { CODA_THREAD_ID: 'thread-2' }, /当前会话与预检发起会话不一致，未发送，请在当前会话重新发起并确认/],
+    ['缺预检会话', { EXPECTED_THREAD_ID: undefined }, /当前会话与预检发起会话不一致/],
+    ['预检会话为空', { EXPECTED_THREAD_ID: '' }, /当前会话与预检发起会话不一致/],
+    ['缺当前会话', { CODA_THREAD_ID: undefined }, /当前会话与预检发起会话不一致/],
     ['查不到', { coda: { 'resolve-session': { code: 1, stderr: 'not_found: 没有这个好友对话' } } }, /发送前复核失败.*没有这个好友对话/],
     ['不可用', { coda: { 'resolve-session': { code: 1, stderr: 'invalid_state: 证书过期' } } }, /证书过期/],
     ['换发件身份', { coda: resolved({ sender: { id: OTHER, name: '我' } }) }, /发送前复核失败/],
@@ -226,6 +238,7 @@ test('send-execute：缺运行 ID，或发送前复核发现目标失格、换�
     assert.equal(result.outputs.effects, 'none', what);
     assert.match(result.outputs.reason, reason, what);
     assert.ok(!result.calls.some(call => call[0] === 'call'), `${what}：不该发`);
+    if (/会话/.test(what)) assert.deepEqual(result.calls, [], `${what}：连复核都不查`);
   }
 });
 
