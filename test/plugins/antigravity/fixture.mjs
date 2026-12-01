@@ -1,4 +1,5 @@
-// A stand-in for `agy acp` that declares the additionalDirectories capability in both spellings, as agy 1.5.9 does, and
+// A stand-in for `agy acp` that declares the additionalDirectories capability in both spellings, as agy does (and
+// `_meta.antigravity.systemPrompt.append` when FAKE_AGY_SYSTEM_PROMPT is set), and
 // answers a session request with the params it received. It also keeps a mode per session like agy (default, accept-edits,
 // auto, plan; anything else is -32602), and has four test-only methods: `fake/mode` has it announce a mode of its own,
 // `fake/refuse` has it refuse the next mode change of a session, and `fake/permission` has it ask the client for a
@@ -77,7 +78,8 @@ createInterface({ input: process.stdin }).on('line', line => {
   const sessionId = m.params?.sessionId;
   if (m.method === 'initialize') {
     const sessionCapabilities = { list: {}, additionalDirectories: {} };
-    send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities, session_capabilities: { ...sessionCapabilities } } } });
+    const _meta = process.env.FAKE_AGY_SYSTEM_PROMPT ? { antigravity: { systemPrompt: { append: process.env.FAKE_AGY_SYSTEM_PROMPT === 'true' } } } : undefined;
+    send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities, session_capabilities: { ...sessionCapabilities }, ..._meta && { _meta } } } });
   } else if (m.method === 'session/new') {
     if (process.env.FAKE_AGY_SIGNED_OUT) { send({ id: m.id, error: { code: -32000, message: 'Authentication required' } }); return; }
     if (process.env.FAKE_AGY_LOG) appendFileSync(process.env.FAKE_AGY_LOG, `new ${m.params.cwd}\n`);
@@ -110,8 +112,13 @@ createInterface({ input: process.stdin }).on('line', line => {
 }).on('close', () => {
   // FAKE_AGY_EXIT_DELAY: it takes that long to end once its input is closed, and does not give way to SIGTERM.
   const delay = Number(process.env.FAKE_AGY_EXIT_DELAY ?? 0);
-  // FAKE_AGY_ORPHAN: the collection's agy (it runs in the catalog's directory) leaves a descendant holding its pipes for 4 seconds (as it ends, so with FAKE_AGY_EXIT_DELAY, which keeps it from SIGTERM).
-  if (process.env.FAKE_AGY_ORPHAN && process.cwd().endsWith('catalog-cwd')) spawn('sleep', ['4'], { stdio: ['ignore', 'inherit', 'inherit'], detached: true }).unref();
+  // FAKE_AGY_ORPHAN (a path): the collection's agy (it runs in the catalog's directory) leaves a descendant holding its pipes, as agy ends (so with
+  // FAKE_AGY_EXIT_DELAY, which keeps it from SIGTERM). It writes its PID to `<path>.ready`, waits for a file at `<path>` (15 seconds at most, so it does
+  // not outlive a test that never opens it), and writes `<path>.exited` as it ends.
+  if (process.env.FAKE_AGY_ORPHAN && process.cwd().endsWith('catalog-cwd')) {
+    const script = 'echo $$ > "$1.ready.tmp" && mv "$1.ready.tmp" "$1.ready"; i=0; while [ ! -e "$1" ] && [ "$i" -lt 150 ]; do sleep 0.1; i=$((i+1)); done; echo done > "$1.exited"';
+    spawn('sh', ['-c', script, 'sh', process.env.FAKE_AGY_ORPHAN], { stdio: ['ignore', 'inherit', 'inherit'], detached: true }).unref();
+  }
   setTimeout(() => { note('acp-exit'); process.exit(0); }, delay);
 });
 }

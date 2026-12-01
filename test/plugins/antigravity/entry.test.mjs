@@ -1,4 +1,4 @@
-// The Antigravity entry on a fake `agy acp`, as Coda starts it: Coda is given no additional directories to pass.
+// The Antigravity entry on a fake `agy acp`, as Coda starts it.
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,28 +11,93 @@ import { pluginDir } from '../plugin.mjs';
 
 const quote = s => `'${s.replaceAll("'", "'\\''")}'`;
 
-function start(t) {
+function start(t, env = {}) {
   const messages = [];
   const home = mkdtempSync(join(tmpdir(), 'antigravity-entry-'));
   mkdirSync(join(home, '.local/bin'), { recursive: true });
   writeFileSync(join(home, '.local/bin/agy'), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fileURLToPath(new URL('./fixture.mjs', import.meta.url)))} "$@"\n`, { mode: 0o755 });
   const p = new AgentProcess({ onMessage: message => messages.push(message), command: manifest('antigravity').contributes.agents[0].command, cwd: home,
     env: { ...process.env, HOME: home, CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('antigravity'),
-      FAKE_AGY_CLEAN_LOG: join(home, 'clean.log'), FAKE_AGY_ORDER: join(home, 'order.log') } });
+      FAKE_AGY_CLEAN_LOG: join(home, 'clean.log'), FAKE_AGY_ORDER: join(home, 'order.log'), ...env } });
   t.after(async () => { await p.terminate(1500); p.kill(); rmSync(home, { recursive: true, force: true }); });
   return { home, p, messages, request: async (method, params) => (await p.request(method, params, { timeout: 5000 })).result };
 }
 
-test('the entry takes additionalDirectories out of the capabilities agy declares and out of session requests', async t => {
+const METHODS = ['session/new', 'session/load', 'session/resume'];
+const sessionParams = method => ({ cwd: '/work', mcpServers: [], ...(method === 'session/new' ? {} : { sessionId: 's' }) });
+const text = value => ({ type: 'text', text: value });
+
+test('the entry passes additionalDirectories on in the capabilities agy declares and in session requests', async t => {
   const { request } = start(t);
   const { agentCapabilities } = await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
-  assert.deepEqual(agentCapabilities, { loadSession: true, sessionCapabilities: { list: {}, delete: {} }, session_capabilities: { list: {}, delete: {} }, _meta: { coda: { probe: {}, waits: {} } } });
-  const params = { cwd: '/work', mcpServers: [], additionalDirectories: ['/b-extra', '/c-extra'] };
-  const { additionalDirectories, ...rest } = params;
-  assert.deepEqual((await request('session/new', params)).received, rest);
-  assert.deepEqual((await request('session/load', { ...params, sessionId: 's' })).received, { ...rest, sessionId: 's' });
-  assert.deepEqual((await request('session/resume', { ...params, sessionId: 's' })).received, { ...rest, sessionId: 's' });
+  assert.deepEqual(agentCapabilities, { loadSession: true, sessionCapabilities: { list: {}, additionalDirectories: {}, delete: {} }, session_capabilities: { list: {}, additionalDirectories: {}, delete: {} }, _meta: { coda: { probe: {}, waits: {} } } });
+  const additionalDirectories = ['/b-extra', '/c-extra'];
+  for (const method of METHODS) {
+    const params = { ...sessionParams(method), additionalDirectories };
+    assert.deepEqual((await request(method, params)).received, params, method);
+  }
   assert.deepEqual((await request('session/prompt', { sessionId: 's', additionalDirectories })).received, { sessionId: 's', additionalDirectories }, 'other requests are not touched');
+});
+
+test('the entry declares systemPrompt only when agy declares _meta.antigravity.systemPrompt.append', async t => {
+  const declares = async env => {
+    const { agentCapabilities } = await start(t, env).request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+    return agentCapabilities;
+  };
+  const withIt = await declares({ FAKE_AGY_SYSTEM_PROMPT: 'true' });
+  assert.deepEqual(withIt.sessionCapabilities.systemPrompt, {});
+  assert.deepEqual(withIt.session_capabilities.systemPrompt, {});
+  assert.deepEqual(withIt._meta, { antigravity: { systemPrompt: { append: true } }, coda: { probe: {}, waits: {} } });
+  for (const capabilities of [await declares({}), await declares({ FAKE_AGY_SYSTEM_PROMPT: 'false' })]) {
+    assert.equal('systemPrompt' in capabilities.sessionCapabilities, false);
+    assert.equal('systemPrompt' in capabilities.session_capabilities, false);
+  }
+});
+
+test('systemPrompt of a session request becomes _meta.antigravity.systemPrompt.append, beside what is already there', async t => {
+  const { request } = start(t);
+  await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+  const systemPrompt = { mode: 'append', content: [text('第一段'), text('第二段')] };
+  for (const method of METHODS) {
+    const base = sessionParams(method);
+    assert.deepEqual((await request(method, { ...base, systemPrompt })).received, { ...base, _meta: { antigravity: { systemPrompt: { append: '第一段\n\n第二段' } } } }, method);
+    const own = { coda: { x: 1 }, antigravity: { other: 2, systemPrompt: { keep: 3, append: 'old' } } };
+    assert.deepEqual((await request(method, { ...base, systemPrompt, _meta: own })).received,
+      { ...base, _meta: { coda: { x: 1 }, antigravity: { other: 2, systemPrompt: { keep: 3, append: '第一段\n\n第二段' } } } }, method);
+    for (const _meta of ['x', [1], { antigravity: 'x' }, { antigravity: { systemPrompt: [] } }]) {
+      const { received } = await request(method, { ...base, systemPrompt, _meta });
+      assert.equal(received.systemPrompt, undefined);
+      assert.equal(received._meta.antigravity.systemPrompt.append, '第一段\n\n第二段', JSON.stringify(_meta));
+    }
+  }
+});
+
+test('empty instructions inject nothing, and a null or missing systemPrompt is dropped', async t => {
+  const { request } = start(t);
+  await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+  for (const method of METHODS) {
+    const base = sessionParams(method);
+    for (const systemPrompt of [{ mode: 'append', content: [] }, { mode: 'append', content: [text('')] }, null]) assert.deepEqual((await request(method, { ...base, systemPrompt })).received, base, method);
+    const _meta = { antigravity: { other: 1 } };
+    assert.deepEqual((await request(method, { ...base, _meta, systemPrompt: { mode: 'append', content: [] } })).received, { ...base, _meta });
+    assert.deepEqual((await request(method, base)).received, base);
+  }
+});
+
+test('systemPrompt that is not text appended is refused with -32602 and never reaches agy', async t => {
+  const { p, request } = start(t);
+  await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+  const bad = [[{ mode: 'replace', content: [text('x')] }, '会话指令只支持 append 模式'], [{ content: [text('x')] }, '会话指令只支持 append 模式'], ['x', '会话指令只支持 append 模式'], [[], '会话指令只支持 append 模式'],
+    [{ mode: 'append' }, '会话指令只接受文本块'], [{ mode: 'append', content: 'x' }, '会话指令只接受文本块'], [{ mode: 'append', content: [{ type: 'image', data: 'x' }] }, '会话指令只接受文本块'],
+    [{ mode: 'append', content: [{ type: 'text' }] }, '会话指令只接受文本块'], [{ mode: 'append', content: [text('x'), 'y'] }, '会话指令只接受文本块'], [{ mode: 'append', content: [null] }, '会话指令只接受文本块']];
+  for (const method of METHODS) for (const [systemPrompt, message] of bad) {
+    const r = await p.request(method, { ...sessionParams(method), systemPrompt }, { timeout: 5000 });
+    assert.deepEqual(r.error, { code: -32602, message }, `${method} ${JSON.stringify(systemPrompt)}`);
+    assert.equal(r.result, undefined);
+  }
+  for (const method of METHODS) p.notify(method, { ...sessionParams(method), systemPrompt: 'x' });
+  // The fake names its sessions by how many it knows: it knows none of the refused ones.
+  assert.equal((await request('session/new', { cwd: '/work', mcpServers: [] })).sessionId, 's1', 'agy opened no session for the refused requests');
 });
 
 test('the entry declares session/delete and answers it with `agy conversations clean`, never passing it to agy', async t => {

@@ -161,13 +161,28 @@ test('an entry closed right after a probe is answered still ends the clean of th
 });
 
 test('a descendant the collection\'s agy leaves holding its pipes does not hold the entry back from cleaning and ending', async t => {
-  const { probe, order, state } = machine(t);
-  const { c } = await probe('/work', { FAKE_AGY_ORPHAN: '1', FAKE_AGY_EXIT_DELAY: '50' });
-  const started = Date.now();
-  assert.equal(await c.close(), 0, c.errors);
-  assert.ok(Date.now() - started < 3000, 'the entry ended before the descendant (4 s) let go of the pipes');
-  assert.ok(order().includes('delete-done'));
-  assert.match(readFileSync(join(state, 'catalog-v1.log'), 'utf8'), /"event":"collect.cleaned","sessionId":"s1"/);
+  const { probe, order, state, home } = machine(t);
+  const latch = join(home, 'orphan.latch'), ready = `${latch}.ready`, exited = `${latch}.exited`;
+  const until = async (done, what) => {
+    for (let i = 0; i < 500; i++) { if (done()) return; await new Promise(resolve => setTimeout(resolve, 10)); }
+    throw new Error(`never ${what}`);
+  };
+  const { c } = await probe('/work', { FAKE_AGY_ORPHAN: latch, FAKE_AGY_EXIT_DELAY: '50' });
+  try {
+    const closed = c.close(); // agy leaves the descendant as it ends, which is when the entry's input is closed
+    await until(() => existsSync(ready), 'ready: the descendant did not start');
+    const pid = Number(readFileSync(ready, 'utf8'));
+    assert.equal(await closed, 0, c.errors);
+    assert.ok(order().includes('delete-done'));
+    assert.match(readFileSync(join(state, 'catalog-v1.log'), 'utf8'), /"event":"collect.cleaned","sessionId":"s1"/);
+    assert.ok(!existsSync(exited), 'the descendant ended before the entry did');
+    assert.doesNotThrow(() => process.kill(pid, 0), 'the descendant no longer holds the pipes');
+  } finally {
+    writeFileSync(latch, '');
+    if (existsSync(ready)) {
+      try { await until(() => existsSync(exited), 'exited'); } catch { try { process.kill(Number(readFileSync(ready, 'utf8')), 'SIGKILL'); } catch {} }
+    }
+  }
 });
 
 test('the exit code of agy is the entry\'s, though Coda\'s input closes while the entry still waits for a clean', async t => {

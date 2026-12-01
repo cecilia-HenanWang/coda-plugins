@@ -1,8 +1,8 @@
-// Starts `agy acp` and relays its ACP both ways, line for line, with two changes.
-// 1. Coda gives it no additional directories: agy 1.5.9 runs a command with no Cwd in the lexicographically first
-//    additional root, not in the session's cwd (observed, not promised upstream). The `initialize` answer loses the
-//    additionalDirectories capability (Coda only passes the directories to an agent that declares it), and a session
-//    request loses `additionalDirectories` should one come anyway.
+// Starts `agy acp` and relays its ACP both ways, line for line, with these changes.
+// 1. Session instructions: when agy declares `_meta.antigravity.systemPrompt.append` in `initialize`, the entry declares ACP's
+//    `systemPrompt` session capability, and a `session/new`, `session/load` or `session/resume` carrying `systemPrompt` has it
+//    moved into `_meta.antigravity.systemPrompt.append` (instructions.mjs); one that is not text appended to agy's own is refused
+//    with -32602 and never reaches agy. Everything else of the requests, additionalDirectories included, is passed on as it is.
 // 2. A virtual mode `full` ("allow everything"). agy has no such mode and cannot change its permission policy once it
 //    runs, so a session in `full` runs in agy's `default` and the entry answers each of its permission requests itself
 //    with the allow_once option. Switching in and out is rewritten on the way: Coda sees `full` as an ordinary mode.
@@ -30,6 +30,7 @@ import { retryNotice } from './retry.mjs';
 import { Background } from './background.mjs';
 import { failedError } from './failure.mjs';
 import { deleteSession } from './delete.mjs';
+import { translateInstructions } from './instructions.mjs';
 
 const binary = agyBinary() ?? 'agy';
 const agy = spawn(binary, ['acp'], { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -130,7 +131,13 @@ relay(process.stdin, agy.stdin, message => {
   }
   if (method === 'initialize' && 'id' in message) { initializing.add(id); waits = !!params?.clientCapabilities?._meta?.coda?.waits; }
   if (method === 'session/close' && typeof params?.sessionId === 'string') background.closeSession(params.sessionId);
-  if (['session/new', 'session/load', 'session/resume'].includes(method)) { delete params?.additionalDirectories; sessionRequests.add(id); }
+  if (['session/new', 'session/load', 'session/resume'].includes(method)) {
+    try { translateInstructions(params); } catch (error) {
+      if ('id' in message) answer(id, { error: { code: -32602, message: error.message } });
+      return false;
+    }
+    sessionRequests.add(id);
+  }
   if (method === 'session/set_mode' && typeof params?.sessionId === 'string') {
     switchMode(message, params.modeId);
     if (params.modeId === 'full') params.modeId = 'default';
@@ -157,9 +164,9 @@ relay(agy.stdout, process.stdout, message => {
     }
     if (initializing.delete(id) && message.result?.agentCapabilities) {
       const capabilities = message.result.agentCapabilities;
+      const instructed = capabilities._meta?.antigravity?.systemPrompt?.append === true;
       for (const key of ['sessionCapabilities', 'session_capabilities']) {
-        delete capabilities[key]?.additionalDirectories;
-        if (key === 'sessionCapabilities' || capabilities[key]) capabilities[key] = { ...capabilities[key], delete: {} };
+        if (key === 'sessionCapabilities' || capabilities[key]) capabilities[key] = { ...capabilities[key], delete: {}, ...(instructed && { systemPrompt: {} }) };
       }
       capabilities._meta = { ...capabilities._meta, coda: { ...capabilities._meta?.coda, probe: {}, waits: {} } };
     }
