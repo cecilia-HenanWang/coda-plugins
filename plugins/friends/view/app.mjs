@@ -35,7 +35,7 @@ const PROBE_WAIT_MS = 45_000;
 const members = listMembers(coda).map(m => ({ ...m, entry: null, author: null, friends: [], loaded: false, fn: { names: new Map(), done: new Set(), busy: new Set(), errors: new Map(), readErrors: new Map(), blocks: new Map(), noCreds: false } }));
 const multi = members.length > 1;
 let firstRead = false, loadError = null;   // firstRead：第一次读完（成功或失败）才画，之后记录变了才重画
-const state = { busy: new Set(), notice: new Map(), heroNotice: new Map(), detail: null, removing: null, menu: null };
+const state = { busy: new Set(), notice: new Map(), heroNotice: new Map(), groupNotice: new Map(), detail: null, removing: null, menu: null };
 let netBusy = false, netView = null; // 同一页同一时间只有一个好友节点操作在途；netView 是开着的抽屉里读到的内容
 const via = m => ({ machine: m.id });
 const rowKey = (m, node) => `${m.id}\u0000${node}`;
@@ -165,7 +165,8 @@ function drawHero(id, sections, titles) {
   const single = !multi && sections[0];
   return h('section', { class: 'hero' },
     h('div', { class: 'banner' }, h('div', { class: 'banner-acts' },
-      single ? h('button', { class: 'pill strong', type: 'button', onclick: () => openInvite(single.member) }, '添加好友') : null)),
+      single ? [h('button', { class: 'pill', type: 'button', onclick: () => openGroups(single.member) }, '群聊'),
+        h('button', { class: 'pill strong', type: 'button', onclick: () => openInvite(single.member) }, '添加好友')] : null)),
     h('div', { class: 'hero-body' },
       h('div', { class: 'hero-id' },
         h('span', { class: 'av-ring' }, avatar(resolveAvatar({ author, name }), 'lg')),
@@ -176,7 +177,14 @@ function drawHero(id, sections, titles) {
       loadError ? h('p', { class: 'error selectable' }, loadError) : null,
       single?.offline ? h('p', { class: 'hint' }, OFFLINE_HINT) : null,
       notice ? h('p', { class: notice.kind }, notice.text) : null,
+      single && state.groupNotice.has(single.member.id) ? h('p', { class: 'error' }, state.groupNotice.get(single.member.id)) : null,
       single ? statusTiles(single.member, single.rows) : null));
+}
+// 群管理页由好友对话插件提供，在这台电脑上打开；没装或打不开时在这台电脑的身份卡 / 分节里写出原因。
+async function openGroups(m) {
+  try { await coda.open({ plugin: 'friend-chat', view: 'groups' }, via(m)); state.groupNotice.delete(m.id); }
+  catch (e) { state.groupNotice.set(m.id, `打不开群聊页（需要安装好友对话插件）：${e?.message ?? e}`); }
+  draw();
 }
 async function copyKey(author) {
   try { await coda.copy(author); state.heroNotice.set(author, { kind: 'ok', text: '公钥已复制' }); } catch (e) { state.heroNotice.set(author, { kind: 'error', text: `复制失败：${e.message}` }); }
@@ -1074,7 +1082,8 @@ function drawSection({ member: m, title, offline, rows }) {
       canNet() ? [h('span', { class: 'spacer' }), h('button', { class: 'kebab', type: 'button', title: '网络节点', 'aria-label': '网络节点', disabled: netBusy, onclick: () => openNet(m) }, netIcon())] : null),
     multi && offline ? h('p', { class: 'hint' }, OFFLINE_HINT) : null,
     multi && attention ? statusTiles(m, rows) : null,
-    multi ? h('div', { class: 'line' }, h('button', { class: 'pill strong', type: 'button', onclick: () => openInvite(m) }, '添加好友')) : null,
+    multi && state.groupNotice.has(m.id) ? h('p', { class: 'error' }, state.groupNotice.get(m.id)) : null,
+    multi ? h('div', { class: 'line' }, h('button', { class: 'pill', type: 'button', onclick: () => openGroups(m) }, '群聊'), h('button', { class: 'pill strong', type: 'button', onclick: () => openInvite(m) }, '添加好友')) : null,
     rows.length ? h('ul', { class: 'friends' }, rows.map(row => friendTile(m, row))) : multi ? null : h('p', { class: 'empty' }, '还没有好友。点上方「添加好友」，粘贴对方发来的邀请即可。'),
     removalBlock(m));
 }

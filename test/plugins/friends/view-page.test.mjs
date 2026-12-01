@@ -18,13 +18,14 @@ const accord = (status, owner = 'a') => ({ type: 'MODIFIED', entry: { owner, spe
 // 页面不查询 Accord 记录；给模块的消息只有「共享」一节的。
 // 「共享」一节读写持有方的消息默认都答空；`share` 按消息类型换成自己的答复（返回值就是 value，抛错是明确的拒绝，永不返回是没有回应）。
 const SHARE = { 'grants.list': () => ({ grants: [] }), 'proxies.list': () => [], 'ledger.list': () => [], 'grants.targets': () => [] };
-function strictCoda(page, { silent, sendFail, watch, call, machines = [A], records = machines.filter(m => !m.unreachable).map(m => m.id), offline = [], share = {}, inviteFriend, copy, paste, scanCode, args, friendNodes, removeFriendNode } = {}) {
-  const log = { sent: [], calls: [], watches: [], lists: [], copied: [], queries: [], toolbars: [], states: [], invites: [], nodes: [], handlers: [], scans: 0 };
+function strictCoda(page, { silent, sendFail, watch, call, machines = [A], records = machines.filter(m => !m.unreachable).map(m => m.id), offline = [], share = {}, openView, inviteFriend, copy, paste, scanCode, args, friendNodes, removeFriendNode } = {}) {
+  const log = { opens: [], sent: [], calls: [], watches: [], lists: [], copied: [], queries: [], toolbars: [], states: [], invites: [], nodes: [], handlers: [], scans: 0 };
   const coda = {
     machine: A, machines, args, getState: () => ({}), setState(state) { log.states.push(state); }, on(type, fn) { log.handlers.push([type, fn]); },
     copy: async text => { if (copy) await copy(text); log.copied.push(text); },
     ...(friendNodes ? { friendNodes: async options => { log.nodes.push(['friendNodes', options]); return friendNodes(options); } } : {}),
     ...(removeFriendNode ? { removeFriendNode: async options => { log.nodes.push(['removeFriendNode', options]); return removeFriendNode(options); } } : {}),
+    ...(openView ? { open: async (target, options) => { log.opens.push([target, options]); return openView(target, options); } } : {}),
     ...(paste ? { paste: async () => paste() } : {}),
     ...(scanCode ? { scanCode: async () => { log.scans++; return scanCode(); } } : {}),
     ...(inviteFriend ? { inviteFriend: async options => { log.invites.push(options); return inviteFriend(options); } } : {}),
@@ -668,8 +669,8 @@ test('the friends are split by machine, titled with the machine name; the same f
   const [a, b, c] = page.all(n => n.tag === 'section' && !cls(n).startsWith('hero'));
   assert.deepEqual([a, b, c].map(section => page.all(n => n.tag === 'button' && cls(n).startsWith('f-tile'), section).length), [1, 2, 0]);
   assert.equal(addButtons(page).length, 3, 'every machine, even one without friends, has its own add-friend');
-  assert.ok(!c.textContent.includes('还没有好友') && !c.textContent.includes('位已互认'), 'a machine with no friends has only its add-friend');
-  assert.deepEqual(page.all(n => n.tag === 'button', c).map(n => n.textContent), ['添加好友']);
+  assert.ok(!c.textContent.includes('还没有好友') && !c.textContent.includes('位已互认'), 'a machine with no friends has only its group-chat entry and add-friend');
+  assert.deepEqual(page.all(n => n.tag === 'button', c).map(n => n.textContent), ['群聊', '添加好友']);
   assert.ok(!a.textContent.includes('位已互认'), 'and nothing needs attention on A, so no status strip');
   assert.ok(b.textContent.includes('1 位已互认') && b.textContent.includes('1 待互认'), 'B has a pending friend, so its own strip shows');
 });
@@ -2543,4 +2544,47 @@ test('the wording about what a restricted command can reach is not absolute, and
   const warn = warnOf(page, picker).textContent;
   assert.ok(warn.includes('不重叠') && warn.includes('包含') && warn.includes('~/.ssh'), warn);
   assert.ok(!warn.includes('子目录') && !warn.includes('里面具体'), 'no advice to pick a directory inside a protected location');
+});
+
+const groupButtons = page => page.all(n => n.tag === 'button' && n.textContent === '群聊');
+
+test('the group-chat entry on the hero opens the friend-chat groups view on the machine, without touching Accord', async t => {
+  const { page, log } = await open(t, { machines: [A], openView: () => {} });
+  feed(log, 'a', {});
+  await flush();
+  assert.equal(groupButtons(page).length, 1);
+  groupButtons(page)[0].fire('click');
+  await flush();
+  assert.deepEqual(log.opens, [[{ plugin: 'friend-chat', view: 'groups' }, { machine: 'a' }]]);
+  assert.deepEqual([log.calls, log.sent], [[], []]);
+  assert.ok(!page.text().includes('打不开群聊页'));
+});
+
+test('with several machines each section opens the groups view on its own machine', async t => {
+  const { page, log } = await open(t, { machines: [A, B], openView: () => {} });
+  feed(log, 'a', {});
+  feed(log, 'b', {});
+  await flush();
+  assert.equal(groupButtons(page).length, 2);
+  groupButtons(page)[1].fire('click');
+  await flush();
+  groupButtons(page)[0].fire('click');
+  await flush();
+  assert.deepEqual(log.opens, [[{ plugin: 'friend-chat', view: 'groups' }, { machine: 'b' }], [{ plugin: 'friend-chat', view: 'groups' }, { machine: 'a' }]]);
+});
+
+test('when the groups view cannot be opened (friend-chat not installed, no open API) the page says so instead of throwing', async t => {
+  const { page, log } = await open(t, { machines: [A, B], openView: () => { throw new Error('没有安装插件 friend-chat'); } });
+  feed(log, 'a', {});
+  feed(log, 'b', {});
+  await flush();
+  groupButtons(page)[1].fire('click');
+  await flush();
+  assert.ok(page.text().includes('打不开群聊页（需要安装好友对话插件）：没有安装插件 friend-chat'));
+  const bare = await open(t, { machines: [A] });
+  feed(bare.log, 'a', {});
+  await flush();
+  groupButtons(bare.page)[0].fire('click');
+  await flush();
+  assert.ok(bare.page.text().includes('打不开群聊页'));
 });

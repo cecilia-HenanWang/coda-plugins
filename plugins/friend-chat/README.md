@@ -71,6 +71,29 @@
 - **`provideSessions` 关闭**：撤下私聊与群聊两类投影，群同步引擎与待处理邀请照常；重开后立即恢复。
 - **代发只服务私聊**：`friend-chat-list` / `friend-chat-send` 只认容器是本机个人身份、参与者恰好两人的记录，群容器（`…:groups`）、`grp:` key 与没有容器的记录一律不列、不可选，两人群也不例外。
 
+## 群管理页（`view/`，视图 `groups`）
+
+目录聚合视图（清单 `directoryViews`），在「好友」页点「群聊」打开，会带上目标机器；页面顶部可切到空间里别的机器，读写都发给那台机器上的好友对话模块。外来文字（群名、成员名、公钥、错误信息）一律用 DOM API 渲染，不拼 HTML；手机窄屏优先，不依赖外部 CDN。
+
+- **状态栏**：当前机器、「刷新」与个人证书状态（与私聊同一口径：个人根签名且证书 `active`）。证书未生效或已过期时提示「暂不可新建/邀请/改名/退群，同步搬运与查看历史不受影响」，并停用这些按钮；拉黑、拒绝邀请、查看历史照常可用。没绑个人身份时提示去创建。
+- **待处理的群邀请**：群名、邀请人，提示「接受加入后可见邻居保留的历史消息」，「同意加入（签 join）」与「拒绝」。
+- **我的群聊**：新建群聊；点开一个群看成员（标「我」「直连可达 / 待同步名片 / 非直连」「已拉黑」、机器尾号、成员公布的群内邻居，非自己成员可拉黑）、改名、从直连未拉黑好友里邀请入群、退出群聊（二次确认：退群不解散群、不影响已拉入的人、重入需重新被邀请）。已退群但有历史的群标「已退群（只读历史）」，没有写入口。
+- **拉黑名单**：列出本机 Accord 原始 `status.blocked` 里的全部公钥（含不是好友的），可「解除拉黑」，也可输入 `ed25519:…` 按公钥拉黑。拉黑拦截该公钥的全部好友入口、隐藏其发言并不再转发，不代替移除好友。这份名单只在本插件读写，不进 `friends/machine@1`。
+
+后端动作在 `lib/group-view-bridge.mjs`，同时登记为 `coda.self.handle` 与 `groups` 视图的页面消息（`{ type, rid, … }` → `{ type: 'reply', rid, ok, value | error, effects, code }`）：
+
+| 动作 | 入参 | 说明 |
+| --- | --- | --- |
+| `groupSnapshot` | 无 | `{ root, machine, certActive, certUntil?, provideSessions, groups, pendingInvites, friends, blocked }`；`groups` 含在籍的群与有历史的已退群（成员带展示名、`self`、`link`（按（公钥，机器）对的直连状态：`ready` 直连可达（名片已发现或同步已建立）、`pending` 有直连通道、名片还在查、`no_card` 有直连通道但对方的群同步名片读不到、`none` 非直连；同一个人换了机器不算直连；自己为 `null`）、`blocked`、机器公钥，`neighbors` 为成员公布的邻居）；`friends` 是此刻可邀请的直连未拉黑好友（带 `channel`、`scope`）；`blocked` 取自 `status.blocked`（`{ author, since, name }`） |
+| `groupCreate` | `{ title }` | 建群，回 `{ group }` |
+| `groupInvite` | `{ group, author, machine, channel, scope }` | 须与本机 Accord 此刻的某个直连未拉黑好友通道完全一致，否则 `invalid_input`；签 `admit` 并落盘登记后立即回 `{ admitHash }`，投递在后台进行、送不到自动补投（页面不会因对端网络卡住而超时） |
+| `groupAcceptInvite` / `groupDeclineInvite` | `{ group }` | 同意（签 `join`）/ 拒绝待处理邀请 |
+| `groupRename` | `{ group, title }` | 签 `profile` 改群名 |
+| `groupLeave` | `{ group }` | 退群（签 `leave`） |
+| `groupBlock` / `groupUnblock` | `{ author }` | 全局拉黑 / 解除一把 `ed25519:…` 公钥；不能拉黑自己的个人根或机器钥匙 |
+
+页面每次读快照都领递增代次，旧的读取晚到会被丢弃，10 秒自动轮询遇到还没回来的读取就跳过（写后刷新与切换机器仍作废旧读取）；写操作等不到回复时写明「请求已发出但响应超时，结果待确认，请刷新核对」，并立即重读核对。入参不合法一律 `invalid_input`（`effects: none`）；签发类动作在个人证书过期时由宿主回 `invalid_state`。
+
 ## 会话状态与 `unreachable`
 
 | 情形 | 有本地消息 | 没有本地消息 |

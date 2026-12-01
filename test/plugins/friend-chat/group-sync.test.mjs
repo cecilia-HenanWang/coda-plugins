@@ -88,8 +88,8 @@ test('未签 join 严禁生效：C 收到 B 的邀请后只有待处理邀请，
   const { net, a, b, c, d } = await chain(t);
   const { group } = await a.engine.createGroup({ title: '小组' });
   await invite(a, b, group);
-  const { admitHash, delivered } = await b.engine.inviteFriend(group, b.friend(c));
-  assert.equal(delivered, true);
+  const { admitHash } = await b.engine.inviteFriend(group, b.friend(c));
+  await until(async () => (await c.engine.listPendingInvites()).length === 1, 'C 收到邀请');
   const pending = await c.engine.listPendingInvites();
   assert.deepEqual(pending.map(one => [one.group, one.admitHash, one.title, one.from.author]), [[group, admitHash, '小组', b.root]]);
   await a.engine.sendText(group, '还没进来');
@@ -346,7 +346,7 @@ test('名片晚到：好友还没公布同步名片时投不出邀请，名片�
   const net = groupNetwork(t), a = await net.node('A'), b = await net.node('B', { holdCard: true });
   net.befriend(a, b);
   const { group } = await a.engine.createGroup({ title: '小组' });
-  assert.equal((await a.engine.inviteFriend(group, a.friend(b))).delivered, false);
+  assert.match((await a.engine.inviteFriend(group, a.friend(b))).admitHash, /^[0-9a-f]{64}$/, '签发落盘后立即返回，不等投递');
   assert.ok(!net.log.some(one => one.to === 'B'), '没有名片就不拨');
   b.holdCard = false;
   net.touch(b);
@@ -359,7 +359,7 @@ test('名片首次发不出去：不等 Accord 变化，退避重试自动发出
   const net = groupNetwork(t), a = await net.node('A'), b = await net.node('B', { holdCard: true });
   net.befriend(a, b);
   const { group } = await a.engine.createGroup({ title: '小组' });
-  assert.equal((await a.engine.inviteFriend(group, a.friend(b))).delivered, false);
+  assert.match((await a.engine.inviteFriend(group, a.friend(b))).admitHash, /^[0-9a-f]{64}$/, '签发落盘后立即返回，不等投递');
   const failed = b.publishes.length;
   assert.ok(failed >= 1 && !net.cards.has('B'), '名片还没发出去');
   // 恢复后不碰 Accord，只推进时钟：B 的重试定时器到点把名片发出去，A 随即补投邀请。

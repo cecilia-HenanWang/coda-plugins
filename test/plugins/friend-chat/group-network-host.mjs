@@ -184,6 +184,8 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
       async query(ref, operation, input) {
         assert.deepEqual(ref, { kind: ACCORD, id: 'local' });
         if (operation === 'records' && input.kind === EVENT_KIND && node.queryFault) throw node.queryFault;
+        // `holdQuery`：名片查询卡在这个 promise 上，`held` 数已经卡住的查询。
+        if (operation === 'records' && input.kind === ENDPOINT_KIND && node.holdQuery) { node.held = (node.held ?? 0) + 1; await node.holdQuery; }
         if (operation === 'records') return records(node, input);
         assert.equal(operation, 'verify');
         return verify(node, structuredClone(input));
@@ -197,6 +199,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
       },
       openStream: (...args) => openStream(node, ...args),
     };
+    node.coda = coda;
     node.start = async () => {
       const timing = { now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer };
       node.engine = await startGroupEngine(coda, timing);

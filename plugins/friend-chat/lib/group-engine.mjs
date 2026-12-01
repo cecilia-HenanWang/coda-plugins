@@ -77,7 +77,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   const accord = accordClient(coda), stateDir = coda.plugin.state;
   const known = new Set(), links = new Map(), subscribers = new Set(), listeners = new Set(), locks = new Map();
   // 本机签出、还没交到受邀人手里的 admit：哈希 → { group, invitee, machine, seq }；unsigned：签不出邻居快照时记下那份名单，Accord 变了再试。
-  const undelivered = new Map(), delivering = new Set(), unsigned = new Map();
+  const undelivered = new Map(), delivering = new Set(), unsigned = new Map(), background = new Set();
   // endpoints：好友机器钥匙 → 它的同步记录 ID（读名片得来，Accord 变了清空）；inflight：不挂在常规同步上的出站 POST。
   const endpoints = new Map(), inflight = new Set();
   let view = accordView(null), root = null, store = null, stopped = false, adopting = Promise.resolve(), reconciling = null, again = false, inviteTimer = null;
@@ -216,8 +216,20 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     }
     return endpoints.get(peer.machine);
   }
-  async function dial(peer, name, { search, body, signal } = {}) {
-    const id = await endpointOf(peer);
+  // 等 promise，但 signal 一响就先拒绝：名片查询等不可中止的等待不拖住停止、退群、拉黑。
+  function abortable(promise, signal) {
+    return new Promise((resolve, reject) => {
+      if (signal.aborted) { reject(signal.reason); return; }
+      const onAbort = () => reject(signal.reason);
+      signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+    });
+  }
+  // 准备、查名片、开流三步都受 signal 与停止约束：停止后不再开新流。
+  async function dial(peer, name, { search, body, signal }) {
+    if (stopped) throw new Error('群引擎已停止');
+    const id = await abortable(endpointOf(peer), signal);
+    if (stopped || signal.aborted) throw signal.reason ?? new Error('群引擎已停止');
     if (!id) throw Object.assign(new Error('好友还没有公布群同步名片'), { code: NO_ENDPOINT });
     const suffix = `/${[peer.channel, peer.scope, GROUP_SYNC, id].map(encodeURIComponent).join('/')}/streams/${name}`;
     return coda.openStream(ACCORD, 'friend', { suffix, ...(search ? { search } : {}), ...(signal ? { signal } : {}),
@@ -250,7 +262,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     if (stopped) return;
     if (old && old.peer.machine === peer.machine && old.peer.channel === peer.channel && old.peer.scope === peer.scope) return;
     old?.end();
-    const link = { key, group, peer, ctrl: new AbortController(), timer: null, attempts: 0, wake: null, missing: false };
+    const link = { key, group, peer, ctrl: new AbortController(), timer: null, attempts: 0, wake: null, missing: false, synced: false };
     // 退避中立即重试（名片刚到）；end 再加上中止。
     link.retry = () => {
       if (link.timer !== null) clearTimer(link.timer);
@@ -270,10 +282,11 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     while (!signal.aborted) {
       try {
         await pull(link);
+        link.synced = true;
         link.attempts = 0;
         await follow(link);
         link.missing = false;
-      } catch (e) { link.missing = e?.code === NO_ENDPOINT; }
+      } catch (e) { link.synced = false; link.missing = e?.code === NO_ENDPOINT; }
       if (signal.aborted) break;
       const delay = Math.min(RETRY_FIRST * 2 ** link.attempts++, RETRY_MAX);
       await new Promise(resolve => { link.wake = resolve; link.timer = setTimer(() => { link.timer = null; resolve(); }, delay); });
@@ -310,6 +323,8 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     }
   }
 
+  // 后台投递登记在 background：stop() 等它们收尾（它们受停止信号约束，不会被名片查询拖住）。
+  const track = task => { background.add(task); task.finally(() => background.delete(task)); };
   // 把 admit 与它的资格链交给受邀人；送不到就留着，Accord 变化或 60 秒后再试。
   async function deliver(hash, one, peer) {
     if (delivering.has(hash)) return false;
@@ -349,7 +364,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
         if (one.group !== group) continue;
         if (info.members.some(member => member.author === one.invitee)) { undelivered.delete(hash); continue; }
         const peer = reach.find(each => each.author === one.invitee && each.machine === one.machine);
-        if (peer) deliver(hash, one, peer);
+        if (peer) track(deliver(hash, one, peer));
       }
     }
     for (const [key, link] of links) if (!wanted.has(key)) link.end();
@@ -529,6 +544,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     await adopting;
     await reconciling;
     closeAll();
+    await Promise.allSettled([...background]);
     for (const timer of [inviteTimer, announceTimer]) if (timer !== null) clearTimer(timer);
     inviteTimer = announceTimer = null;
   }
@@ -557,7 +573,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       return { group };
     },
 
-    /** 邀请直连好友 `{ author, machine, channel, scope }`：签 admit、落盘，经 POST invite 投给它；送不到留着，之后补投。 */
+    /** 邀请直连好友 `{ author, machine, channel, scope }`：签 admit、落盘、登记待投递后立即返回；经 POST invite 投给它在后台进行，送不到留着，之后补投。 */
     async inviteFriend(group, friend) {
       const one = await lock(group, async () => {
         const info = await requireStore().info(group);
@@ -570,7 +586,8 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
         undelivered.set(hash, entry);
         return { hash, entry };
       });
-      return { admitHash: one.hash, delivered: await deliver(one.hash, one.entry, friend) };
+      track(deliver(one.hash, one.entry, friend));
+      return { admitHash: one.hash };
     },
 
     /** 同意待处理邀请：资格链入账、本人签 join、签初始邻居快照、推给邀请人，再与同群直连好友同步补齐历史。 */
@@ -646,6 +663,12 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       return groups;
     },
     getGroup,
+    /** 本机对群成员 `{ author, machine }` 的直连状态（按个人公钥与机器钥匙一起对）：`none` 没有这条直连好友通道（含同一个人换了机器）；`ready` 有通道且对方的群同步名片已发现或同步已建立；`no_card` 有通道但名片读不到；`pending` 有通道、名片还在查。 */
+    reachability(group, { author, machine }) {
+      if (!carriers(view).some(peer => peer.author === author && peer.machine === machine)) return 'none';
+      const link = links.get(`${group}\n${author}`);
+      return endpoints.has(machine) || link?.synced ? 'ready' : link?.missing ? 'no_card' : 'pending';
+    },
     /** 会话 head：本机已发布的最大消息游标，没有为 null；只增不减，拉黑不让它退。 */
     head: group => requireStore().head(group),
     /** 引擎此刻认的个人身份根；没绑为 null。 */

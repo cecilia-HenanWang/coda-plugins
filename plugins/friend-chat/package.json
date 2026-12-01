@@ -37,6 +37,21 @@
       "friend-chat-list",
       "friend-chat-send"
     ],
+    "directoryViews": [
+      "groups"
+    ],
+    "views": [
+      {
+        "id": "groups",
+        "title": "群聊",
+        "entry": "view/index.html",
+        "in": [
+          "page"
+        ],
+        "icon": "person.3.fill",
+        "frame": "document"
+      }
+    ],
     "instructions": "代发好友纯文本私信：先 workflow_run friend-chat-list（query 可选）找目标，同名、多条或无匹配先问用户；再 friend-chat-send，给 record 与 text，默认弹确认卡。result 为 unknown 时先请用户核对对话，勿盲目重发。",
     "configuration": {
       "title": "好友对话",
@@ -140,6 +155,7 @@
   "files": [
     "main.mjs",
     "lib",
+    "view",
     ".coda",
     "scripts"
   ],
