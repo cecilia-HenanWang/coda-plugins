@@ -1,9 +1,10 @@
 // The catalog of Antigravity's models, modes and options that answers Coda's configuration probes (the protocol's
-// 「配置探测」) without a native session: agy 1.5.9 cannot delete one, and each probe used to leave an empty conversation.
+// 「配置探测」) without a native session: each probe used to leave an empty conversation (agy's ACP cannot delete one).
 // It is kept in the plugin's state directory, `catalog-v1.json`, and collected when there is none or it is out of date:
 // one `agy acp` of its own, initialize, session/new in a neutral directory of the state's, then each base model through
-// set_config_option, and the process closed. No prompt, no delete, nothing global set. That collection does leave one
-// empty conversation; its ID goes to the log, `catalog-v1.log`.
+// set_config_option, and the process closed. No prompt, nothing global set. That collection leaves one empty conversation; once
+// that agy has ended it is removed with `agy conversations clean` (delete.mjs) in the background, without holding the catalog or
+// its lock back, and its ID and the outcome go to the log, `catalog-v1.log`. A clean that fails is only logged.
 //
 // Out of date: another format, another agy (path or version), another stat of ~/.gemini/antigravity-cli/settings.json, or
 // marked by a real session whose options did not match. There is no age past which it is collected again: models the
@@ -34,11 +35,14 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { versionOf } from '../scripts/agy.mjs';
+import { deleteSession } from './delete.mjs';
 
 export const FORMAT = 1;
 // `collect` stays inside the 60 seconds Coda gives a probe; `wait` is how long an entry waits for another's collection;
-// `check` is how often `agy models` is asked, and `models` how long it is given.
-export const LIMITS = { check: 3600_000, models: 8_000, collect: 40_000, wait: 45_000, cooldown: 5 * 60_000, poll: 200, version: 10_000 };
+// `check` is how often `agy models` is asked, and `models` how long it is given; `stop` is how long the collection's agy is
+// waited for to end before its conversation is cleaned, and `clean` how long the removal is given (it runs after the collection, in the
+// background).
+export const LIMITS = { check: 3600_000, models: 8_000, collect: 40_000, wait: 45_000, cooldown: 5 * 60_000, poll: 200, version: 10_000, stop: 1_500, clean: 5_000 };
 const SIGNED_OUT = -32000;
 
 export class CatalogError extends Error {
@@ -95,6 +99,8 @@ export function createCatalog({ state, binary, home = homedir(), now = Date.now,
     stale: file('catalog-v1.stale.json'), check: file('catalog-v1.check.json'), log: file('catalog-v1.log'), cwd: file('catalog-cwd') };
   const lockFile = n => file(`catalog-v1.lock.${n}`);
   let child = null, holding = 0, aborted = false;
+  const cleaning = new Set(); // the cleans of collections' conversations that have not ended
+  const collecting = new Set(); // the collections that have not ended: each ends only after it has put its clean (if any) in `cleaning`
 
   const readJson = async path => { try { return JSON.parse(await fs.readFile(path, 'utf8')); } catch { return null; } };
   const log = async event => {
@@ -164,9 +170,20 @@ export function createCatalog({ state, binary, home = homedir(), now = Date.now,
   const unlock = async () => { if (holding) { const n = holding; holding = 0; await fs.writeFile(`${lockFile(n)}.free`, ''); } };
 
   // One collection, through an agy of its own: the catalog, or a CatalogError.
-  async function collect(print) {
+  function collect(print) {
+    const run = collectOnce(print);
+    const ended = () => collecting.delete(run);
+    collecting.add(run);
+    run.then(ended, ended);
+    return run;
+  }
+  async function collectOnce(print) {
     await fs.mkdir(paths.cwd, { recursive: true });
-    const proc = child = spawn(binary, ['acp'], { cwd: paths.cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+    const proc = spawn(binary, ['acp'], { cwd: paths.cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+    // `terminated`: the collection's agy is being ended, by its `finally` or by `abort` (which kills `child`).
+    let terminate;
+    const terminated = new Promise(resolve => { terminate = resolve; });
+    child = { kill: signal => { terminate(); proc.kill(signal); } };
     const pending = new Map();
     let next = 0, rest = '', said = '', timer;
     const send = message => { if (proc.stdin.writable) proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`); };
@@ -192,11 +209,34 @@ export function createCatalog({ state, binary, home = homedir(), now = Date.now,
       pending.set(id, m => m.error ? reject(new CatalogError(`${method}：${m.error.message}`, m.error.code === SIGNED_OUT ? SIGNED_OUT : undefined)) : resolve(m.result));
       send({ id, method, params });
     })]);
+    // The conversation is empty. Once this agy has really ended (it is not cleaned under a running one) `conversations clean`
+    // removes it, off the way of the collection and its lock, which do not wait for it; a failure is logged and nothing more.
+    // It is set up as soon as the session exists, not left to the `finally`, so that an abort at any point after it still has it
+    // cleaned: the entry waits for it (`drain`) before it ends.
+    const cleanLater = sessionId => {
+      // `exit` comes as the process itself ends; `close` waits for its pipes too, which a descendant it left may hold.
+      const task = (async () => {
+        const ended = await new Promise(resolve => {
+          if (proc.exitCode !== null || proc.signalCode !== null) return resolve(true);
+          let timer;
+          const end = () => { clearTimeout(timer); resolve(true); };
+          proc.once('exit', end); proc.once('close', end); proc.once('error', end);
+          terminated.then(() => { timer = setTimeout(() => resolve(false), limits.stop).unref(); });
+        });
+        const error = ended ? await deleteSession(binary, sessionId, limits.clean) : { message: `agy acp ${limits.stop / 1000} 秒内没有结束，不清理它的会话` };
+        await log(error ? { event: 'collect.clean_failed', sessionId, reason: error.message } : { event: 'collect.cleaned', sessionId });
+      })().finally(() => cleaning.delete(task));
+      cleaning.add(task);
+    };
+    let sessionId;
     try {
       await call('initialize', { protocolVersion: 1, clientCapabilities: {} });
       const opened = await call('session/new', { cwd: paths.cwd, mcpServers: [] });
-      await log({ event: 'collect.session', sessionId: opened?.sessionId });
-      const { sessionId, models, modes, configOptions } = opened ?? {};
+      sessionId = opened?.sessionId;
+      if (typeof sessionId === 'string' && sessionId) cleanLater(sessionId);
+      await log({ event: 'collect.session', sessionId });
+      if (aborted) throw new CatalogError('入口正在结束，不再读取模型目录');
+      const { models, modes, configOptions } = opened ?? {};
       const model = Array.isArray(configOptions) ? configOptions.find(option => option?.category === 'model' && option.type === 'select') : null;
       if (!model) throw new CatalogError('agy 的 session/new 没给 category 为 model 的配置项');
       const problem = optionsProblem(configOptions);
@@ -216,6 +256,7 @@ export function createCatalog({ state, binary, home = homedir(), now = Date.now,
     } finally {
       clearTimeout(timer);
       child = null;
+      terminate();
       proc.stdin.end(); proc.kill();
       setTimeout(() => proc.kill('SIGKILL'), 800).unref();
     }
@@ -300,6 +341,14 @@ export function createCatalog({ state, binary, home = homedir(), now = Date.now,
         await fs.writeFile(paths.stale, JSON.stringify({ collectedAt: catalog.collectedAt, at: now(), reason }));
         await log({ event: 'stale', reason });
       })().catch(() => {});
+    },
+    // The collections under way (waited for a while: an abort has killed their agy, and their `finally` puts the clean in `cleaning`),
+    // then the cleans they started, each bounded (the agy of the collection is killed, `limits.clean` for the clean).
+    async drain() {
+      let timer;
+      await Promise.race([Promise.allSettled([...collecting]), new Promise(resolve => { timer = setTimeout(resolve, limits.stop + limits.poll); })]);
+      clearTimeout(timer);
+      while (cleaning.size) await Promise.allSettled([...cleaning]);
     },
     // The entry is going: its collection, if any, and its lock go with it.
     abort() {

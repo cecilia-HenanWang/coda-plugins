@@ -9,19 +9,21 @@ import { fileURLToPath } from 'node:url';
 import { AgentProcess } from '../../helpers/agent.mjs';
 import { manifest } from '../command.mjs';
 import { pluginDir } from '../plugin.mjs';
+import { session as fakeSession } from './ids.mjs';
 import { agentValueProblem } from '@coda-console/protocol/agent';
 import { CHILD, COMMAND, ROLE, TIMEOUT, UNAVAILABLE, acp, answer, apiError, canceled, finished, idle, input, record, running, SUMMARY } from './background-fixture.mjs';
 
+const S1 = fakeSession(1);
 const quote = s => `'${s.replaceAll("'", "'\\''")}'`;
 
-// A session `s1` of the fake agy, whose transcript is in the home; `waits` is whether Coda declares the capability. `turn(dir)` is what
+// The first session of the fake agy, whose transcript is in the home; `waits` is whether Coda declares the capability. `turn(dir)` is what
 // the fake agy writes when it is prompted: `{steps, files, updates}`, the files by their path from the session's `.system_generated`.
 async function session(t, waits, turn) {
   const messages = [];
   const home = mkdtempSync(join(tmpdir(), 'antigravity-background-entry-'));
   mkdirSync(join(home, '.local/bin'), { recursive: true });
   writeFileSync(join(home, '.local/bin/agy'), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fileURLToPath(new URL('./fixture.mjs', import.meta.url)))}\n`, { mode: 0o755 });
-  const dir = join(home, '.gemini/antigravity-cli/brain/s1/.system_generated');
+  const dir = join(home, `.gemini/antigravity-cli/brain/${S1}/.system_generated`);
   mkdirSync(join(dir, 'logs'), { recursive: true });
   const transcript = join(dir, 'logs/transcript.jsonl');
   writeFileSync(transcript, '');
@@ -32,7 +34,7 @@ async function session(t, waits, turn) {
   const request = async (method, params) => (await p.request(method, params, { timeout: 5000 })).result;
   await request('initialize', { protocolVersion: 1, clientCapabilities: waits ? { _meta: { coda: { waits: {} } } } : {} });
   const { sessionId } = await request('session/new', { cwd: '/work', mcpServers: [] });
-  assert.equal(sessionId, 's1');
+  assert.equal(sessionId, S1);
   const waited = async (count, within = 4000) => {
     for (const end = Date.now() + within; Date.now() < end; await new Promise(resolve => setTimeout(resolve, 20))) {
       const found = messages.filter(m => m.method === '_coda/wait');
@@ -51,9 +53,9 @@ test('a command moved into the background is told to Coda with its call, and end
   await updates([call, acp('tool_call_update', 'pending'), acp('tool_call_update', 'in_progress')]);
   append(running(342, COMMAND));
   const [wait] = await waited(1);
-  assert.deepEqual(wait, { sessionId: 's1', waitId: 'c94a5096-f799-4d8a-be8d-e5623b27ce0c/task-342', kind: 'task', state: 'waiting', toolCallId: call.toolCallId, title: SUMMARY, detail: COMMAND });
+  assert.deepEqual(wait, { sessionId: S1, waitId: 'c94a5096-f799-4d8a-be8d-e5623b27ce0c/task-342', kind: 'task', state: 'waiting', toolCallId: call.toolCallId, title: SUMMARY, detail: COMMAND });
   append(finished(342));
-  assert.deepEqual((await waited(2))[1], { sessionId: 's1', waitId: wait.waitId, state: 'done' });
+  assert.deepEqual((await waited(2))[1], { sessionId: S1, waitId: wait.waitId, state: 'done' });
   assert.deepEqual(messages.filter(m => m.method === 'session/update').map(m => [m.params.update.sessionUpdate, m.params.update.status]).filter(([name]) => name !== 'current_mode_update'),
     [['tool_call', 'in_progress'], ['tool_call_update', 'pending'], ['tool_call_update', 'in_progress']], 'the ACP is relayed as it came');
 });
@@ -71,15 +73,15 @@ test('the session closing, or agy ending, ends the task as cancelled', async t =
   await closed.updates([acp('tool_call', 'in_progress')]);
   closed.append(running(1, COMMAND));
   await closed.waited(1);
-  await closed.request('session/close', { sessionId: 's1' });
-  assert.deepEqual((await closed.waited(2))[1], { sessionId: 's1', waitId: 'c94a5096-f799-4d8a-be8d-e5623b27ce0c/task-1', state: 'cancelled' });
+  await closed.request('session/close', { sessionId: S1 });
+  assert.deepEqual((await closed.waited(2))[1], { sessionId: S1, waitId: 'c94a5096-f799-4d8a-be8d-e5623b27ce0c/task-1', state: 'cancelled' });
 
   const ended = await session(t, true);
   await ended.updates([acp('tool_call', 'in_progress')]);
   ended.append(running(2, COMMAND));
   await ended.waited(1);
   ended.p.write({ id: 'x', method: 'fake/exit', params: { code: 0 } });
-  assert.deepEqual((await ended.waited(2))[1], { sessionId: 's1', waitId: 'c94a5096-f799-4d8a-be8d-e5623b27ce0c/task-2', state: 'cancelled' });
+  assert.deepEqual((await ended.waited(2))[1], { sessionId: S1, waitId: 'c94a5096-f799-4d8a-be8d-e5623b27ce0c/task-2', state: 'cancelled' });
   assert.equal((await ended.p.exited).code, 0);
 });
 
@@ -150,8 +152,8 @@ test('a turn that already said something on ACP is not turned into a failure: a 
 test('a sub-agent started in the turn is told when the turn is answered, and ended when the system says it is idle', async t => {
   const { prompt, waited, dir } = await session(t, true, () => ({ files: { [`subagents/${CHILD}.json`]: record() } }));
   assert.equal((await prompt()).result.stopReason, 'end_turn');
-  assert.deepEqual((await waited(1))[0], { sessionId: 's1', waitId: CHILD, kind: 'subagent', state: 'waiting', awaited: false, title: ROLE, childSessionId: CHILD });
+  assert.deepEqual((await waited(1))[0], { sessionId: S1, waitId: CHILD, kind: 'subagent', state: 'waiting', awaited: false, title: ROLE, childSessionId: CHILD });
   mkdirSync(join(dir, 'messages'));
   writeFileSync(join(dir, 'messages/1.json'), JSON.stringify(idle()));
-  assert.deepEqual((await waited(2))[1], { sessionId: 's1', waitId: CHILD, state: 'done' });
+  assert.deepEqual((await waited(2))[1], { sessionId: S1, waitId: CHILD, state: 'done' });
 });

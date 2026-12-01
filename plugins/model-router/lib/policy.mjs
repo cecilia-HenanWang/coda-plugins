@@ -103,3 +103,19 @@ export const hasGroup = (snapshot, name) => Boolean(snapshot) && Object.hasOwn(s
 // 配了这个接口的组才对该接口可见。
 export const hasApi = (snapshot, name, api) => hasGroup(snapshot, name) && Object.hasOwn(snapshot.groups[name].apis, api);
 export const groupNames = (snapshot, api) => snapshot ? Object.keys(snapshot.groups).filter(name => hasApi(snapshot, name, api)).sort() : [];
+
+// 静态候选资格：该接口下可进入的 tier（付费 tier 只在 paidFallback 时进）里，未停用、叶子存在（`leafById`：id → 叶子）且接口匹配的成员，按 tier 顺序逐 tier 给出。
+// 不含运行时状态（离线、冷却）与去重，由调用方自己处理。
+export function* eligibleTiers(snapshot, name, api, leafById) {
+  if (!hasApi(snapshot, name, api)) return;
+  const group = snapshot.groups[name];
+  for (const tier of group.apis[api].tiers) {
+    if (tier.cost === 'paid' && group.paidFallback !== true) continue;
+    const members = [];
+    for (const member of tier.members) {
+      const leaf = leafById.get(member.leafId);
+      if (member.enabled !== false && leaf?.kind === api) members.push({ member, leaf });
+    }
+    yield { tier, members };
+  }
+}

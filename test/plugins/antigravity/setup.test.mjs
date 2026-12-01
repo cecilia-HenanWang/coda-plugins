@@ -10,20 +10,23 @@ import { manifest, operation, pluginEnv, run as runCommand } from '../command.mj
 import { relaysInstructions } from '../relay.mjs';
 
 test('the entry relays agy acp from ~/.local/bin and forwards Coda instructions unchanged', t =>
-  relaysInstructions(t, 'antigravity', '.local/bin/agy', ['acp']));
+  relaysInstructions(t, 'antigravity', '.local/bin/agy', ['acp'], { list: {}, delete: {} }));
 
 test('setup installs a missing CLI, upgrades an old one, reports one that does not run, and keeps one that is new enough', () => {
   const run = (status, stdout = '', stderr = '') => () => ({ status, stdout, stderr });
-  assert.equal(MINIMUM, '1.5.9');
+  assert.equal(MINIMUM, '1.5.20');
   assert.equal(needed(null).action, 'install');
   assert.equal(needed('/bin/agy', run(127)).action, 'broken');
   assert.match(needed('/bin/agy', run(127)).reason, /无法运行（\/bin\/agy）/);
   assert.equal(needed('/bin/agy', run(0, 'agy\n')).action, 'upgrade');
   assert.equal(needed('/bin/agy', run(0, '1.5.8\n')).action, 'upgrade');
-  assert.match(needed('/bin/agy', run(0, '1.5.8\n')).reason, /1\.5\.8 低于所需的 1\.5\.9/);
+  assert.match(needed('/bin/agy', run(0, '1.5.8\n')).reason, /1\.5\.8 低于所需的 1\.5\.20/);
+  assert.equal(needed('/bin/agy', run(0, '1.5.9\n')).action, 'upgrade');
+  assert.equal(needed('/bin/agy', run(0, '1.5.19\n')).action, 'upgrade', '1.5.19 is older than 1.5.20, not newer for being a longer number');
   assert.equal(needed('/bin/agy', run(0, '1.4.20\n')).action, 'upgrade');
   assert.equal(needed('/bin/agy', run(0, '', '0.9.99')).action, 'upgrade', 'a version printed on standard error is read too');
-  assert.deepEqual(needed('/bin/agy', run(0, '1.5.9\n')), { action: 'none', version: '1.5.9' });
+  assert.deepEqual(needed('/bin/agy', run(0, '1.5.20\n')), { action: 'none', version: '1.5.20' });
+  assert.deepEqual(needed('/bin/agy', run(0, '1.5.21\n')), { action: 'none', version: '1.5.21' });
   assert.deepEqual(needed('/bin/agy', run(0, '1.10.0\n')), { action: 'none', version: '1.10.0' });
 });
 
@@ -38,7 +41,7 @@ async function installs(t, start) {
 cat <<'EOT'
 echo "$HOME|$*" > "${home}/ran"
 echo 'export PATH=x' >> "$HOME/.bashrc"
-mkdir -p "$2" && printf '%s\\n' '#!/bin/sh' 'echo 1.5.9' > "$2/agy" && chmod +x "$2/agy"
+mkdir -p "$2" && printf '%s\\n' '#!/bin/sh' 'echo 1.5.20' > "$2/agy" && chmod +x "$2/agy"
 EOT
 `, { mode: 0o755 });
   const ran = await start(pluginEnv('antigravity', { HOME: home, CODA_NODE: process.execPath, PATH: `${join(home, 'fake-bin')}:/usr/bin:/bin` }));
@@ -52,7 +55,7 @@ EOT
 
 test('setup installs with Google\'s installer under a temporary HOME, the binary going to the real ~/.local/bin, and leaves the shell profiles alone', async t => {
   const ran = await installs(t, env => runCommand(manifest('antigravity').contributes.setup.command, env));
-  assert.deepEqual([ran.code, ran.stdout.trim(), ran.stderr.trim().split('\n').at(-1)], [0, '{}', 'Antigravity CLI 1.5.9'], ran.stderr);
+  assert.deepEqual([ran.code, ran.stdout.trim(), ran.stderr.trim().split('\n').at(-1)], [0, '{}', 'Antigravity CLI 1.5.20'], ran.stderr);
 });
 
 test('the `install` operation is the setup, run as a command of its own, and its result is {}', async t => {

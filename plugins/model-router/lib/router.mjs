@@ -3,7 +3,7 @@
 // 不记录请求与响应的正文，不记录任何认证头。
 import http from 'node:http';
 import https from 'node:https';
-import { groupNames, hasApi } from './policy.mjs';
+import { eligibleTiers, groupNames, hasApi } from './policy.mjs';
 
 // `base` 是登记给 Coda 的地址的路径；`infer` 是推理端点（在 base 之后），`list` 是模型列表端点。
 export const SERVICES = [
@@ -78,15 +78,13 @@ export const poolKey = member => `pool:${member.pool || `${member.leafId}:${memb
 // 本次请求的候选队列：按 tier 顺序；付费 tier 只在 paidFallback 时进；tier 内本机叶子优先（preferLocal !== false），其余保持显式顺序；
 // 按 (leafId, model) 去重；跳过停用的、宿主标离线的、冷却中的叶子与额度池、叶子表里没有或接口不符的。
 export function candidates(snapshot, name, api, leaves, cooldowns) {
-  if (!hasApi(snapshot, name, api)) return [];
-  const group = snapshot.groups[name], byId = new Map(leaves.filter(leaf => leaf.kind === api).map(leaf => [leaf.id, leaf]));
+  const byId = new Map(leaves.map(leaf => [leaf.id, leaf]));
   const seen = new Set(), queue = [];
-  for (const tier of group.apis[api].tiers) {
-    if (tier.cost === 'paid' && group.paidFallback !== true) continue;
+  for (const { tier, members } of eligibleTiers(snapshot, name, api, byId)) {
     const local = [], rest = [];
-    for (const member of tier.members) {
-      const leaf = byId.get(member.leafId), same = `${member.leafId}\0${member.model}`;
-      if (member.enabled === false || !leaf || leaf.offline === true || seen.has(same)) continue;
+    for (const { member, leaf } of members) {
+      const same = `${member.leafId}\0${member.model}`;
+      if (leaf.offline === true || seen.has(same)) continue;
       if (cooldowns.active(leafKey(leaf)) || cooldowns.active(poolKey(member))) continue;
       seen.add(same);
       (tier.preferLocal !== false && leaf.local ? local : rest).push({ leaf, member, tier });
@@ -141,10 +139,10 @@ function collect(response, limit, ms, timers) {
 }
 
 export class RouterServer {
-  // `getPolicy()`：本机已应用的快照（没有为 null）；`getLeaves()`：物理叶子表。
+  // `getPolicy()`：本机已应用的快照（没有为 null）；`getLeaves()`：物理叶子表；`getLimits(组名, api)`：该组已知的 { context_length?, max_output_tokens? }。
   // `timers`、`transports` 只为测试注入：定时器的 set/clear，与按协议发请求的 http/https。
-  constructor({ getPolicy, getLeaves, cooldowns, now = Date.now, log = () => {}, limits = {}, timers = { set: setTimeout, clear: clearTimeout }, transports = { 'http:': http, 'https:': https } }) {
-    Object.assign(this, { getPolicy, getLeaves, cooldowns, now, log, timers, transports });
+  constructor({ getPolicy, getLeaves, getLimits = () => ({}), cooldowns, now = Date.now, log = () => {}, limits = {}, timers = { set: setTimeout, clear: clearTimeout }, transports = { 'http:': http, 'https:': https } }) {
+    Object.assign(this, { getPolicy, getLeaves, getLimits, cooldowns, now, log, timers, transports });
     this.limits = { ...LIMITS, ...limits };
     this.server = null; this.active = new Set(); this.records = [];
   }
@@ -185,13 +183,16 @@ export class RouterServer {
     else await this.infer(req, res, service, rest);
   }
 
-  // 策略里该 api 下的全部组名（叶子离线也留着），同时合 OpenAI 与 Anthropic 的列表口径。
+  // 策略里该 api 下的全部组名（叶子离线也留着），同时合 OpenAI 与 Anthropic 的列表口径；已知的窗口上限随组透出，未知的省略。
   models(res, { api }) {
     const created = Math.floor(this.now() / 1000), createdAt = new Date(created * 1000).toISOString();
     const names = groupNames(this.getPolicy(), api);
     const body = Buffer.from(JSON.stringify({
       object: 'list',
-      data: names.map(id => ({ id, object: 'model', type: 'model', display_name: id, created, created_at: createdAt, owned_by: 'model-router' })),
+      data: names.map(id => {
+        const { context_length: context, max_output_tokens: output } = this.getLimits(id, api);
+        return { id, object: 'model', type: 'model', display_name: id, created, created_at: createdAt, owned_by: 'model-router', ...(context !== undefined && { context_length: context }), ...(output !== undefined && { max_output_tokens: output }) };
+      }),
       has_more: false, first_id: names[0] ?? null, last_id: names.at(-1) ?? null,
     }));
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-length': body.length });
