@@ -1,4 +1,7 @@
 import { createHash } from 'node:crypto';
+import { SignInAgain, needsSignIn } from '../lib/errors.mjs';
+
+export { SignInAgain, needsSignIn };
 
 // What the「Codex」resource type shows of a login (docs/plugins.md「内置插件：Codex」), from what Codex's app-server says of
 // it: `account/read` and `account/rateLimits/read`; with「多账号」on, of each managed account (manager.mjs). Kept apart from the
@@ -62,14 +65,6 @@ export function resource(account, result, workspace) {
   return { name, ...identity(account, workspace), values: values.slice(0, VALUES), buttons };
 }
 
-// A failure that only signing in again cures, of a managed account: its login missing, expired, unreadable or another's (thrown
-// by the manager as this).
-export class SignInAgain extends Error {}
-// Whether what Codex said is that its login is gone, expired or revoked, or its file unreadable, or a managed account's login is
-// no good: what signing in again cures. Any other failure of a reading (the network, a timeout, a server's error, Codex itself,
-// a store that cannot be read) is not, and is left to fail the command.
-export const needsSignIn = error => error instanceof SignInAgain || /authentication required|not (logged|signed) in|unauthori[sz]ed|\b401\b|token[^.]*\b(expired|invalid|revoked)\b|auth\.json|failed to (load|read) auth/i.test(error?.message ?? '');
-
 // The resources: none without a login (the type is then offered under「添加资源」), the login for one. A login Codex says is no
 // longer good is said on its row, which keeps「重新登录」 at hand; one not signed in with ChatGPT has no windows to read. A quota
 // that cannot be read for any other reason throws.
@@ -115,10 +110,11 @@ export function managedResource(account, chosen, { result, error }) {
   }
   buttons.push({ label: '移除账号', action: 'remove', args: { account: account.identity },
     confirm: `移除 ${line(name, 60)} 在插件中保存的登录？${chosen ? '\n移除后需要选择或添加账号才能继续会话。' : ''}` });
-  // Who it is and in which workspace, as this machine's own login says it (the manager's identity is the workspace's account ID
-  // hashed): Coda's group view shows the same one once. None when its email is not known.
-  const email = account.alias.includes('@') ? account.alias.trim().toLowerCase() : '';
-  return { name, ...(email ? { identity: `codex:${hash(`${email}\n${account.identity}`)}` } : {}),
+  // Who it is and in which workspace, as this machine's own login says it (the workspace's account ID hashed; an entry from before
+  // the account ID was kept has it as its identity): Coda's group view shows the same one once. None when its email is not known.
+  const email = (account.email || (account.alias.includes('@') ? account.alias : '')).trim().toLowerCase();
+  const workspace = account.chatgptAccountId ? hash(account.chatgptAccountId) : account.identity;
+  return { name, ...(email ? { identity: `codex:${hash(`${email}\n${workspace}`)}` } : {}),
     values: values.slice(0, VALUES), ...(error ? { error: line(error) } : {}), buttons };
 }
 

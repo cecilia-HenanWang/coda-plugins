@@ -26,7 +26,11 @@ export class AppServer {
         return;
       }
       this.pending.delete(message.id); clearTimeout(waiter.timer);
-      if (message.error) waiter.reject(new Error(oneLine(message.error.message) || 'Codex 拒绝了请求'));
+      if (message.error) {
+        // The line shown is cut short; what tells the kind of failure (the code, the data, the whole message) stays on the error.
+        const error = new Error(oneLine(message.error.message) || 'Codex 拒绝了请求');
+        waiter.reject(Object.assign(error, { rpcCode: message.error.code, data: message.error.data, raw: typeof message.error.message === 'string' ? message.error.message.slice(0, 4000) : undefined }));
+      }
       else waiter.resolve(message.result);
     });
     // Resolves how it ended: `{ code, signal }` as the process exited, or, if it could not be started at all (no such

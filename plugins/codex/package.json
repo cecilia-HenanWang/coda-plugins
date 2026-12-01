@@ -3,7 +3,7 @@
   "id": "codex",
   "displayName": "Codex",
   "description": "用 OpenAI Codex 跑会话",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "engines": {
     "coda": 21
   },
@@ -99,6 +99,7 @@
     "access": "public"
   },
   "files": [
+    "lib",
     "agent",
     "scripts",
     "icons"

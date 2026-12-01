@@ -1,3 +1,5 @@
+import { providerQuota, quotaReset, resetText, suggestedWait } from '../lib/errors.mjs';
+
 // codex-acp puts model-service errors in data.message, SDK-wrapped exceptions in data.details, and some configuration
 // errors in a string data payload. Explain them in ACP's standard message so clients need not know those private shapes.
 export function explainCodexError(message) {
@@ -13,33 +15,6 @@ export function explainCodexError(message) {
   }
   const explained = parts.join('\n\n');
   return explained === error.message ? message : { ...message, error: { ...error, message: explained } };
-}
-
-// Only absolute reset times from the failed request are evidence. The account-wide rateLimits/read can contain several
-// model pools, without identifying which one blocked this turn; do not schedule a retry from an unrelated window.
-const resetText = /\b(try again at |resets (?:at )?)(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z)\b/gi;
-function quotaReset(error, data) {
-  for (const text of [data.additionalDetails, data.message, data.details, error.message]) {
-    if (typeof text !== 'string') continue;
-    let body; try { body = JSON.parse(text); } catch {}
-    // An HTTP failure quotes the response body inside its own sentence: `unexpected status 429 Too Many Requests: {…}, url: …`.
-    const seconds = body ? body.error?.resets_at : Number(text.match(/"resets_at"\s*:\s*(\d{1,12})\b/)?.[1]);
-    if (Number.isSafeInteger(seconds) && seconds > 0 && seconds <= 253402300799)
-      return new Date(seconds * 1000).toISOString();
-    const time = [...text.matchAll(resetText)][0]?.[2];
-    if (time && Number.isFinite(Date.parse(time)) && new Date(time).toISOString().slice(0, 19) === time.slice(0, 19))
-      return new Date(time).toISOString();
-  }
-}
-
-// A 429 that Codex reports as a plain HTTP failure carries the provider's response body in its message. Only the provider's
-// own quota codes and wording establish exhaustion; any other 429 is a rate limit, whose "try again in 1.5s" is the wait.
-const providerQuota = /\b(?:insufficient_quota|quota_exceeded|usage_limit_reached)\b|exceeded your current quota|hit your usage limit/i;
-function suggestedWait(text) {
-  const spoken = text.match(/try again in ((?:\d+(?:\.\d+)?(?:ms|h|m|s))+)/i)?.[1];
-  if (!spoken) return;
-  const unit = { h: 3_600_000, m: 60_000, s: 1000, ms: 1 };
-  return Math.round([...spoken.matchAll(/(\d+(?:\.\d+)?)(ms|h|m|s)/g)].reduce((sum, [, n, u]) => sum + n * unit[u], 0));
 }
 
 // The ChatGPT login gone (docs/agent-protocol.md「需要重新登录」): Codex's own words when refreshing the access token fails for good
