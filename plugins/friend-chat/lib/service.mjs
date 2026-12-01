@@ -11,6 +11,8 @@ const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 const AVATAR = 'avatar';
 const AVATAR_PATH = /^\/ed25519\/([0-9a-f]{64})\.png$/;
 const AVATAR_CACHE = 256;
+const MACHINE = 'coda/machine@1', PLUGIN = 'friend-chat', PROVIDE = 'friend-chat.provideSessions';
+const RECORD_ID = /^(?:coda:\/\/sessions\/)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 const KEY = /^(ed25519:[0-9a-f]{64}):(ed25519:[0-9a-f]{64})$/;
 const MAX_DELAY = 2 ** 31 - 1;
 const SWITCHED = '本机已换成另一个个人身份，这段对话只能查看';
@@ -35,12 +37,27 @@ function eventIdOf(callId) {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
+// 一条会话记录是不是好友单聊：远端条目没有 key，身份只能从随记录共享的参与者与容器元数据里读。
+function dmOf(entry) {
+  if (entry.plugin !== PLUGIN) return null;
+  const people = (entry.status?.participants ?? []).filter(one => one?.kind === 'person');
+  const [sender, peer] = [people.find(one => one.self === true), people.find(one => one.self !== true)];
+  if (people.length !== 2 || !sender || !peer || !isAuthor(sender.id) || !isAuthor(peer.id) || sender.id === peer.id) return null;
+  if (entry.spec?.container?.id !== undefined && entry.spec.container.id !== sender.id) return null;
+  if (entry.key !== undefined) {
+    const parsed = parseKey(entry.key);
+    if (parsed?.root !== sender.id || parsed.peer !== peer.id) return null;
+  }
+  const person = one => ({ id: one.id, name: one.name ?? one.id });
+  return { sender: person(sender), peer: person(peer) };
+}
+
 /** `coda`：插件宿主；`clock`：`{ now, setTimer, clearTimer }`，测试注入。 */
 export async function startService(coda, { now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
   const stateDir = coda.plugin.state;
   const stores = new Map(), avatars = new Map();
   let accord = null, published = null, timer = null, retry = null, attempts = 0, failure = null, stopped = false, activated = false, refreshAccord = false;
-  let queue = Promise.resolve(), loop = null, dirty = false;
+  let queue = Promise.resolve(), loop = null, dirty = false, provide = true, settingsWatch = null;
 
   const storeOf = root => { if (!stores.has(root)) stores.set(root, createStore(stateDir, root)); return stores.get(root); };
   // 同步与 post 的写库、写记录一个接一个。
@@ -90,7 +107,10 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
     } while (cursor);
     const order = (a, b) => (a.event.sentAt - b.event.sentAt) || (a.version - b.version)
       || (a.event.author < b.event.author ? -1 : a.event.author > b.event.author ? 1 : 0) || (a.event.id < b.event.id ? -1 : a.event.id > b.event.id ? 1 : 0);
-    for (const [peer, rows] of batches) await store.ingestAll(rows.sort(order).map(row => row.event), peer);
+    for (const [peer, rows] of batches) {
+      if (!provide) return;
+      await store.ingestAll(rows.sort(order).map(row => row.event), peer);
+    }
   }
 
   // 这一刻应有的 coda/session@1 记录：key → { spec, status }。
@@ -130,7 +150,9 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
 
   // 首次整份 replace（清掉上次运行留下的），之后只写变了的、撤下没了的；写失败下次再整份对齐。写完按这轮的快照排到期重算。
   async function project() {
+    if (!provide) return withdraw();
     const state = standing(accord), entries = await projection(state);
+    if (!provide) return withdraw();
     const next = new Map([...entries].map(([key, value]) => [key, JSON.stringify(value)]));
     try {
       if (published === null) {
@@ -142,6 +164,14 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
       published = next;
     } catch (e) { published = null; throw e; }
     arm(state);
+  }
+
+  // 关了会话投影：撤下本插件在本机发布的会话记录（状态目录里的历史文件不动），也不再排到期重算。
+  async function withdraw() {
+    if (timer !== null) clearTimer(timer);
+    timer = null;
+    if (published?.size === 0) return;
+    try { await coda.replace(SESSION, []); published = new Map(); } catch (e) { published = null; throw e; }
   }
 
   // 证书生效、到期 Accord 都不推送变更：只读一次时钟，此刻是否在有效窗口与这轮采样时不一致（写投影期间跨过了
@@ -162,9 +192,11 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
   // 要重读就先重读 Accord；重读失败时先拿缓存的快照按此刻的时钟收紧投影，再留着标志抛出走退避重试。
   // 本机能签名时才收新记录，不能签或对端失格期间只投影已有历史。
   async function syncOnce() {
+    if (!provide) return withdraw();
     if (refreshAccord) {
       try { accord = await coda.get(ACCORD); } catch (e) { if (accord !== null) await project(); throw e; }
       refreshAccord = false;
+      if (!provide) return withdraw();
     }
     const state = standing(accord);
     if (state.peers.selfRoot !== null && state.canSign) await ingest(state.peers);
@@ -259,23 +291,72 @@ export async function startService(coda, { now = Date.now, setTimer = setTimeout
       'content-type': 'image/png', 'content-length': String(png.length), 'cache-control': 'private, max-age=31536000, immutable' } });
   }
 
+  // 空间里的好友对话记录（只看记录元数据，不读私聊正文）：本插件发布、key 合法的单聊。
+  async function sessionViews() {
+    const [entries, machines] = await Promise.all([coda.list(SESSION, { scope: 'available' }), coda.list(MACHINE).catch(() => [])]);
+    const names = new Map(machines.map(machine => [machine.owner, machine.spec?.name]));
+    return entries.flatMap(entry => {
+      const dm = dmOf(entry);
+      if (!dm) return [];
+      return [{
+        recordId: entry.id, address: `coda://sessions/${entry.id}`, title: entry.spec?.title ?? '',
+        machineId: entry.owner, machineName: names.get(entry.owner) || (entry.local ? '本机' : entry.location || entry.owner),
+        sender: dm.sender, peer: dm.peer,
+        state: entry.status?.state, reason: entry.status?.reason ?? null,
+      }];
+    });
+  }
+
+  async function listSessions(input) {
+    const query = typeof input?.query === 'string' ? input.query.trim().toLowerCase() : '';
+    const sessions = (await sessionViews())
+      .filter(one => !query || [one.title, one.peer.name, one.peer.id, one.machineName, one.recordId].some(text => text.toLowerCase().includes(query)))
+      .sort((a, b) => (b.state === 'active') - (a.state === 'active') || a.title.localeCompare(b.title) || a.machineName.localeCompare(b.machineName));
+    return { sessions };
+  }
+
+  async function resolveSession(input) {
+    const id = typeof input?.record === 'string' ? RECORD_ID.exec(input.record)?.[1].toLowerCase() : undefined;
+    if (!id) throw coda.error('invalid_input', '会话须为 UUID 或 coda://sessions/<UUID>', { effects: 'none' });
+    const session = (await sessionViews()).find(one => one.recordId.toLowerCase() === id);
+    if (!session) throw coda.error('not_found', '没有这个好友对话', { effects: 'none' });
+    if (input.requireActive === true && session.state !== 'active') throw coda.error('invalid_state', session.reason ?? '这段对话当前不可用', { effects: 'none' });
+    return { session };
+  }
+
   const handles = [
+    coda.self.handle('list-sessions', listSessions),
+    coda.self.handle('resolve-session', resolveSession),
     coda.handle(SESSION, 'read', read),
     coda.handle(SESSION, 'post', post),
     coda.handle(SESSION, 'draft', (input, ctx) => { guard(ctx); return {}; }),
   ];
+  // 机器级开关：关着不收 Accord、不投影（已发布的撤下），代发与查询照常；切回打开立即同步一轮。
+  const providing = settings => settings?.[PROVIDE] !== false;
   let served = null, watcher = null;
   async function stop() {
     stopped = true;
     for (const one of [timer, retry]) if (one !== null) clearTimer(one);
     timer = retry = null;
     watcher?.dispose();
+    settingsWatch?.dispose();
     for (const handle of handles) handle.dispose();
     await served?.dispose();
     await loop;
   }
   // 首次同步失败：撤下已登记的一切，把错误交给宿主，不假装激活。
   try {
+    let notified = false;
+    settingsWatch = coda.settings?.onChange(settings => {
+      notified = true;
+      if (providing(settings) === provide) return;
+      provide = providing(settings);
+      refresh();
+    });
+    if (coda.settings) {
+      const snapshot = await coda.settings.get();
+      if (!notified) provide = providing(snapshot);
+    }
     served = await coda.serve(AVATAR, avatar);
     watcher = await coda.watch(ACCORD.kind, change => { accord = change.type === 'DELETED' ? null : change.entry; request(); }, { id: ACCORD.id });
     await (loop ?? request());

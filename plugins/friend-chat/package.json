@@ -4,7 +4,7 @@
   "displayName": "好友对话",
   "description": "与已绑定个人身份的好友收发签名对话消息",
   "icon": { "symbol": "bubble.left.and.bubble.right.fill", "color": "blue" },
-  "version": "0.2.0",
+  "version": "0.3.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -21,9 +21,28 @@
     "coda/accord@1": [
       "read",
       "publish"
+    ],
+    "coda/session@1": [
+      "read",
+      "post"
+    ],
+    "coda/machine@1": [
+      "read"
     ]
   },
   "contributes": {
+    "configuration": {
+      "title": "好友对话",
+      "properties": {
+        "friend-chat.provideSessions": {
+          "title": "在这台上显示好友对话",
+          "type": "boolean",
+          "order": 0,
+          "default": true,
+          "description": "关闭后，这台不再把好友对话投影成会话，已显示的也会撤下（磁盘上的历史消息不删）；仍能代发消息、查询好友对话。同一好友绑在多台机器上时，可只在一台打开，避免客户端里出现重复会话。"
+        }
+      }
+    },
     "protocolImplementations": [
       "coda/session@1"
     ],

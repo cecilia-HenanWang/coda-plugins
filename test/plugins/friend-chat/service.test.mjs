@@ -256,6 +256,24 @@ test('换了个人身份：原身份的历史会话保留为 unreachable，新�
   await rejects(alice.post(B, { text: 'x' }, { key: `${A}:${B}` }), 'invalid_state');
 });
 
+test('post：体积上限按实际事件（含显式 parts）校验，带短 parts 的长文本不被纯文本预检误拒', async t => {
+  const { net, alice, bob } = await pair(t);
+  const conv = dmConversationId(A, B);
+  const fits = (text, parts) => { try { buildMessageEvent({ conv, id: '00000000-0000-5000-8000-000000000000', sentAt: START, text, parts }); return true; } catch { return false; } };
+  let n = 1000;
+  while (fits('a'.repeat(n))) n++;
+  // 只带文本时体积是文本的两倍（text 与默认 parts），显式短 parts 时只一份：n 字文本只有后者放得下。
+  const parts = [{ type: 'text', text: 'a' }];
+  assert.ok(fits('a'.repeat(n), parts));
+  await alice.post(B, { text: 'a'.repeat(n), parts }, { id: 'long' });
+  assert.deepEqual(texts(await bob.read(A)), ['a'.repeat(n)]);
+  await rejects(alice.post(B, { text: 'a'.repeat(n) }, { id: 'too-big' }), 'invalid_input');
+  const big = [{ type: 'text', text: 'a'.repeat(n) }];
+  await rejects(alice.post(B, { text: 'a'.repeat(n), parts: big }, { id: 'too-big-2' }), 'invalid_input');
+  assert.equal(alice.accord.calls.length, 1);
+  await net.settled();
+});
+
 test('post：取消、不支持的媒体、发布前失败与结果未知', async t => {
   const { net, alice } = await pair(t);
   const aborted = AbortSignal.abort();
