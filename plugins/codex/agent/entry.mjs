@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { multipleAccounts } from '../scripts/manager.mjs';
+import { usesAccountBridge } from '../lib/config.mjs';
 import { readLines } from './lines.mjs';
 import { orderedCodexTitles } from './titles.mjs';
 import { continuedCodexSubagents } from './subagents.mjs';
@@ -46,10 +46,10 @@ function codexVersion() {
   if (own) return /\d+\.\d+\.\d+[\w.+-]*/.exec(spawnSync(own, ['--version'], { encoding: 'utf8', timeout: 3000 }).stdout ?? '')?.[0] ?? null;
   try { return JSON.parse(readFileSync(createRequire(import.meta.url).resolve('@openai/codex/package.json'), 'utf8')).version; } catch { return null; }
 }
-// With「多账号」on (the setting `codex.multipleAccounts`) the managed account chosen is the one (accounts.mjs): codex-acp then
+// With「多账号」on (the setting `codex.multipleAccounts`) or the accounts hosted by the space (`codex.accountHosting`, host or remote) the managed account chosen is the one (accounts.mjs): codex-acp then
 // runs the account bridge as its Codex, through a small program written into this plugin's state, named for what it runs. A Codex
 // program of the connection's own (`CODEX_PATH`) keeps its own login.
-if (!env.CODEX_PATH && multipleAccounts(env) && env.CODA_PLUGIN_STATE) {
+if (!env.CODEX_PATH && usesAccountBridge(env) && env.CODA_PLUGIN_STATE) {
   const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
   const program = `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fileURLToPath(new URL('./accounts.mjs', import.meta.url)))} "$@"\n`;
   const shim = join(env.CODA_PLUGIN_STATE, `account-bridge-${createHash('sha256').update(program).digest('hex').slice(0, 12)}`);

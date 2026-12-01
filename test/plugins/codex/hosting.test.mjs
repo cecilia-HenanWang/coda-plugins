@@ -261,7 +261,8 @@ test('the private socket serves the centre and a consumer alike, keeps to its mo
   assert.ok(!JSON.stringify(lease).includes('REFRESH-LEAK'));
   const source = createIpcAccountSource(state);
   assert.deepEqual(await source.selected(), { id: ACCOUNT, name: EMAIL });
-  assert.deepEqual(await source.tokens(ACCOUNT, { refresh: true, rejectedGeneration: 'g1' }), { accessToken: SECRET, chatgptAccountId: 'workspace', chatgptPlanType: 'pro' });
+  assert.deepEqual(await source.tokens(ACCOUNT, { refresh: true, rejectedGeneration: 'g1' }),
+    { tokens: { accessToken: SECRET, chatgptAccountId: 'workspace', chatgptPlanType: 'pro' }, generation: 'g1', expiresAt: fake.state.clock + 3_600_000 });
   assert.deepEqual(fake.state.leases.map(({ refresh, rejectedGeneration }) => [refresh, rejectedGeneration]), [[true, 'g0'], [true, 'g1']]);
   assert.equal((await source.reportFault({ accountId: ACCOUNT, kind: 'quota_exhausted', message: SECRET })).kind, 'quota_exhausted');
   assert.deepEqual(await ipcRequest(state, { op: 'quota', account: ACCOUNT }), { rateLimits: { primary: { usedPercent: 1 } } });

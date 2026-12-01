@@ -20,7 +20,7 @@ export class CodexHub {
     this.chosen = chosen; this.list = list; this.peekAccounts = peekAccounts; this.selection = selection;
     this.pool = new AccountPool({ at: this.at, leaseTokens,
       readQuota: (account, here) => withManagedAccount(account, server => server.request('account/rateLimits/read'), here), ...poolOptions });
-    this.served = []; this.published = null; this.recorded = false; this.running = false;
+    this.served = []; this.published = null; this.recorded = false; this.running = false; this.syncing = Promise.resolve();
   }
   async start() {
     const { coda } = this;
@@ -63,10 +63,15 @@ export class CodexHub {
     await this.coda.replace(KIND, [{ key: KEY, spec: {}, status }]);
     this.published = text;
   }
-  async syncStatus() {
-    const status = await this.summary();
-    await this.#publish(status);
-    return status;
+  // One at a time, each reading the accounts when its turn comes: a slow write of an earlier one never lands over a later one's.
+  syncStatus() {
+    const done = this.syncing.then(async () => {
+      const status = await this.summary();
+      await this.#publish(status);
+      return status;
+    });
+    this.syncing = done.catch(() => {});
+    return done;
   }
   // A query only reads: what is already stored here (nothing is imported or written, the record is left as it is) and the pool's
   // memory. Of the chosen account only its ID is said, never the name, which may be an email.
@@ -109,6 +114,8 @@ export class CodexHub {
   // for the next try (a failure is thrown after the rest was done).
   async stop() {
     this.running = false;
+    // What is under way ends first (it publishes nothing now), so that no write comes after the record is withdrawn.
+    await this.syncing;
     const errors = [];
     for (const served of [...this.served]) {
       try { await served.dispose(); this.served.splice(this.served.indexOf(served), 1); } catch (error) { errors.push(error); }

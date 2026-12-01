@@ -3,6 +3,8 @@
 import { spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { isHostMode } from '../lib/config.mjs';
+import { tell } from '../lib/ipc.mjs';
 import { codexCli } from './app-server.mjs';
 import { accountEnv, fileCredentials } from './codex.mjs';
 import { paths, prepare, list, saveLogin } from './manager.mjs';
@@ -23,7 +25,9 @@ try {
   });
   child = null;
   if (cancelled || code !== 0) throw new Error(cancelled ? '登录已取消' : '登录未完成，请重试');
-  await saveLogin(home, at, { isCancelled: () => cancelled });
+  const record = await saveLogin(home, at, { isCancelled: () => cancelled });
+  // The centre's account service takes the account anew (its quota, the record of how many there are).
+  if (isHostMode()) await tell(process.env.CODA_PLUGIN_STATE, { op: 'invalidate', account: record.identity });
 } catch (error) { console.error(error.message); process.exitCode = 1; }
 finally {
   if (home) await rm(home, { recursive: true, force: true });

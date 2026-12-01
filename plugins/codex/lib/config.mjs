@@ -15,6 +15,8 @@ export const accountHost = (env = process.env) => {
   return typeof host === 'string' ? host.trim() : '';
 };
 export const multipleAccounts = (env = process.env) => settings(env)['codex.multipleAccounts'] === true;
+// What a consumer of the space's hosting says to a login or an action meant for this machine's own accounts.
+export const remoteRefusal = '当前机器已启用 Codex 空间集中托管，请在托管机管理或切换账号';
 export const isHostMode = (env = process.env) => hostingMode(env) === 'host';
 export const isRemoteMode = (env = process.env) => hostingMode(env) === 'remote';
 // Whether the managed accounts are kept on this machine, and whether sessions take their tokens from the account bridge.

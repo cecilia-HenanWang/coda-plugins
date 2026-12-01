@@ -11,6 +11,10 @@ import { MAX_LINE, asFault, restoreFault, said } from './wire.mjs';
 
 export const ADDRESS = 'agent-socket';
 const DOWN = '这台机器的 Codex 账号服务没有运行：请在 Codex 插件设置里选择「账号托管」的模式';
+const CUT = '这台机器的 Codex 账号服务中途断开了，请求可能已经送达';
+// A request that found no service to ask (its socket is not there or not listening): nothing was sent, so what asked may be done
+// another way. Not one that was sent and then cut off, timed out or badly answered: that may have been done.
+export const isDown = error => error?.code === 'service_down';
 const bad = () => said('请求不对', 'invalid_input');
 
 export class AccountIpcServer {
@@ -85,30 +89,36 @@ export class AccountIpcServer {
 // One request and its answer, to the service of this machine; a failure comes back as the error it was (a `Fault` of its kind).
 export async function ipcRequest(stateDir, payload, { timeoutMs = 60_000 } = {}) {
   let socket;
-  try { socket = (await readFile(join(stateDir, ADDRESS), 'utf8')).trim(); } catch { throw said(DOWN); }
+  try { socket = (await readFile(join(stateDir, ADDRESS), 'utf8')).trim(); } catch { throw said(DOWN, 'service_down'); }
   const answer = await new Promise((resolve, reject) => {
     const connection = createConnection(socket), timer = setTimeout(() => connection.destroy(new Error('超时')), timeoutMs);
-    let buffer = '';
+    let buffer = '', connected = false;
     connection.setEncoding('utf8');
-    connection.on('connect', () => connection.write(`${JSON.stringify(payload)}\n`));
+    connection.on('connect', () => { connected = true; connection.write(`${JSON.stringify(payload)}\n`); });
     connection.on('data', data => {
       buffer += data;
       const at = buffer.indexOf('\n');
-      if (at >= 0) { clearTimeout(timer); connection.end(); try { resolve(JSON.parse(buffer.slice(0, at))); } catch { reject(said(DOWN)); } }
+      if (at >= 0) { clearTimeout(timer); connection.end(); try { resolve(JSON.parse(buffer.slice(0, at))); } catch { reject(said(CUT)); } }
     });
-    connection.on('error', error => { clearTimeout(timer); reject(said(error.message === '超时' ? '这台机器的 Codex 账号服务没有及时回答' : DOWN)); });
-    connection.on('close', () => { clearTimeout(timer); reject(said(DOWN)); });
+    connection.on('error', error => { clearTimeout(timer); reject(error.message === '超时' ? said('这台机器的 Codex 账号服务没有及时回答') : connected ? said(CUT) : said(DOWN, 'service_down')); });
+    connection.on('close', () => { clearTimeout(timer); reject(connected ? said(CUT) : said(DOWN, 'service_down')); });
   });
   if (!answer.error) return answer.result;
   throw restoreFault(answer.error) ?? said(typeof answer.error.message === 'string' ? answer.error.message : '账号服务出错', answer.error.code);
 }
 
-// The account source the agent's bridge takes (agent/accounts.mjs): the chosen account, and its tokens, from the service of this machine.
+// Tells the service of this machine what changed, if it runs: the change is made either way, so a failure is not told.
+export async function tell(stateDir, payload) {
+  try { await ipcRequest(stateDir, payload, { timeoutMs: 10_000 }); } catch {}
+}
+
+// The account source the agent's bridge takes (agent/accounts.mjs): the chosen account, and its lease of tokens (`{ tokens, generation,
+// expiresAt }`), from the service of this machine.
 export function createIpcAccountSource(stateDir, options) {
   const ask = payload => ipcRequest(stateDir, payload, options);
   return {
     selected: () => ask({ op: 'selected' }),
-    tokens: async (account, { refresh = false, rejectedGeneration } = {}) => (await ask({ op: 'lease', account, refresh, rejectedGeneration })).tokens,
+    tokens: (account, { refresh = false, rejectedGeneration } = {}) => ask({ op: 'lease', account, refresh, rejectedGeneration }),
     reportFault: info => ask({ op: 'reportFault', ...info }),
     close() {},
   };
