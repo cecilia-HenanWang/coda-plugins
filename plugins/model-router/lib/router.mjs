@@ -21,6 +21,13 @@ const HOP = new Set(['connection', 'keep-alive', 'te', 'trailer', 'transfer-enco
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const message = error => String(error?.message ?? error).slice(0, 200);
 
+// 叶子地址 + 剩余路径（含查询串，原样保留）；转发与查本叶子型号共用。
+// Anthropic 叶子地址已以 /v1 结尾（OpenCode 适配也支持这类地址）而剩余路径以 /v1/ 开头时，去掉剩余路径开头的 /v1，免得拼成 /v1/v1。
+export function upstreamUrl(leaf, rest) {
+  const base = leaf.url.replace(/\/+$/, '');
+  return base + (leaf.kind === 'anthropic-messages' && base.endsWith('/v1') && rest.startsWith('/v1/') ? rest.slice(3) : rest);
+}
+
 // 去掉逐跳头（Connection 列出的头也算）与 `extra` 里的头。
 export function stripHeaders(headers, extra = []) {
   const listed = String(headers.connection ?? '').split(',').map(name => name.trim().toLowerCase());
@@ -261,7 +268,7 @@ export class RouterServer {
   attempt({ res, gone, rest, body, headers, leaf, member, tier }) {
     return new Promise(resolve => {
       let target;
-      try { target = new URL(leaf.url.replace(/\/+$/, '') + rest); } catch { resolve({}); return; }
+      try { target = new URL(upstreamUrl(leaf, rest)); } catch { resolve({}); return; }
       if (target.protocol !== 'http:' && target.protocol !== 'https:') { resolve({}); return; }
       const payload = Buffer.from(JSON.stringify({ ...body, model: member.model }));
       let settled = false, responded = false, forwarding = false, connectTimer, headersTimer;

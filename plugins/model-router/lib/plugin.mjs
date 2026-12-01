@@ -9,10 +9,10 @@ const message = error => String(error?.message ?? error).slice(0, 200);
 const defaultLog = text => console.error(`model-router：${text}`);
 
 export class ModelRouter {
-  constructor(coda, { now = Date.now, log = defaultLog, refreshMs, limits, listing } = {}) {
-    Object.assign(this, { coda, now, log, refreshMs, limits, listing });
+  constructor(coda, { now = Date.now, log = defaultLog, refreshMs, limits, listing, timers = { set: setTimeout, clear: clearTimeout } } = {}) {
+    Object.assign(this, { coda, now, log, refreshMs, limits, listing, timers });
     this.leaves = []; this.handles = new Map(); this.disposables = []; this.stopped = false;
-    this.refreshing = null; this.again = false;
+    this.refreshing = null; this.again = false; this.failures = 0; this.retry = null;
   }
 
   async start() {
@@ -57,13 +57,23 @@ export class ModelRouter {
   }
 
   // 重新拉物理叶子表；拉的时候又有变化就再拉一次，并发与抖动合并成至多一轮在跑加一轮排队。
+  // 失败时保留上一次成功的表，按 1s、2s、4s…封顶 60s 退避后自动重读，直到成功；变化通知会跳过等待立即重读。
   refreshLeaves() {
     if (this.refreshing) { this.again = true; return this.refreshing; }
+    this.timers.clear(this.retry); this.retry = null;
     this.refreshing = (async () => {
+      let failed;
       do {
-        this.again = false;
-        try { this.leaves = await this.coda.modelServices.listPhysical(); } catch (error) { this.log(`列不出物理模型服务：${message(error)}`); }
+        this.again = false; failed = false;
+        try { this.leaves = await this.coda.modelServices.listPhysical(); this.failures = 0; } catch (error) {
+          failed = true;
+          this.log(`列不出物理模型服务：${message(error)}`);
+        }
       } while (this.again && !this.stopped);
+      if (failed && !this.stopped) {
+        const delay = Math.min(1000 * 2 ** this.failures++, 60_000);
+        this.retry = this.timers.set(() => { this.retry = null; this.refreshLeaves(); }, delay);
+      }
     })().finally(() => { this.refreshing = null; });
     return this.refreshing;
   }
@@ -101,6 +111,7 @@ export class ModelRouter {
   async stop() {
     if (this.stopped) return;
     this.stopped = true;
+    this.timers.clear(this.retry); this.retry = null;
     for (const { handle } of this.handles.values()) handle.dispose();
     this.handles.clear();
     for (const disposable of this.disposables.splice(0)) disposable.dispose();

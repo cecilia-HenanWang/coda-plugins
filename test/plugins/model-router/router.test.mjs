@@ -79,6 +79,20 @@ test('逐跳头、Retry-After 与状态码分类的单元规则', () => {
   assert.equal(LIMITS.body, 32 * 1024 * 1024);
 });
 
+test('转发：Anthropic 叶子地址已以 /v1 结尾（含末尾斜线）不重复拼 /v1，查询串原样保留；不含 /v1 与 OpenAI 照旧', async t => {
+  const up = await serve(t, json(200, { ok: true }));
+  const r = await setup(t, { spec: {
+    a: { api: 'anthropic-messages', tiers: free([[1, 'm']]) }, b: { api: 'anthropic-messages', tiers: free([[2, 'm']]) },
+    c: { api: 'anthropic-messages', tiers: free([[3, 'm']]) }, g: { tiers: free([[4, 'm']]) },
+  }, leaves: [
+    leaf(1, `${up.url}/v1`, { kind: 'anthropic-messages' }), leaf(2, `${up.url}/v1/`, { kind: 'anthropic-messages' }),
+    leaf(3, `${up.url}/proxy`, { kind: 'anthropic-messages' }), leaf(4, `${up.url}/v1`),
+  ] });
+  for (const model of ['a', 'b', 'c']) assert.equal((await r.ask('/anthropic/v1/messages?beta=true', { model, max_tokens: 1 })).status, 200);
+  assert.equal((await r.ask('/openai/v1/chat/completions?x=1', { model: 'g' })).status, 200);
+  assert.deepEqual(up.requests.map(request => request.url), ['/v1/messages?beta=true', '/v1/messages?beta=true', '/proxy/v1/messages?beta=true', '/v1/chat/completions?x=1']);
+});
+
 test('转发：路径拼接、查询串、model 替换、占位认证与逐跳头（OpenAI Chat、Responses、Anthropic）', async t => {
   const up = await serve(t, json(200, { ok: true }));
   const r = await setup(t, { spec: {

@@ -31,8 +31,8 @@
 - 每台装了本插件的机器持有**自己的一条**记录：`spec` 是本机已应用的完整快照（本机还没有策略时是 `{ version: null, groups: {} }`，这样的记录让管理页找得到这台节点、存下第一份策略；任何节点看到 `version` 为 `null` 的记录一律忽略，不当作更高的版本），`status` 是同步摘要（已应用的版本、本机名、最近刷新时间、冷却项个数，不含任何密钥与请求内容）。摘要只在策略变化时立即写，否则至多每 60 秒一次且只在摘要变了才写，冷却的频繁变化不会写记录。
 - 启动先读状态目录里的 `policy.json`（损坏则忽略并记日志）使其生效，再监听全空间的策略记录。看到任何一条记录的版本**严格高于**本机已应用的、且结构合法，就立即生效、原子落盘，并把**同一个 version 原样**写进本机记录（不升 generation、不改 editor）。同版本、更低的版本和不合法的记录一律忽略。所以编辑者离线后，新上线的机器也能从任一存活节点拿到最新策略，也不会引起写入风暴。
 - 操作 `save`（写权限组）：`{ groups, base? }`。给了 `base` 且不等于本机已应用的版本（`null` 表示本机还没有策略）回 `conflict`，调用方刷新后重试。新版本的 `generation` 是本机见过的最大 generation 加一，`editor` 是本机的稳定机器 ID（`coda/machine@1`，读不到则 `unavailable`）。
-- 操作 `status`（safe，读权限组）：本机已应用的版本、各接口下的组名、当前的物理叶子表（不含叶子的地址）、生效中的冷却项、最近 50 条路由记录（时间、组名、接口、命中的叶子与模型、tier 名与 cost、状态码、耗时、是否切换过）。只含非密信息，管理页读它。
-- 操作 `models`（safe，读权限组）：输入 `{ leafId }`，在被调用的节点上用本机的叶子表找到该叶子（找不到回 `not_found`），以占位凭据 GET 它的模型列表，只回 `{ ids }`：去重、排序、至多 2000 个型号名（超过 200 个字符的丢掉，填不进成员型号）。路径同转发规则：OpenAI 两种是 `叶子地址/models`，Anthropic 是 `叶子地址/v1/models`（`has_more` / `last_id` 翻页，至多 3 页）；超时 10 秒、响应体至多 4 MiB、不跟随重定向。叶子没有回答、非 2xx、响应不是 JSON 或没有 `data` 列表回 `upstream_failed`，消息里只有状态码或原因，不含上游的头与正文。管理页不能直接发 HTTP，拉型号靠它。
+- 操作 `status`（safe，读权限组）：本机已应用的版本、各接口下的组名、当前的物理叶子表（不含叶子的地址；读取失败时保留上一次成功的表，按 1s、2s、4s…封顶 60s 退避自动重读直到成功）、生效中的冷却项、最近 50 条路由记录（时间、组名、接口、命中的叶子与模型、tier 名与 cost、状态码、耗时、是否切换过）。只含非密信息，管理页读它。
+- 操作 `models`（safe，读权限组）：输入 `{ leafId }`，在被调用的节点上用本机的叶子表找到该叶子（找不到回 `not_found`），以占位凭据 GET 它的模型列表，只回 `{ ids }`：去重、排序、至多 2000 个型号名（超过 200 个字符的丢掉，填不进成员型号）。路径同转发规则：OpenAI 两种是 `叶子地址/models`，Anthropic 是 `叶子地址/v1/models`（叶子地址已以 `/v1` 结尾则不重复；`has_more` / `last_id` 翻页，至多 3 页）；超时 10 秒、响应体至多 4 MiB、不跟随重定向。叶子没有回答、非 2xx、响应不是 JSON 或没有 `data` 列表回 `upstream_failed`，消息里只有状态码或原因，不含上游的头与正文。管理页不能直接发 HTTP，拉型号靠它。
 - 登记给 Coda 的 `revision` 取「该接口下可见组名的集合」的摘要，只在集合变化时更新；成员、tier、冷却的变化不触发。
 
 ## 同型号映射（`model-router/models@1`）
@@ -70,7 +70,7 @@
 2. 同一 tier 内，`preferLocal` 不为 `false` 时本机的叶子优先，其余保持写明的顺序。
 3. 按 (叶子, 模型) 去重；跳过 `enabled: false` 的成员、宿主标为离线的叶子、处于冷却的叶子或额度池。
 
-每次尝试把请求体的 `model` 换成成员的 `model`，转到 `叶子地址 + 剩余路径`（叶子地址已含叶子自己的路径，如 `/openai/v1/chat/completions?x=1` → `<叶子>/chat/completions?x=1`，`/anthropic/v1/messages` → `<叶子>/v1/messages`），带占位凭据（OpenAI 系 `Authorization: Bearer coda`，Anthropic `x-api-key: coda`；客户端自己的凭据不转发，`anthropic-version`、`anthropic-beta` 等原样带）。
+每次尝试把请求体的 `model` 换成成员的 `model`，转到 `叶子地址 + 剩余路径`（叶子地址已含叶子自己的路径，如 `/openai/v1/chat/completions?x=1` → `<叶子>/chat/completions?x=1`，`/anthropic/v1/messages` → `<叶子>/v1/messages`；Anthropic 叶子地址已以 `/v1` 结尾时不重复拼，如 `<叶子>/v1` → `<叶子>/v1/messages`），带占位凭据（OpenAI 系 `Authorization: Bearer coda`，Anthropic `x-api-key: coda`；客户端自己的凭据不转发，`anthropic-version`、`anthropic-beta` 等原样带）。
 
 响应头提交**之前**按状态分类：
 

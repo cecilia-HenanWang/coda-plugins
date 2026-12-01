@@ -302,6 +302,63 @@ test('先订阅 onPhysicalChanged 再首次拉取：拉取途中的变化不丢'
   await waitFor(async () => (await h.call('status', {})).leaves.map(({ id }) => id).join() === leafId(2), '叶子表追上变化');
 });
 
+test('物理叶子表：首次拉取失败按退避自动重读，成功后整表替换并重置退避', async t => {
+  const timers = new FakeTimers(), first = [leaf(1, 'http://127.0.0.1:1/v1')];
+  const h = createHarness({ state: mkdtempSync(join(tmpdir(), 'model-router-')), leaves: first });
+  t.after(async () => { await deactivate(); h.host.close(); rmSync(h.host.coda.plugin.state, { recursive: true, force: true }); });
+  h.services.state.fail = true;
+  await activate(h.coda, { log: () => {}, refreshMs: 3_600_000, timers });
+  assert.deepEqual((await h.call('status', {})).leaves, []);   // 首次失败：空表，路由照常运行
+  assert.equal(timers.live(1000).length, 1);
+  h.services.state.fail = false;
+  timers.fire(1000);
+  await waitFor(async () => (await h.call('status', {})).leaves.length === 1, '重读成功后换上新表');
+  assert.equal(timers.list.filter(timer => timer.live).length, 0);   // 成功后不再排重读
+  h.services.state.fail = true;
+  h.services.change([leaf(2, 'http://127.0.0.1:1/v1')]);
+  await settle();
+  assert.equal(timers.live(1000).length, 1);   // 成功后退避已重置，从 1s 重新起算
+});
+
+test('物理叶子表：变化通知触发的刷新失败后保留旧表并重试，成功后换上新表', async t => {
+  const timers = new FakeTimers();
+  const h = await start(t, { leaves: [leaf(1, 'http://127.0.0.1:1/v1')], options: { timers } });
+  h.services.state.fail = true;
+  h.services.change([leaf(2, 'http://127.0.0.1:1/v1')]);
+  await waitFor(() => timers.live(1000).length === 1, '排上重读');
+  assert.deepEqual((await h.call('status', {})).leaves.map(({ id }) => id), [leafId(1)]);   // 失败期间保留旧表
+  h.services.state.fail = false;
+  timers.fire(1000);
+  await waitFor(async () => (await h.call('status', {})).leaves.map(({ id }) => id).join() === leafId(2), '重读成功');
+});
+
+test('物理叶子表：重读失败的退避 1s、2s、4s…封顶 60s；失败期间的变化通知立即重读且不并发重复拉取', async t => {
+  const timers = new FakeTimers();
+  const h = await start(t, { leaves: [leaf(1, 'http://127.0.0.1:1/v1')], options: { timers } });
+  h.services.state.fail = true;
+  h.services.change();
+  for (const ms of [1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000]) {
+    await waitFor(() => timers.live(ms).length === 1, `排上 ${ms} 毫秒后的重读`);
+    timers.fire(ms);
+  }
+  await waitFor(() => timers.live(60000).length === 1, '封顶后仍是 60 秒');
+  const calls = h.services.state.listCalls;
+  h.services.change();   // 等待重读时来了变化通知：清掉待执行的定时器，立即重读一次
+  await settle();
+  assert.equal(h.services.state.listCalls, calls + 1);
+  assert.equal(timers.live(60000).length, 1);   // 又失败：重新排一个，没有叠出第二个
+});
+
+test('物理叶子表：deactivate 取消待执行的重读，不留悬挂定时器', async t => {
+  const timers = new FakeTimers();
+  const h = await start(t, { leaves: [leaf(1, 'http://127.0.0.1:1/v1')], options: { timers } });
+  h.services.state.fail = true;
+  h.services.change();
+  await waitFor(() => timers.live(1000).length === 1, '排上重读');
+  await deactivate();
+  assert.equal(timers.list.filter(timer => timer.live).length, 0);
+});
+
 test('状态查询：版本、组名、冷却与最近的路由记录，不含请求内容', async t => {
   const failing = await upstream(json(500, { private: 'upstream-body' })), good = await upstream(json(200, { ok: true }));
   t.after(() => Promise.all([failing.close(), good.close()]));
@@ -414,6 +471,17 @@ test('models：Anthropic 叶子 GET 叶子地址/v1/models，带占位 x-api-key
   assert.deepEqual(await h.call('models', { leafId: leafId(1) }), { ids: ['claude-a', 'claude-b', 'claude-c'] });
   assert.deepEqual(up.requests.map(request => request.url), ['/v1/models?limit=1000', '/v1/models?limit=1000&after_id=claude-a']);
   assert.deepEqual([up.requests[0].headers['x-api-key'], up.requests[0].headers['anthropic-version'], up.requests[0].headers.authorization], ['coda', '2023-06-01', undefined]);
+});
+
+test('models：Anthropic 叶子地址已以 /v1 结尾（含末尾斜线）不重复拼 /v1；不含 /v1 照旧；OpenAI 不受影响', async t => {
+  const up = await upstream(json(200, { data: [{ id: 'm' }], has_more: false }));
+  t.after(() => up.close());
+  const h = await start(t, { leaves: [
+    leaf(1, `${up.url}/v1`, { kind: 'anthropic-messages' }), leaf(2, `${up.url}/v1/`, { kind: 'anthropic-messages' }),
+    leaf(3, `${up.url}/proxy`, { kind: 'anthropic-messages' }), leaf(4, `${up.url}/v1`),
+  ] });
+  for (const n of [1, 2, 3, 4]) await h.call('models', { leafId: leafId(n) });
+  assert.deepEqual(up.requests.map(request => request.url), ['/v1/models?limit=1000', '/v1/models?limit=1000', '/proxy/v1/models?limit=1000', '/v1/models']);
 });
 
 test('models：Anthropic 翻页至多 3 页；型号名至多 2000 个，过长的（不能填成员型号）丢掉', async t => {

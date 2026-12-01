@@ -1,6 +1,7 @@
 // 拉一个物理叶子的型号名（管理页填成员型号用）：以占位凭据 GET 它的模型列表，只回 `data[].id`，不回传任何头或正文。
-// 路径与块 1 的转发规则一致：OpenAI 两种是 `叶子地址/models`，Anthropic 是 `叶子地址/v1/models`（分页跟 has_more / last_id）。
+// 路径与块 1 的转发规则一致：OpenAI 两种是 `叶子地址/models`，Anthropic 是 `叶子地址/v1/models`（叶子地址已以 /v1 结尾则不重复，见 upstreamUrl；分页跟 has_more / last_id）。
 import { LIMITS as POLICY_LIMITS } from './policy.mjs';
+import { upstreamUrl } from './router.mjs';
 
 export const LIMITS = { ms: 10_000, bytes: 4 * 1024 * 1024, pages: 3, pageSize: 1000, ids: 2000 };
 const ANTHROPIC = 'anthropic-messages';
@@ -39,7 +40,7 @@ async function getJson(url, headers, { fetch, timers, limits }) {
 // 返回去重、排序、至多 `limits.ids` 个型号名；失败抛 Error（消息里没有上游的头或正文）。
 export async function fetchModelIds(leaf, { fetch = globalThis.fetch, timers = { set: setTimeout, clear: clearTimeout }, limits = {} } = {}) {
   const used = { fetch, timers, limits: { ...LIMITS, ...limits } };
-  const anthropic = leaf.kind === ANTHROPIC, base = leaf.url.replace(/\/+$/, '') + (anthropic ? '/v1/models' : '/models');
+  const anthropic = leaf.kind === ANTHROPIC, base = upstreamUrl(leaf, anthropic ? '/v1/models' : '/models');
   const ids = new Set();
   let after = null;
   for (let page = 0; page < (anthropic ? used.limits.pages : 1); page++) {
