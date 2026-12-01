@@ -2,8 +2,10 @@
 // the child process's inline config. OpenCode lists, selects and resumes their models itself; the machine's own providers and
 // config files stay as they are.
 import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { parseTree } from 'jsonc-parser';
+import { parse as parseJsonc, parseTree } from 'jsonc-parser';
 import { lastListed } from './last-listed.mjs';
 
 export const SETTING = 'opencode.modelProviders';
@@ -130,6 +132,27 @@ export function inlineConfig(env) {
     const name = `CODA_OPENCODE_CONFIG_${randomUUID().replaceAll('-', '_')}`;
     return { ...env, ...variables, [name]: updated, OPENCODE_CONFIG_CONTENT: `{env:${name}}` };
   } };
+}
+
+// A whole value of the inline config that is an `{env:…}` or `{file:…}` template, as the config's keys that Coda adds to
+// are read: `value` is its text with the first pass of env done, `variable` the env template that gave it, `file` the
+// `{file:…}` it is. Env in a file's path expands once, before the file is read; one supplied by an env value already has.
+export function templateValue(inline, env, key, empty) {
+  const source = inline.config.get(key) ?? empty, variable = /^\{env:([^}]+)\}$/.exec(source);
+  const value = variable ? env[variable[1]] || '' : !inline.envExpanded && source.startsWith('{file:')
+    ? source.replace(/\{env:([^}]+)\}/g, (_, name) => env[name] || '') : source;
+  return { value, variable, file: /^\{file:([^}]+)\}$/.exec(value.trim()) };
+}
+
+// What OpenCode substitutes for a file reference: the file's trimmed contents, escaped as a JSON string's (not a JSON
+// include), then parsed with the rest. The value, or undefined if that is not valid JSONC. A file that cannot be read
+// substitutes empty. Templates in the file get no second pass.
+export function fileValue(file, env, cwd) {
+  const path = file.startsWith('~/') ? join(env.HOME || homedir(), file.slice(2)) : resolve(cwd, file);
+  let text;
+  try { text = readFileSync(path, 'utf8'); } catch { text = ''; }
+  const errors = [], value = parseJsonc(JSON.stringify(text.trim()).slice(1, -1), errors, { allowTrailingComma: true });
+  return errors.length ? undefined : value;
 }
 
 function inlineProvider(env, id, provider) {
