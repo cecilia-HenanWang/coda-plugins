@@ -44,7 +44,7 @@ test('a login is the keychain entry being there; a keychain that cannot be asked
 // and a keychain that has the login entry or not. `usage`: what `agy -p /usage --output-format json` prints (the real report
 // of agy 1.5.9, without an account in it, unless given) and `usageExit` its exit code.
 const report = JSON.parse(await readFile(new URL('usage.json', import.meta.url), 'utf8'));
-async function machine(t, { version = '1.5.9', login = true, usage = JSON.stringify(report), usageExit = 0 } = {}) {
+async function machine(t, { version = '1.5.20', login = true, usage = JSON.stringify(report), usageExit = 0 } = {}) {
   const home = await mkdtemp(join(tmpdir(), 'coda-antigravity-'));
   t.after(() => rm(home, { recursive: true, force: true }));
   await mkdir(join(home, '.local/bin'), { recursive: true });
@@ -72,7 +72,7 @@ test('the type shows nothing without a login, and the quota of each model group 
     { label: 'Gemini 5 小时', value: '剩余 97%', fraction: 0.97, time: '2026-11-16T11:16:54.000Z' },
     { label: 'Claude and GPT 每周', value: '剩余 100%', fraction: 1, time: '2026-11-23T08:37:53.000Z' },
     { label: 'Claude and GPT 5 小时', value: '剩余 100%', fraction: 1, time: '2026-11-16T13:37:53.000Z' },
-    { label: 'CLI 版本', value: '1.5.9' }] }]);
+    { label: 'CLI 版本', value: '1.5.20' }] }]);
   // The sign-in asks for the code, and the CLI is there to sign in with.
   assert.deepEqual(result.spec.signIn, { installed: true, installable: true, input: 'authorizationCode', note: result.spec.signIn.note });
   // The report is asked for as the CLI's own read-only one, from the temporary directory, with its update off for that run.
@@ -123,7 +123,7 @@ test('a quota that cannot be had fails the command with the reason, also after a
     const m = await machine(t);
     assert.equal((await record(m.env)).spec.resources[0].values.length, 5);
     await writeFile(join(m.home, 'usage.json'), options.usage ?? JSON.stringify(report));
-    if (options.usageExit) await writeFile(join(m.home, '.local/bin/agy'), `#!/bin/sh\nif [ "$1" = --version ]; then echo 1.5.9; exit 0; fi\nexit ${options.usageExit}\n`, { mode: 0o755 });
+    if (options.usageExit) await writeFile(join(m.home, '.local/bin/agy'), `#!/bin/sh\nif [ "$1" = --version ]; then echo 1.5.20; exit 0; fi\nexit ${options.usageExit}\n`, { mode: 0o755 });
     await assert.rejects(record(m.env), { message: /^暂时无法获取额度：/ }, what);
   }
 });
@@ -131,7 +131,7 @@ test('a quota that cannot be had fails the command with the reason, also after a
 test('the reason of a CLI that fails is its own first line, whole', async t => {
   const m = await machine(t, { usageExit: 1 });
   await writeFile(join(m.home, '.local/bin/agy'), `#!/bin/sh
-if [ "$1" = --version ]; then echo 1.5.9; exit 0; fi
+if [ "$1" = --version ]; then echo 1.5.20; exit 0; fi
 echo "Error: failed to start the language server: could not find a usable network interface for the session" >&2
 exit 1
 `, { mode: 0o755 });
@@ -143,9 +143,9 @@ exit 1
 function readingAt(spent) {
   let clock = 0; const asks = [];
   const io = { now: () => clock,
-    ask: (binary, timeout) => { asks.push(['version', timeout]); clock += spent; return { status: 0, stdout: '1.5.9\n' }; },
+    ask: (binary, timeout) => { asks.push(['version', timeout]); clock += spent; return { status: 0, stdout: '1.5.20\n' }; },
     report: (binary, run, timeout) => { asks.push(['usage', timeout]); return report; } };
-  return { got: reading('agy', 25_000, '1.5.9', io), asks };
+  return { got: reading('agy', 25_000, '1.5.20', io), asks };
 }
 
 test('the version and the quota are given what is left of the reading time, and no quota is asked for when too little is left', () => {
@@ -155,16 +155,16 @@ test('the version and the quota are given what is left of the reading time, and 
   // 20 seconds went in the version: 4 seconds are left, less the one to print.
   const slow = readingAt(20_000);
   assert.deepEqual(slow.asks, [['version', 24_000], ['usage', 4_000]]);
-  assert.equal(slow.got.version, '1.5.9');
+  assert.equal(slow.got.version, '1.5.20');
   // 22 seconds: 2 are left, which is too little to ask for a report; it is said, and the version still given.
   const late = readingAt(22_000);
   assert.deepEqual(late.asks, [['version', 24_000]]);
-  assert.deepEqual(late.got, { version: '1.5.9', failure: '读取超时' });
+  assert.deepEqual(late.got, { version: '1.5.20', failure: '读取超时' });
   // A CLI too old is not asked for a quota, and one that cannot say its version has none.
-  assert.deepEqual(reading('agy', 25_000, '1.5.9', { now: () => 0, ask: () => ({ status: 0, stdout: '1.5.8' }) }), { version: '1.5.8', tooOld: true });
-  assert.deepEqual(reading('agy', 25_000, '1.5.9', { now: () => 0, ask: () => ({ status: 1 }) }), { version: null });
+  assert.deepEqual(reading('agy', 25_000, '1.5.20', { now: () => 0, ask: () => ({ status: 0, stdout: '1.5.19' }) }), { version: '1.5.19', tooOld: true });
+  assert.deepEqual(reading('agy', 25_000, '1.5.20', { now: () => 0, ask: () => ({ status: 1 }) }), { version: null });
   // A report that fails is the reason.
-  assert.deepEqual(reading('agy', 25_000, '1.5.9', { now: () => 0, ask: () => ({ status: 0, stdout: '1.5.9' }), report: () => { throw new Error('boom'); } }), { version: '1.5.9', failure: 'boom' });
+  assert.deepEqual(reading('agy', 25_000, '1.5.20', { now: () => 0, ask: () => ({ status: 0, stdout: '1.5.20' }), report: () => { throw new Error('boom'); } }), { version: '1.5.20', failure: 'boom' });
 });
 
 test('a report of more groups than a reading lists values is cut to 7, the version still the last, and its words to the limit', async t => {
@@ -176,13 +176,13 @@ test('a report of more groups than a reading lists values is cut to 7, the versi
   const [resource] = (await record(m.env)).spec.resources;
   assert.equal(resource.values.length, 8);
   assert.deepEqual(resource.values.slice(0, 7).map(v => v.label.slice(0, 1)), ['A', 'A', 'B', 'B', 'C', 'C', 'D']);
-  assert.deepEqual(resource.values[7], { label: 'CLI 版本', value: '1.5.9' });
+  assert.deepEqual(resource.values[7], { label: 'CLI 版本', value: '1.5.20' });
   assert.equal(resource.error, undefined);
 });
 
 test('a login with a CLI that is old or gone is shown with what to do, and the sign-in is still in the record, offering the install', async t => {
-  const old = await record((await machine(t, { version: '1.5.8' })).env);
-  assert.match(old.spec.resources[0].error, /低于所需的 1\.5\.9/);
+  const old = await record((await machine(t, { version: '1.5.19' })).env);
+  assert.match(old.spec.resources[0].error, /低于所需的 1\.5\.20/);
   assert.deepEqual(old.spec.resources[0].values.map(v => v.label), ['CLI 版本'], 'no quota is asked of a CLI too old');
   assert.deepEqual([old.spec.signIn.installed, old.spec.signIn.installable], [false, true]);
   const gone = await record((await machine(t, { version: '' })).env);
@@ -192,16 +192,16 @@ test('a login with a CLI that is old or gone is shown with what to do, and the s
 
 test('a CLI that cannot say its version fails the command with the reason, also after a reading that went well', async t => {
   const m = await machine(t);
-  assert.equal((await record(m.env)).spec.resources[0].values.at(-1).value, '1.5.9');
+  assert.equal((await record(m.env)).spec.resources[0].values.at(-1).value, '1.5.20');
   await writeFile(join(m.home, '.local/bin/agy'), '#!/bin/sh\necho oops\n', { mode: 0o755 });
   await assert.rejects(record(m.env), { message: /^读不出 Antigravity CLI 的版本（.*\.local\/bin\/agy）$/ });
 });
 
 test('the sign-in counts the CLI as installed only when it is new enough', async t => {
-  for (const [version, expected] of [['1.5.9', true], ['1.6.0', true], ['1.5.8', false], ['', false]])
+  for (const [version, expected] of [['1.5.20', true], ['1.6.0', true], ['1.5.19', false], ['1.5.9', false], ['', false]])
     assert.equal((await record((await machine(t, { version })).env)).spec.signIn.installed, expected, version);
   // Also without a login, where the quota is not read: the CLI is asked its version alone.
-  for (const [version, expected] of [['1.5.9', true], ['1.5.8', false], ['', false]])
+  for (const [version, expected] of [['1.5.20', true], ['1.5.19', false], ['', false]])
     assert.equal((await record((await machine(t, { version, login: false })).env)).spec.signIn.installed, expected, `${version} without a login`);
 });
 
