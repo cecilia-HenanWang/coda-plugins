@@ -38,7 +38,7 @@ test('the module opens a 0600 socket named by a 0600 ipc.json, answers lease and
   writeToken({ alias: 'work', appId: 'cli_a', baseUrl: 'https://open.feishu.cn', accessToken: ACCESS, refreshToken: 'r-x', expiresAt: Date.now() + 3600_000,
     refreshExpiresAt: null, scope: '', user: { name: '张三' }, updatedAt: 0, refreshFailure: null }, state);
   const mock = createMockCoda({ plugin: { id: 'feishu', state, protocols: manifest('feishu').contributes.protocols }, settings });
-  await mock.coda.replace(KIND, [{ key: recordKey('work'), spec: { account: 'work', appId: 'cli_a', site: 'https://open.feishu.cn', state: 'ready', userName: '张三', sessionVersion: '' } }]);
+  await mock.coda.replace(KIND, [{ key: recordKey('work'), spec: { account: 'work', appId: 'cli_a', site: 'https://open.feishu.cn', state: 'ready', userName: '张三', sessionVersion: '', secretVersion: '' } }]);
   await activate(mock.coda, { hub: { readSecrets: async () => ({ work: SECRET }) } });
   t.after(async () => { await deactivate(); mock.close(); });
   const address = join(state, ADDRESS), { socket } = JSON.parse(readFileSync(address, 'utf8'));
@@ -86,8 +86,15 @@ test('the command line is read past global flags: what keeps credentials of its 
       ['--bot-app-secret=s', 'skills', 'list'], ['--config', '/tmp/c.yaml', 'doc'], ['auth', 'login', '--help']],
     status: [['auth', 'status'], ['-o', 'json', 'auth', 'status'], ['--debug', 'auth', 'status', '--json']],
     local: [[], ['-h'], ['--help'], ['help', 'doc'], ['-v'], ['--version'], ['version'], ['skills', 'list'], ['skills', 'read', 'feishu-cli-docs'], ['schema', 'im.message.create'],
-      ['completion', 'zsh'], ['doc', 'get', '--help'], ['--debug', 'skills', 'list']],
-    lease: [['doc', 'get', 'id'], ['-o', 'json', 'msg', 'send'], ['auth', 'check'], ['api', 'GET', '/open-apis/x']],
+      ['completion', 'zsh'], ['doc', 'get', '--help'], ['--debug', 'skills', 'list'], ['doc', 'get', '-h'], ['doc', 'get', '--help=true'], ['-o', 'json', '--help'],
+      ['msg', 'send', '--text=x', '--help'], ['doc', 'get', '-ojson', '--help'], ['doc', 'get', '--debug', '--help'], ['doc', 'get', '-o', 'json', '--help'],
+      ['msg', 'send', '--help=false', '--help']],
+    lease: [['doc', 'get', 'id'], ['-o', 'json', 'msg', 'send'], ['auth', 'check'], ['api', 'GET', '/open-apis/x'],
+      // A help flag that is an option's value, said false, or after `--` is the command's own.
+      ['msg', 'send', '--text', '--help'], ['msg', 'send', '--text', '-h'], ['msg', 'send', '--help=false'], ['msg', 'send', '-h=false'], ['msg', 'send', '--', '--help'],
+      ['doc', 'get', '-o', '--help'], ['--help=false', 'doc', 'get'], ['doc', 'get', 'id', '-v'],
+      // Help asked for and taken back later.
+      ['msg', 'send', '--help', '--help=false'], ['msg', 'send', '-h', '-h=false'], ['--help', '--help=false', 'msg', 'send'], ['-h', 'msg', 'send', '--help=false']],
   };
   for (const [kind, lines] of Object.entries(kinds)) for (const argv of lines) assert.equal(classify(argv).kind, kind, argv.join(' '));
   assert.equal(classify(['-o', 'json', 'auth', 'status']).json, true);
@@ -96,11 +103,13 @@ test('the command line is read past global flags: what keeps credentials of its 
   for (const argv of kinds.blocked) assert.match(classify(argv).message, /Coda/, argv.join(' '));
 });
 
-test('the account is CODA_FEISHU_ACCOUNT, else feishu.account as Coda resolved it, else left to the module', () => {
+test('the account is CODA_FEISHU_ACCOUNT, else feishu.account of the settings Coda resolved (\'\' when they name none), else left to the module', () => {
   assert.equal(resolveAccount({ CODA_FEISHU_ACCOUNT: ' side ', CODA_PLUGIN_SETTINGS: JSON.stringify({ 'feishu.account': 'tagged' }) }), 'side');
   assert.equal(resolveAccount({ CODA_PLUGIN_SETTINGS: JSON.stringify({ 'feishu.account': ' tagged ' }) }), 'tagged');
-  assert.equal(resolveAccount({ CODA_FEISHU_ACCOUNT: '  ', CODA_PLUGIN_SETTINGS: '{}' }), '');
-  assert.equal(resolveAccount({}), '');
+  assert.equal(resolveAccount({ CODA_FEISHU_ACCOUNT: '  ', CODA_PLUGIN_SETTINGS: JSON.stringify({ 'feishu.account': '' }) }), '', 'resolved to none: said so');
+  assert.equal(resolveAccount({ CODA_PLUGIN_SETTINGS: JSON.stringify({ 'feishu.account': '  ' }) }), '');
+  assert.equal(resolveAccount({ CODA_FEISHU_ACCOUNT: '  ', CODA_PLUGIN_SETTINGS: '{}' }), '', 'settings resolved without it: none, not the machine\'s');
+  for (const settings of [undefined, 'not json', '[]', 'null']) assert.equal(resolveAccount({ CODA_PLUGIN_SETTINGS: settings }), undefined, settings);
 });
 
 // A machine where feishu-cli runs: its state with a stand-in native CLI, a socket answering as `target` does, and `run(argv)`, the
@@ -161,10 +170,18 @@ test('a business command runs the native CLI in the caller\'s directory with an 
   assert.deepEqual(ran.seen.ARG, ['--config', config, '-o', 'json', 'doc', 'get', 'doc id', '--flag=x'], 'pointed at the empty config, not the directory\'s');
   assert.ok(existsSync(join(m.cwd, 'config.yaml')), 'the caller\'s directory is left as it is');
   assert.ok(!ran.stdout.includes(ACCESS) && !ran.stderr.includes(ACCESS) && !ran.stderr.includes(SECRET));
-  // CODA_FEISHU_ACCOUNT comes first; with neither, the module chooses.
+  // CODA_FEISHU_ACCOUNT comes first; settings that name none, the module is told so; with no settings, the module chooses.
   await m.run(['doc', 'get', 'x'], { CODA_FEISHU_ACCOUNT: 'side', CODA_PLUGIN_SETTINGS: JSON.stringify({ 'feishu.account': 'tagged' }) });
-  await m.run(['doc', 'get', 'x']);
-  assert.deepEqual(m.asked.slice(1), [['lease', 'side'], ['lease', undefined]]);
+  await m.run(['doc', 'get', 'x'], { CODA_PLUGIN_SETTINGS: JSON.stringify({ 'feishu.account': '' }) });
+  await m.run(['doc', 'get', 'x'], { CODA_PLUGIN_SETTINGS: undefined });
+  assert.deepEqual(m.asked.slice(1), [['lease', 'side'], ['lease', ''], ['lease', undefined]]);
+  // A help flag that is an option's value, said false, taken back or after `--` is no help: a lease is asked for.
+  for (const argv of [['msg', 'send', '--text', '--help'], ['msg', 'send', '--help=false'], ['msg', 'send', '--', '--help'], ['msg', 'send', '--help', '--help=false'],
+    ['--help', '--help=false', 'msg', 'send']]) {
+    const ran = await m.run(argv);
+    assert.equal(ran.code, 0, ran.stderr); assert.equal(ran.seen.FEISHU_USER_ACCESS_TOKEN, ACCESS, argv.join(' '));
+  }
+  assert.equal(m.asked.length, 9);
   // Ended by a signal, the wrapper ends by it too.
   const killed = await m.run(['doc', 'get', 'x'], { FAKE_SIGNAL: 'TERM' });
   assert.deepEqual([killed.code, killed.signal], [null, 'SIGTERM']);
@@ -172,7 +189,7 @@ test('a business command runs the native CLI in the caller\'s directory with an 
 
 test('help, versions, skills, schemas and completions run with no lease and none of the caller\'s credentials', async t => {
   const m = await machine(t, { target: { lease: () => { throw said('不该领租约', 'x'); } } });
-  for (const argv of [[], ['--help'], ['-v'], ['skills', 'list'], ['skills', 'read', 'feishu-cli-docs'], ['schema'], ['completion', 'zsh'], ['doc', '--help']]) {
+  for (const argv of [[], ['--help'], ['-v'], ['skills', 'list'], ['skills', 'read', 'feishu-cli-docs'], ['schema'], ['completion', 'zsh'], ['doc', '--help'], ['doc', 'get', '--help']]) {
     const ran = await m.run(argv);
     assert.equal(ran.code, 0, `${argv.join(' ')}: ${ran.stderr}`);
     assert.deepEqual(ran.seen.ARG, ['--config', join(m.state, 'isolated-home', 'config.yaml'), ...argv]);
@@ -205,7 +222,7 @@ test('auth status says what Coda routes this directory to, as text or JSON, and 
   assert.match(text.stdout, /状态：可用/);
   const asJson = await m.run(['-o', 'json', 'auth', 'status']);
   assert.deepEqual(JSON.parse(asJson.stdout), STATUS);
-  assert.deepEqual(m.asked, [['status', 'work'], ['status', undefined]]);
+  assert.deepEqual(m.asked, [['status', 'work'], ['status', '']]);
   for (const ran of [text, asJson]) assert.ok(!ran.stdout.includes(ACCESS) && !ran.stdout.includes(SECRET));
   const down = await machine(t, { target: { status: () => ({ ...STATUS, online: false, expiresAt: undefined, error: { code: 'unreachable', message: '飞书托管机「mac-host」暂时连不上（超时）' } }) } });
   const offline = await down.run(['auth', 'status']);
@@ -237,7 +254,7 @@ test('what Feishu wrote in a failed renewal reaches neither the socket, auth sta
   writeToken({ alias: 'work', appId: 'cli_a', baseUrl: 'https://open.feishu.cn', accessToken: ACCESS, refreshToken: 'r-x', expiresAt: Date.now() + 60_000,
     refreshExpiresAt: null, scope: '', user: { name: '张三' }, updatedAt: 0, refreshFailure: null, session: 's1' }, state);
   const mock = createMockCoda({ plugin: { id: 'feishu', state, protocols: manifest('feishu').contributes.protocols }, settings });
-  await mock.coda.replace(KIND, [{ key: recordKey('work'), spec: { account: 'work', appId: 'cli_a', site: 'https://open.feishu.cn', state: 'ready', userName: '张三', sessionVersion: 's1' } }]);
+  await mock.coda.replace(KIND, [{ key: recordKey('work'), spec: { account: 'work', appId: 'cli_a', site: 'https://open.feishu.cn', state: 'ready', userName: '张三', sessionVersion: 's1', secretVersion: '' } }]);
   const fetch = async () => new Response(JSON.stringify({ code: 99991400, msg: MARKER, error: MARKER, error_description: MARKER }), { status: 400 });
   await activate(mock.coda, { hub: { readSecrets: async () => ({ work: SECRET }), fetch } });
   t.after(async () => { await deactivate(); mock.close(); });

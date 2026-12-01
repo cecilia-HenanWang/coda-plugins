@@ -13,12 +13,13 @@ import { createMockCoda } from '../../helpers/mock-coda.mjs';
 import { manifest, pluginEnv } from '../command.mjs';
 import { pluginDir } from '../plugin.mjs';
 import { configOf, recordKey } from '../../../plugins/feishu/lib/config.mjs';
-import { accountRecords } from '../../../plugins/feishu/lib/records.mjs';
+import { accountRecord, accountRecords, resourceRecord } from '../../../plugins/feishu/lib/records.mjs';
 import { generation } from '../../../plugins/feishu/lib/oauth.mjs';
 import { FeishuHub, serveLease, spawnSecrets } from '../../../plugins/feishu/lib/hub.mjs';
 import { FeishuRouter, REUSE_MS } from '../../../plugins/feishu/lib/remote.mjs';
 import { readToken, tokenFile, writeToken } from '../../../plugins/feishu/lib/store.mjs';
 import { KIND, MAX_BODY } from '../../../plugins/feishu/lib/wire.mjs';
+import { resolveAccount } from '../../../plugins/feishu/lib/cli-runner.mjs';
 
 const protocols = manifest('feishu').contributes.protocols;
 const SECRET = 'app-secret-value', ACCESS = 'u-access-old', REFRESH = 'r-refresh-old', NEW_ACCESS = 'u-access-new', NEW_REFRESH = 'r-refresh-new';
@@ -62,7 +63,10 @@ async function host(t, { settings = HOST_SETTINGS, logins = [login('work')], fet
   const served = await serveLease(mock.coda, () => hub);
   t.after(() => { served.dispose(); mock.close(); });
   const records = await mock.coda.replace(KIND, accountRecords(configOf(settings, alias => secrets[alias] ?? null), state, clock.now));
-  const post = (body, { caller = FEISHU, record = records[0] } = {}) => mock.stream({ kind: KIND, id: record.id }, 'lease',
+  // The stream of the record of the account the body names (none there: a record the host does not hold), else of the first.
+  const named = body => body && typeof body === 'object' ? body.account : undefined;
+  const target = body => named(body) === undefined ? records[0] : records.find(entry => entry.spec.account === named(body)) ?? { id: 'no-such-record' };
+  const post = (body, { caller = FEISHU, record = target(body) } = {}) => mock.stream({ kind: KIND, id: record.id }, 'lease',
     new Request('http://stream/', { method: 'POST', body: typeof body === 'string' ? body : JSON.stringify(body), duplex: 'half' }), { caller });
   return { mock, hub, state, records, post, clock };
 }
@@ -91,7 +95,7 @@ test('a body over the limit, not JSON or not a lease request is refused before a
   const h = await host(t);
   const big = await json(await h.post(JSON.stringify({ account: 'work', pad: 'x'.repeat(MAX_BODY) })));
   assert.equal(big.status, 413); assert.equal(JSON.parse(big.text).error.code, 'too_large'); assert.equal(big.cache, 'no-store');
-  for (const body of ['not json', { op: 'x' }, { account: '' }, { account: 'x'.repeat(257) }, { account: 'work', forceRefresh: 'yes' }]) {
+  for (const body of ['not json', '"work"', '[]', { account: '' }, { account: 5 }, { account: 'x'.repeat(257) }, { account: 'work', forceRefresh: 'yes' }]) {
     const answer = await json(await h.post(body));
     assert.equal(answer.status, 400, JSON.stringify(body)); assert.equal(JSON.parse(answer.text).error.code, 'invalid_input');
   }
@@ -125,6 +129,24 @@ test('an account not there, not configured, not signed in or whose renewal is re
   await unread.hub.load(HOST_SETTINGS);
   const answer = await json(await unread.post({ account: 'work' }));
   assert.equal(answer.status, 503); assert.equal(JSON.parse(answer.text).error.code, 'secrets_unreadable'); assert.deepEqual(leaks(answer.text), []);
+});
+
+test('a record\'s stream leases only its own account: another named in the body is refused, none named is the record\'s', async t => {
+  const SIDE_SECRET = 'side-app-secret', SIDE_ACCESS = 'u-access-side';
+  const h = await host(t, { settings: { 'feishu.host': true, 'feishu.accounts': { work: { appId: 'cli_a' }, side: { appId: 'cli_a' } } },
+    secrets: { work: SECRET, side: SIDE_SECRET }, logins: [login('work'), login('side', { accessToken: SIDE_ACCESS })] });
+  const [work, side] = ['work', 'side'].map(alias => h.records.find(entry => entry.spec.account === alias));
+  const crossed = await json(await h.post({ account: 'side' }, { record: work }));
+  assert.equal(crossed.status, 403); assert.equal(crossed.cache, 'no-store'); assert.equal(JSON.parse(crossed.text).error.code, 'account_mismatch');
+  assert.ok(![SIDE_SECRET, SIDE_ACCESS, SECRET, ACCESS].some(secret => crossed.text.includes(secret)), 'neither account\'s credentials');
+  const own = JSON.parse((await json(await h.post({}, { record: side }))).text);
+  assert.deepEqual([own.account, own.accessToken, own.appSecret], ['side', SIDE_ACCESS, SIDE_SECRET]);
+  assert.equal(JSON.parse((await json(await h.post({ account: 'work' }, { record: work }))).text).appSecret, SECRET);
+  // A record the host does not hold, or of an account no longer in its settings: no lease.
+  const stale = await json(await h.post({}, { record: { id: 'no-such-record' } }));
+  assert.equal(stale.status, 404); assert.equal(JSON.parse(stale.text).error.code, 'no_account'); assert.deepEqual(leaks(stale.text), []);
+  await h.hub.load({ 'feishu.host': true, 'feishu.accounts': { work: { appId: 'cli_a' } } });
+  assert.equal((await json(await h.post({}, { record: side }))).status, 404);
 });
 
 test('the stream and this machine\'s own leases share one renewal per account', async t => {
@@ -185,6 +207,20 @@ test('a machine routes to the one host of the account asked for, else of its own
   await assert.rejects(consumer(t, []).router.lease(), error => error.code === 'no_account' && /托管飞书登录/.test(error.message));
   await assert.rejects(consumer(t, [{ host: h, state: 'signed_out' }]).router.lease(), error => error.code === 'no_account' && /都还不能用/.test(error.message));
   await assert.rejects(one.router.lease('ghost'), error => error.code === 'no_account' && /ghost/.test(error.message) && /work/.test(error.message));
+});
+
+test('a directory that resolves feishu.account to none takes the only ready account of the space, never its machine\'s default', async t => {
+  const h = await host(t, { settings: { ...HOST_SETTINGS, 'feishu.accounts': { work: { appId: 'cli_a' }, personal: { appId: 'cli_a' } } },
+    secrets: { work: SECRET, personal: SECRET }, logins: [login('work'), login('personal', { user: { name: '李四' } })] });
+  const both = consumer(t, [{ host: h, alias: 'work' }, { host: h, alias: 'personal', id: 'personal-rec' }], { settings: { 'feishu.account': 'work' } });
+  await assert.rejects(both.router.lease(''), error => error.code === 'ambiguous_account' && /personal/.test(error.message) && /work/.test(error.message));
+  await assert.rejects(both.router.status(''), { code: 'ambiguous_account' });
+  // Settings Coda resolved for the directory that name no account at all are the same.
+  await assert.rejects(both.router.lease(resolveAccount({ CODA_PLUGIN_SETTINGS: '{}' })), { code: 'ambiguous_account' });
+  assert.equal((await both.router.lease()).account, 'work', 'nothing asked for: the machine\'s default');
+  const one = consumer(t, [{ host: h, alias: 'work', state: 'signed_out' }, { host: h, alias: 'personal', id: 'personal-rec' }], { settings: { 'feishu.account': 'work' } });
+  assert.equal((await one.router.lease('')).account, 'personal');
+  assert.equal((await one.router.status('')).account, 'personal');
 });
 
 test('two machines hosting one account is refused naming both, and a host that cannot be reached is said with no other login', async t => {
@@ -251,6 +287,25 @@ test('a lease kept is dropped as soon as the record says the account signed out,
   assert.notEqual(after, before); assert.equal(after.accessToken, 'u-access-third'); assert.equal(c.opened.length, 3);
 });
 
+test('a lease kept is not used once the host\'s record says the App Secret changed: the next one has the new secret', async t => {
+  const ROTATED = 'app-secret-rotated';
+  const h = await host(t);
+  const c = consumer(t, [{ host: h }]);
+  c.records[0].spec.secretVersion = h.records[0].spec.secretVersion;
+  assert.equal((await c.router.lease()).appSecret, SECRET);
+  // Rotated on the host, same alias, App ID and sign-in: its records say so (as scripts/accounts.mjs would write them).
+  h.hub.readSecrets = async () => ({ work: ROTATED });
+  await h.hub.load(HOST_SETTINGS);
+  const rotated = accountRecord(configOf(HOST_SETTINGS, () => ROTATED).accounts[0], h.state, START).spec;
+  assert.equal(rotated.sessionVersion, c.records[0].spec.sessionVersion);
+  assert.notEqual(rotated.secretVersion, c.records[0].spec.secretVersion);
+  assert.match(rotated.secretVersion, /^[0-9a-f]{12}$/);
+  c.records[0].spec.secretVersion = rotated.secretVersion;
+  const second = await c.router.lease();
+  assert.equal(second.appSecret, ROTATED);
+  assert.equal(c.opened.length, 2, 'asked of the host again');
+});
+
 test('the records of offline machines are left out: an old host away is no conflict, nor blocks the only online account', async t => {
   const fresh = await host(t);
   // The old host of `work` is offline; the new one is not: no conflict, and the new one is used.
@@ -306,6 +361,76 @@ test('a lease kept is forgotten when no account is named too, as soon as the rec
   assert.equal(c.router.cache.size, 0);
 });
 
+// The host's `coda/resource@1` record of an account, as its hub last wrote it.
+const resourceOf = async (h, alias) => (await h.mock.coda.list('coda/resource@1', { scope: 'local' })).find(entry => entry.spec.type === recordKey(alias))?.spec;
+
+test('a renewal rewrites the account\'s records at once: the resources page shows the new expiry, or that it needs signing in again', async t => {
+  const h = await host(t, { logins: [login('work', { expiresAt: START + 60_000 })] });
+  assert.equal(await resourceOf(h, 'work'), undefined);
+  const lease = await h.hub.lease('work');
+  assert.equal(lease.expiresAt, START + 7200_000);
+  const renewed = await resourceOf(h, 'work');
+  assert.deepEqual(renewed.resources[0].values[1], { label: '访问令牌', value: '有效', time: new Date(START + 7200_000).toISOString() });
+  assert.equal(renewed.resources[0].error, undefined);
+  assert.equal((await h.mock.coda.list(KIND, { scope: 'local' }))[0].spec.state, 'ready');
+  assert.deepEqual(leaks(JSON.stringify(renewed)), []);
+  // Refused for good (20073): both records say so before the lease fails.
+  const dead = await host(t, { fetch: feishu({ answer: { code: 20073, msg: 'used' } }).fetch, logins: [login('work', { expiresAt: START + 60_000 })] });
+  await assert.rejects(dead.hub.lease('work'), { code: 'needs_sign_in' });
+  const [row] = (await resourceOf(dead, 'work')).resources;
+  assert.equal(row.error, '登录已失效，请重新登录'); assert.equal(row.values.at(-1).value, '已失效');
+  assert.equal((await dead.mock.coda.list(KIND, { scope: 'local' }))[0].spec.state, 'needs_sign_in');
+});
+
+test('an account with no refresh_token and five minutes or less left needs signing in everywhere, and the routing takes the other', async t => {
+  const settings = { 'feishu.host': true, 'feishu.accounts': { alpha: { appId: 'cli_a' }, beta: { appId: 'cli_a' } } };
+  const h = await host(t, { settings, secrets: { alpha: SECRET, beta: SECRET },
+    logins: [login('alpha', { refreshToken: null, expiresAt: START + 4 * 60_000 }), login('beta', { user: { name: '李四' } })] });
+  assert.deepEqual(h.records.map(entry => [entry.spec.account, entry.spec.state]), [['alpha', 'needs_sign_in'], ['beta', 'ready']]);
+  const router = new FeishuRouter(h.mock.coda, { hub: h.hub, now: () => START });
+  assert.equal((await router.lease()).account, 'beta');
+  await assert.rejects(router.lease('alpha'), { code: 'not_ready' });
+  await assert.rejects(h.hub.lease('alpha'), error => error.code === 'needs_sign_in' && /不能续期/.test(error.message));
+  const [row] = resourceRecord(configOf(settings, () => SECRET).accounts[0], h.state, START).spec.resources;
+  assert.equal(row.values[1].value, '已过期，需重新登录'); assert.match(row.error, /重新登录/);
+});
+
+test('an account with no refresh_token is left out of the routing and its lease kept is not used once its record\'s usableUntil passes', async t => {
+  const settings = { 'feishu.host': true, 'feishu.accounts': { alpha: { appId: 'cli_a' }, beta: { appId: 'cli_a' } } };
+  const h = await host(t, { settings, secrets: { alpha: SECRET, beta: SECRET },
+    logins: [login('alpha', { refreshToken: null, expiresAt: START + 6 * 60_000 }), login('beta', { user: { name: '李四' } })] });
+  const alpha = h.records.find(entry => entry.spec.account === 'alpha').spec;
+  assert.deepEqual([alpha.state, alpha.usableUntil], ['ready', START + 60_000]);
+  assert.equal(h.records.find(entry => entry.spec.account === 'beta').spec.usableUntil, undefined, 'renewable: no end said');
+  const router = new FeishuRouter(h.mock.coda, { hub: h.hub, now: () => h.clock.now });
+  assert.equal((await router.lease('alpha')).account, 'alpha');
+  await assert.rejects(router.lease(), { code: 'ambiguous_account' });
+  // Two minutes on, four left: the records, not yet written again, say ready; alpha is no longer taken nor its lease used.
+  h.clock.now = START + 2 * 60_000;
+  assert.equal((await router.lease()).account, 'beta');
+  assert.equal(router.cache.has('alpha'), false);
+  await assert.rejects(router.lease('alpha'), error => error.code === 'not_ready' && /重新登录/.test(error.message));
+  assert.equal((await router.status('alpha')).state, 'needs_sign_in');
+});
+
+test('a records write after another is awaited is not made once the account is gone from the settings or this is no longer the host', async t => {
+  for (const later of [{ ...HOST_SETTINGS, 'feishu.accounts': { half: { appId: 'cli_c' } } }, { ...HOST_SETTINGS, 'feishu.host': false }]) {
+    const h = await host(t, { logins: [login('work', { expiresAt: START + 60_000 })] });
+    const put = h.mock.coda.put, kinds = [];
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    h.mock.coda.put = async (ref, value) => { kinds.push(ref.kind); if (kinds.length === 1) await held; return put(ref, value); };
+    const leasing = h.hub.lease('work');
+    for (let i = 0; i < 50 && !kinds.length; i++) await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(kinds, [KIND]);
+    h.hub.load(later);
+    release();
+    await leasing;
+    assert.deepEqual(kinds, [KIND], 'no coda/resource@1 written');
+    assert.equal(await resourceOf(h, 'work'), undefined);
+  }
+});
+
 test('a renewal refused for good rewrites only that account\'s record, whatever another account\'s broken login file', async t => {
   const terminal = feishu({ answer: { code: 20064, msg: 'revoked' } });
   const settings = { 'feishu.host': true, 'feishu.accounts': { alpha: { appId: 'cli_a' }, beta: { appId: 'cli_a' }, gamma: { appId: 'cli_a' } } };
@@ -342,7 +467,8 @@ test('the host\'s records say alias, App ID, site, state and user, and nothing s
     broken: { appId: 'cli_a' } };
   const secrets = Object.fromEntries(['work', 'lark', 'dead', 'moved', 'broken'].map(alias => [alias, { appSecret: secretFile }]));
   writeToken(login('work'), state);
-  writeToken(login('dead', { refreshFailure: { code: 20064, message: 'x', at: 1, generation: generation(REFRESH) } }), state);
+  // Its refresh_token marked dead as a renewal does it: with five minutes or less left of its token.
+  writeToken(login('dead', { expiresAt: Date.now() + 60_000, refreshFailure: { code: 20064, message: 'x', at: 1, generation: generation(REFRESH) } }), state);
   writeToken(login('moved'), state);
   writeToken(login('broken'), state);
   await writeFile(tokenFile('broken', state), 'not json');
@@ -352,6 +478,13 @@ test('the host\'s records say alias, App ID, site, state and user, and nothing s
   assert.equal(ran.status, 0, ran.stderr);
   assert.deepEqual(leaks(ran.stdout), []);
   const records = JSON.parse(ran.stdout);
+  // The App Secret's version: a short hash, the same for the same secret, '' with none; never the secret.
+  const versions = Object.fromEntries(records.map(({ spec }) => [spec.account, spec.secretVersion]));
+  assert.equal(versions.half, '');
+  for (const alias of ['work', 'lark', 'dead', 'moved', 'broken']) assert.match(versions[alias], /^[0-9a-f]{12}$/, alias);
+  assert.equal(new Set(Object.values(versions)).size, 6, 'apart by alias and app');
+  assert.equal(versions.work, accountRecord(configOf({ 'feishu.accounts': { work: { appId: 'cli_a' } } }, () => SECRET).accounts[0], state).spec.secretVersion,
+    'the hub (from its memory) and the command (from the secrets\' files) say the same');
   assert.deepEqual(records.map(({ key, spec }) => [key, spec.account, spec.appId, spec.site, spec.state, spec.userName, spec.sessionVersion]), [
     [recordKey('work'), 'work', 'cli_a', 'https://open.feishu.cn', 'ready', '张三', 's-work'],
     [recordKey('lark'), 'lark', 'cli_b', 'https://open.larksuite.com', 'signed_out', '', ''],

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { aliasOfKey, loadConfig, normalizeScopes, readSecret, recordKey, site } from '../../../plugins/feishu/lib/config.mjs';
+import { DEFAULT_SCOPES, aliasOfKey, loadConfig, normalizeScopes, readSecret, recordKey, site } from '../../../plugins/feishu/lib/config.mjs';
 
 async function root(t) {
   const dir = await mkdtemp(join(tmpdir(), 'coda-feishu-config-'));
@@ -20,9 +20,13 @@ test('Feishu and Lark map to their accounts origins, without a trailing slash; a
     assert.throws(() => site(other), /不支持的站点/);
 });
 
+const DEFAULT = DEFAULT_SCOPES.join(' ');
 test('scopes are split by spaces or commas, each once, the default when none, the required ones always added', () => {
-  assert.equal(normalizeScopes(''), 'auth:user.id:read offline_access');
-  assert.equal(normalizeScopes(undefined), 'auth:user.id:read offline_access');
+  assert.equal(normalizeScopes(''), DEFAULT);
+  assert.equal(normalizeScopes(undefined), DEFAULT);
+  assert.ok(DEFAULT_SCOPES.length > 2 && new Set(DEFAULT_SCOPES).size === DEFAULT_SCOPES.length);
+  assert.deepEqual(DEFAULT_SCOPES.slice(0, 2), ['auth:user.id:read', 'offline_access']);
+  assert.equal(normalizeScopes('auth:user.id:read'), 'auth:user.id:read offline_access', 'the least sign-in');
   assert.equal(normalizeScopes('docx:document im:message,docx:document ,  offline_access'), 'docx:document im:message offline_access auth:user.id:read');
 });
 
@@ -53,9 +57,9 @@ test('the settings give the host switch, the default account and each account wi
     { alias: 'work', appId: 'cli_work', appSecret: 'work-secret', baseUrl: 'https://open.feishu.cn', accountsBaseUrl: 'https://accounts.feishu.cn',
       scopes: 'docx:document auth:user.id:read offline_access', problem: null },
     { alias: 'lark', appId: 'cli_lark', appSecret: null, baseUrl: 'https://open.larksuite.com', accountsBaseUrl: 'https://accounts.larksuite.com',
-      scopes: 'auth:user.id:read offline_access', problem: '缺少 App Secret，请在插件设置里补齐' },
+      scopes: DEFAULT, problem: '缺少 App Secret，请在插件设置里补齐' },
     { alias: 'bad', appId: 'cli_bad', appSecret: 'work-secret', baseUrl: 'https://example.com', accountsBaseUrl: null,
-      scopes: 'auth:user.id:read offline_access', problem: '不支持的站点 https://example.com：只能用 https://open.feishu.cn 或 https://open.larksuite.com' },
+      scopes: DEFAULT, problem: '不支持的站点 https://example.com：只能用 https://open.feishu.cn 或 https://open.larksuite.com' },
   ]);
   assert.deepEqual(loadConfig({ settings: {}, secrets: {} }), { isHost: false, defaultAccount: '', accounts: [] });
 });

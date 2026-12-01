@@ -1,12 +1,13 @@
 // Where this machine's `feishu-cli` takes its Feishu account from: the account asked for (the alias Coda resolved for the
-// directory, its Tag or the machine), else this machine's `feishu.account`, else the only signed-in one of the space; and the
-// one machine whose `feishu/account@1` record hosts it, the records of machines Coda says are offline (`coda/machine@1`) left
-// out. A record of this machine is leased by this process's hub (lib/hub.mjs) directly, with the same refresher; another's over
-// its stream `lease`, one request and one answer. Only an account whose record says it is ready is leased. A lease is kept in
-// memory only, apart by account, host, App ID, site and sign-in (`sessionVersion`), used again while it has more than two
-// minutes left; each time the records are read, a lease whose account is no longer ready, no longer online on one machine or
-// signed in again is forgotten, whichever account is asked for. Nothing of it is written. No other login
-// takes the place of a host that cannot be reached.
+// directory, its Tag or the machine), else, when none was asked for at all (not even ''), this machine's `feishu.account`;
+// with neither, the only signed-in one of the space; and the one machine whose `feishu/account@1` record hosts it, the records
+// of machines Coda says are offline (`coda/machine@1`) left out. A record of this machine is leased by this process's hub
+// (lib/hub.mjs) directly, with the same refresher; another's over its stream `lease`, one request and one answer. Only an
+// account whose record says it is ready (and, with no refresh_token, is still before its `usableUntil`) is leased. A lease is
+// kept in memory only, apart by account, host, App ID, site, sign-in (`sessionVersion`) and App Secret (`secretVersion`), used
+// again while it has more than two minutes left; each time the records are read, a lease whose account is no longer ready, no
+// longer online on one machine, signed in again or given another App Secret is forgotten, whichever account is asked for.
+// Nothing of it is written. No other login takes the place of a host that cannot be reached.
 import { KIND, said, toJSON } from './wire.mjs';
 
 const MACHINE = 'coda/machine@1';
@@ -21,9 +22,13 @@ const NOT_READY = {
   needs_sign_in: (alias, at) => `飞书账号「${alias}」的登录已失效：请到托管机「${at}」的 Coda「资源」页重新登录`,
   unconfigured: (alias, at) => `飞书账号「${alias}」在托管机「${at}」上的设置不完整：请在那台的飞书插件设置里补齐 App ID 与 App Secret`,
 };
-const notReady = (alias, record) => said(NOT_READY[record.spec.state](alias, record.location), 'not_ready', 409);
-// What a lease kept is of: its host's record, the app, the site and the sign-in.
-const keyOf = record => JSON.stringify([record.owner, record.id, record.spec.appId ?? '', record.spec.site ?? '', record.spec.sessionVersion ?? '']);
+// A record's state as of `now`: one `ready` past its `usableUntil` (a login with no refresh_token) needs signing in again.
+const stateOf = (record, now) => record.spec.state === 'ready' && typeof record.spec.usableUntil === 'number' && record.spec.usableUntil <= now
+  ? 'needs_sign_in' : record.spec.state;
+const notReady = (alias, record, now) => said(NOT_READY[stateOf(record, now)](alias, record.location), 'not_ready', 409);
+// What a lease kept is of: its host's record, the app, the site, the sign-in and the App Secret.
+const keyOf = record => JSON.stringify([record.owner, record.id, record.spec.appId ?? '', record.spec.site ?? '', record.spec.sessionVersion ?? '',
+  record.spec.secretVersion ?? '']);
 
 export class FeishuRouter {
   // `hub`: this machine's (lib/hub.mjs); `defaultAccount()`: this machine's `feishu.account`.
@@ -33,7 +38,8 @@ export class FeishuRouter {
   }
   // Forgets every lease, and what is under way is not kept.
   clear() { this.cache.clear(); this.generation++; }
-  // The account to use and the record of the one online machine that hosts it.
+  // The account to use and the record of the one online machine that hosts it. `requested`: undefined when nothing was asked for,
+  // '' when the directory's `feishu.account` was resolved to none.
   async route(requested) {
     const [listed, machines] = await Promise.all([this.coda.list(KIND), this.coda.list(MACHINE).catch(() => [])]);
     const offline = new Set(machines.filter(machine => machine.status?.offline === true).map(machine => machine.owner));
@@ -41,11 +47,11 @@ export class FeishuRouter {
     const aliases = [...new Set(records.map(entry => entry.spec.account))].sort();
     for (const [kept, { key }] of this.cache) {
       const hosts = records.filter(entry => entry.spec.account === kept);
-      if (hosts.length !== 1 || hosts[0].spec.state !== 'ready' || keyOf(hosts[0]) !== key) this.cache.delete(kept);
+      if (hosts.length !== 1 || stateOf(hosts[0], this.now()) !== 'ready' || keyOf(hosts[0]) !== key) this.cache.delete(kept);
     }
-    let alias = typeof requested === 'string' && requested.trim() ? requested.trim() : String(this.defaultAccount() ?? '').trim();
+    let alias = (requested === undefined ? String(this.defaultAccount() ?? '') : requested).trim();
     if (!alias) {
-      const ready = [...new Set(records.filter(entry => entry.spec.state === 'ready').map(entry => entry.spec.account))].sort();
+      const ready = [...new Set(records.filter(entry => stateOf(entry, this.now()) === 'ready').map(entry => entry.spec.account))].sort();
       if (ready.length > 1)
         throw said(`空间里有多个飞书账号（${ready.join('、')}）：请在飞书插件设置「默认账号」（feishu.account）里填要用的别名，可按 Tag 或目录覆盖`, 'ambiguous_account', 409);
       if (!ready.length)
@@ -66,7 +72,7 @@ export class FeishuRouter {
   // A lease of the account; the one kept (by alias, `{ key, lease }`) while it is of the same host, app, site and sign-in.
   async lease(requested) {
     const generation = this.generation, { alias, record } = await this.route(requested);
-    if (record.spec.state !== 'ready') throw notReady(alias, record);
+    if (stateOf(record, this.now()) !== 'ready') throw notReady(alias, record, this.now());
     const key = keyOf(record), kept = this.cache.get(alias);
     if (kept?.key === key && kept.lease.expiresAt - this.now() > REUSE_MS) return kept.lease;
     const lease = record.local ? await this.#local(alias) : await this.#remote(alias, record);
@@ -101,7 +107,7 @@ export class FeishuRouter {
   // until when. No token or secret.
   async status(requested) {
     const { alias, record } = await this.route(requested);
-    const base = { account: alias, host: record.location, local: Boolean(record.local), site: record.spec.site ?? '', state: record.spec.state ?? '',
+    const base = { account: alias, host: record.location, local: Boolean(record.local), site: record.spec.site ?? '', state: stateOf(record, this.now()) ?? '',
       userName: record.spec.userName ?? '' };
     try {
       const lease = await this.lease(alias);

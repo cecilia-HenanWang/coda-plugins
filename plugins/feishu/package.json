@@ -68,7 +68,7 @@
               "scopes": {
                 "type": "string",
                 "title": "权限",
-                "description": "要申请的用户权限，空格或逗号分隔，须先在开放平台为应用开通；留空用内置的基础权限。总会补上 auth:user.id:read 与 offline_access。"
+                "description": "要申请的用户权限，空格或逗号分隔，须先在开放平台为应用开通。留空申请内置的推荐权限（通讯录基本信息、云文档、云空间、知识库、电子表格、多维表格、消息与群、日历、任务），应用只开通了其中一部分时请在这里按已开通的填写；只填 auth:user.id:read 即最小登录。总会补上 auth:user.id:read 与 offline_access。"
               }
             },
             "required": [
@@ -90,7 +90,7 @@
       {
         "name": "feishu/account@1",
         "title": "飞书账号",
-        "description": "空间里托管飞书登录的机器（feishu.host）上的一个飞书 / Lark 账号，每个账号别名一条：别的机器上的飞书插件经流 lease 向它领取短期用户凭据。记录只有别名、App ID、站点、能否使用、登录用户名与登录实例标识，不含任何令牌或 App Secret。",
+        "description": "空间里托管飞书登录的机器（feishu.host）上的一个飞书 / Lark 账号，每个账号别名一条：别的机器上的飞书插件经流 lease 向它领取短期用户凭据。记录只有别名、App ID、站点、能否使用、登录用户名、登录实例标识与 App Secret 版本指纹，不含任何令牌或 App Secret。",
         "spec": {
           "type": "object",
           "properties": {
@@ -130,6 +130,16 @@
               "type": "string",
               "title": "登录实例",
               "description": "这次登录的随机标识（不是凭据），同一登录续期不变，重新登录就换；未登录时为空。"
+            },
+            "secretVersion": {
+              "type": "string",
+              "title": "App Secret 版本",
+              "description": "由别名、App ID 与 App Secret 算出的 12 位十六进制摘要（不是凭据，推不出 App Secret），App Secret 轮换就换；没有 App Secret 时为空。"
+            },
+            "usableUntil": {
+              "type": "number",
+              "title": "可用到",
+              "description": "登录没有 refresh_token 时，访问令牌到期前 5 分钟的毫秒时间戳：过了它就不能再领取，须重新登录。有 refresh_token 或未登录时没有这个字段。"
             }
           },
           "required": [
@@ -138,7 +148,8 @@
             "site",
             "state",
             "userName",
-            "sessionVersion"
+            "sessionVersion",
+            "secretVersion"
           ],
           "additionalProperties": false
         },

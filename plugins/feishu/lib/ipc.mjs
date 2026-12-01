@@ -1,6 +1,7 @@
 // The private socket of this machine's Feishu account service (lib/remote.mjs): `feishu-cli` (lib/cli-runner.mjs) asks it for a
-// lease of the account it routes to, `{ op: 'lease', account? }`, or for what `auth status` shows, `{ op: 'status', account? }`,
-// so that nothing but this process talks to the host. One JSON object a line each way. The socket is in a short directory of
+// lease of the account it routes to, `{ op: 'lease', account? }`, or for what `auth status` shows, `{ op: 'status', account? }`
+// (`account` left out when the directory says nothing of it, '' when it resolved `feishu.account` to none), so that nothing but
+// this process talks to the host. One JSON object a line each way. The socket is in a short directory of
 // its own (0700) under the system's temporary one (a state directory may be too long for a socket's path) and is 0600;
 // `ipc.json` in the state directory says where it is (0600, written whole at once). Nothing is printed of what passes.
 import { randomBytes } from 'node:crypto';

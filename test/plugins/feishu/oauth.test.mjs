@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FeishuAuthError, TokenRefresher, deviceLogin, fetchUserInfo, generation, pollDeviceToken, requestDeviceCode } from '../../../plugins/feishu/lib/oauth.mjs';
 import { deleteToken, readToken, writeToken } from '../../../plugins/feishu/lib/store.mjs';
+import { configOf } from '../../../plugins/feishu/lib/config.mjs';
 
 const account = { alias: 'work', appId: 'cli_app', appSecret: 'app-secret', baseUrl: 'https://open.feishu.cn',
   accountsBaseUrl: 'https://accounts.feishu.cn', scopes: 'auth:user.id:read offline_access' };
@@ -57,6 +58,18 @@ test('a device code is asked for with the app as Basic credentials and the scope
   assert.equal(call.headers.authorization, `Basic ${Buffer.from('cli_app:app-secret').toString('base64')}`);
   assert.equal(call.headers['content-type'], 'application/x-www-form-urlencoded');
   assert.deepEqual(call.form, { client_id: 'cli_app', scope: 'auth:user.id:read offline_access' });
+});
+
+test('an account naming no scopes asks for the built-in business ones; one naming some asks for those and the required ones only', async () => {
+  const settings = { 'feishu.accounts': { work: { appId: 'cli_app' }, mine: { appId: 'cli_app', scopes: 'docx:document:readonly' } } };
+  const [plain, own] = configOf(settings, () => 'app-secret').accounts;
+  const net = fakeFetch({ [DEVICE]: [device()] });
+  await requestDeviceCode(plain, { fetch: net.fetch });
+  await requestDeviceCode(own, { fetch: net.fetch });
+  const [asked, named] = net.calls.map(call => call.form.scope.split(' '));
+  for (const scope of ['auth:user.id:read', 'offline_access', 'docx:document', 'wiki:wiki', 'im:message', 'calendar:calendar', 'task:task'])
+    assert.ok(asked.includes(scope), scope);
+  assert.deepEqual(named, ['docx:document:readonly', 'auth:user.id:read', 'offline_access']);
 });
 
 test('a device code refused says to check the scopes and the app, without the secret', async () => {

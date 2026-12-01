@@ -1,12 +1,12 @@
 // `feishu-cli` on a session's PATH (`contributes.commands`): the native feishu-cli (lib/install.mjs), run with a HOME of its own
 // holding only an empty `config.yaml` it is pointed at (`--config`, so that none in the caller's directory is read) and none of
-// the caller's Feishu credentials, given those of a lease of the Coda-hosted account this directory routes
-// to (`CODA_FEISHU_ACCOUNT`, else `feishu.account` as Coda resolved it for the directory, its Tag or the machine, else the only
-// one of the space: lib/remote.mjs), asked of this machine's plugin module over its socket (lib/ipc.mjs). What would keep, change
-// or show credentials (logging in, profiles, its config, which `config get` would show the injected ones of, updating itself,
-// flags naming other credentials) is refused;
-// `auth status` says what Coda routes to; help, versions, skills, schemas and completions run with no lease. The caller's
-// directory, standard streams and exit (a signal too) are passed through. Nothing here prints a token or a secret.
+// the caller's Feishu credentials, given those of a lease of the Coda-hosted account this directory routes to
+// (`CODA_FEISHU_ACCOUNT`, else `feishu.account` as Coda resolved it for the directory, its Tag or the machine; resolved to none,
+// the only one of the space: lib/remote.mjs), asked of this machine's plugin module over its socket (lib/ipc.mjs). What would
+// keep, change or show credentials (logging in, profiles, its config, which `config get` would show the injected ones of,
+// updating itself, flags naming other credentials) is refused; `auth status` says what Coda routes to; what surely runs nothing
+// of an account (help, versions, skills, schemas, completions) runs with no lease. The caller's directory, standard streams and
+// exit (a signal too) are passed through. Nothing here prints a token or a secret.
 import { spawn } from 'node:child_process';
 import { accessSync, chmodSync, constants, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -16,7 +16,9 @@ import { ipcRequest } from './ipc.mjs';
 // The flags that take a value: feishu-cli's global ones, and the output format many of its commands take.
 const VALUED = new Set(['-o', '--output', '--format', '--error-format', '--config', '--profile', '--bot-app-id', '--bot-app-secret', '--user-access-token']);
 const CREDENTIAL_FLAGS = ['--profile', '--config', '--user-access-token', '--bot-app-id', '--bot-app-secret'];
-const HELP_FLAGS = ['-h', '--help', '-v', '--version'];
+const HELP_FLAGS = ['-h', '--help', '-v', '--version'], HELP = ['-h', '--help'];
+// The flags known to take no value, after which a help flag is one.
+const SWITCHES = new Set(['--debug', '--json', ...HELP]);
 const LOCAL = new Set(['help', 'version', 'skills', 'schema', 'completion']);
 const CREDENTIAL_ENV = ['FEISHU_PROFILE', 'FEISHU_CONFIG', 'FEISHU_USER_ACCESS_TOKEN', 'FEISHU_APP_ID', 'FEISHU_APP_SECRET', 'FEISHU_BASE_URL'];
 const MANAGED = '飞书账号由 Coda 托管';
@@ -37,6 +39,32 @@ export function parseArgs(argv) {
   return { words, flags };
 }
 
+// Whether a command line surely runs nothing of an account: none, a first word that is a local command, or help asked for and
+// not taken back: a help or version flag (`--help`, `--help=true`) before any word, or a help flag after one that no option
+// before it can take as its value, with no `--help=false` (`-h=false`) after it. Nothing after `--` counts.
+function isLocal(argv) {
+  let first, help = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--') break;
+    if (!arg.startsWith('-') || arg === '-') {
+      if (first === undefined) { first = arg; if (LOCAL.has(arg)) return true; }
+      continue;
+    }
+    const at = arg.indexOf('='), name = at > 0 ? arg.slice(0, at) : arg, value = at > 0 ? arg.slice(at + 1) : 'true';
+    if (first === undefined) {
+      if (HELP_FLAGS.includes(name) && (value === 'true' || value === 'false')) help = value === 'true';
+      else if (VALUED.has(arg)) i++;
+      continue;
+    }
+    if (!HELP.includes(name)) continue;
+    const before = argv[i - 1];
+    if (value === 'false') help = false;
+    else if (value === 'true' && (!before.startsWith('-') || before.includes('=') || /^-o./.test(before) || SWITCHES.has(before))) help = true;
+  }
+  return first === undefined || help;
+}
+
 const blocked = message => ({ kind: 'blocked', message });
 // What a command line is: `blocked` (with why), `status` (with whether JSON is asked for), `local` (no lease) or `lease`.
 export function classify(argv) {
@@ -52,17 +80,20 @@ export function classify(argv) {
   if (first === 'config')
     return blocked('feishu-cli config 不可用：应用凭据由 Coda 托管，当前用的账号用 feishu-cli auth status 查看，修改请到 Coda 飞书插件设置的「飞书账号」');
   if (first === 'update') return blocked('feishu-cli update 不可用：它由 Coda 飞书插件按固定版本安装，更新飞书插件即可');
-  if (first === undefined || LOCAL.has(first) || HELP_FLAGS.some(name => flags.has(name))) return { kind: 'local' };
+  if (isLocal(argv)) return { kind: 'local' };
   return { kind: 'lease' };
 }
 
-// The account this directory routes to: `CODA_FEISHU_ACCOUNT`, else `feishu.account` as Coda resolved it; '' leaves it to the module.
+// The account this directory routes to: `CODA_FEISHU_ACCOUNT`, else `feishu.account` of the settings Coda resolved for the
+// directory (`CODA_PLUGIN_SETTINGS`, a JSON object), '' when they name none (the module then takes the only one of the space,
+// never its machine's default); undefined when Coda gave no such settings.
 export function resolveAccount(env = process.env) {
   const named = env.CODA_FEISHU_ACCOUNT?.trim();
   if (named) return named;
   let settings;
-  try { settings = JSON.parse(env.CODA_PLUGIN_SETTINGS ?? '{}'); } catch {}
-  const value = settings?.['feishu.account'];
+  try { settings = JSON.parse(env.CODA_PLUGIN_SETTINGS); } catch { return undefined; }
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return undefined;
+  const value = settings['feishu.account'];
   return typeof value === 'string' ? value.trim() : '';
 }
 
@@ -97,7 +128,7 @@ export async function run(argv, { env = process.env, request = ipcRequest, stdou
   if (!stateDir) return fail('没有 CODA_PLUGIN_STATE：要在 Coda 的会话里运行');
   const verdict = classify(argv);
   if (verdict.kind === 'blocked') return fail(verdict.message);
-  const account = resolveAccount(env), ask = op => request(stateDir, { op, ...(account ? { account } : {}) });
+  const account = resolveAccount(env), ask = op => request(stateDir, { op, ...(account === undefined ? {} : { account }) });
   if (verdict.kind === 'status') {
     let status;
     try { status = await ask('status'); } catch (error) { return fail(error.message); }

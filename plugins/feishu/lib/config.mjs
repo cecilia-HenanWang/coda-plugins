@@ -10,8 +10,10 @@ export const DEFAULT_BASE_URL = 'https://open.feishu.cn';
 const SITES = new Map([['https://open.feishu.cn', 'https://accounts.feishu.cn'], ['https://open.larksuite.com', 'https://accounts.larksuite.com']]);
 // The user's ID (for `user_info`) and a refresh_token (`offline_access`) are always asked for.
 export const REQUIRED_SCOPES = ['auth:user.id:read', 'offline_access'];
-// What is asked for when an account names no scopes.
-export const DEFAULT_SCOPES = [...REQUIRED_SCOPES];
+// What is asked for when an account names no scopes: the common user scopes of contacts, documents, Drive, wiki, sheets, Base,
+// messages, calendars and tasks, each one feishu-cli v1.44.0 recommends (its registry's `scope_priorities.json`).
+export const DEFAULT_SCOPES = [...REQUIRED_SCOPES, 'contact:user.base:readonly', 'docx:document', 'drive:drive.metadata:readonly', 'drive:file:download',
+  'drive:file:upload', 'wiki:wiki', 'sheets:spreadsheet', 'bitable:app', 'im:message', 'im:message:readonly', 'im:chat:readonly', 'calendar:calendar', 'task:task'];
 
 const trimSlash = url => url.replace(/\/+$/, '');
 // The site an account's `baseUrl` names: its open platform and its accounts origin. Only Feishu's and Lark's are taken.

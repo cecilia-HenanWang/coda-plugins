@@ -14,7 +14,7 @@ flowchart LR
 ```
 
 - **单宿主托管**：只有打开 `feishu.host` 的那台机器保存每个账号的 `refresh_token`，并**串行**续期。飞书的 `refresh_token` 一次性使用、续期即轮换，多台机器并发续期会触发 `20073` / `20064` 使登录作废；所以续期只在一处、同一账号同一时刻只发一次。
-- **跨机下发**：别的机器经 `feishu/account@1` 记录的流 `lease`（`streams.lease`，不走调用内核）向托管机领取短期用户令牌（`user_access_token`，剩余不足 5 分钟时托管机先续期）与 App ID / App Secret / 站点，只在内存里使用（剩余 2 分钟以上复用），**不落盘**到工作机。记录里只有别名、App ID、站点、状态、登录用户名与登录实例标识，没有令牌或密钥；流只回答别的机器上的飞书插件。
+- **跨机下发**：别的机器经 `feishu/account@1` 记录的流 `lease`（`streams.lease`，不走调用内核）向托管机领取短期用户令牌（`user_access_token`，剩余不足 5 分钟时托管机先续期）与 App ID / App Secret / 站点，只在内存里使用（剩余 2 分钟以上复用），**不落盘**到工作机。记录里只有别名、App ID、站点、状态、登录用户名、登录实例标识与 App Secret 版本指纹（摘要，托管机轮换 App Secret 后工作机据此立即重领），没有令牌或密钥；流只回答别的机器上的飞书插件。
 - **包装器隔离**：`feishu-cli` 命令以一个空的独立 `HOME`、一个空的 `--config` 文件运行原生程序，清掉调用者环境里的 `FEISHU_*` 凭据，只注入本次领到的令牌与应用凭据；工作目录、标准流和退出状态原样传递。会保存、修改或显示凭据的命令被拦截（见下）。
 - 失败的话只说固定的话，不转述飞书返回的内容，也不带令牌或密钥。
 
@@ -23,16 +23,18 @@ flowchart LR
 在[飞书开放平台](https://open.feishu.cn)（国际版 [Lark Developer](https://open.larksuite.com)）创建**企业自建应用**，并：
 
 1. 开启「**刷新 user_access_token**」（否则不会发 `refresh_token`，登录到期后无法续期）；
-2. 开通要用的业务权限（用户身份权限，即 scopes），并**发布应用版本**；
+2. 开通要用的业务权限（用户身份权限，即 scopes），并**发布应用版本**。插件设置里 `scopes` 留空时登录会申请下面这组内置推荐权限（取自 feishu-cli v1.44.0 的推荐用户权限），须全部开通：
+   `contact:user.base:readonly`、`docx:document`、`drive:drive.metadata:readonly`、`drive:file:download`、`drive:file:upload`、`wiki:wiki`、`sheets:spreadsheet`、`bitable:app`、`im:message`、`im:message:readonly`、`im:chat:readonly`、`calendar:calendar`、`task:task`（另加总会申请的 `auth:user.id:read` 与 `offline_access`）；
+   只开通了其中一部分，就在 `scopes` 里按已开通的填写；
 3. 在「凭证与基础信息」取得 App ID 与 App Secret。
 
 之后新增权限须重新发布版本，并在 Coda 里重新登录才会带上。
 
 ## 配置：多账号与按 Tag 路由
 
-1. **只在一台常驻机器**的插件设置里打开「托管飞书登录」（`feishu.host`）。在「飞书账号」（`feishu.accounts`）表格里每个账号一行：行名是账号别名，填 App ID、App Secret（密文，不会回显）、站点（飞书国内版 / Lark 国际版）和可选的权限 `scopes`（空格或逗号分隔，留空用基础权限；总会补上 `auth:user.id:read` 与 `offline_access`）。
+1. **只在一台常驻机器**的插件设置里打开「托管飞书登录」（`feishu.host`）。在「飞书账号」（`feishu.accounts`）表格里每个账号一行：行名是账号别名，填 App ID、App Secret（密文，不会回显）、站点（飞书国内版 / Lark 国际版）和可选的权限 `scopes`（空格或逗号分隔；留空申请上面的内置推荐权限，填了就只申请所填的，只填 `auth:user.id:read` 即最小登录；总会补上 `auth:user.id:read` 与 `offline_access`）。
 2. 在 Mac 或 iPhone 的「资源」页点对应账号，一键走 Device Flow 登录（扫码或打开链接授权）；可重新登录，也可「退出登录」清除托管机上的凭据。登录与退出只在托管机上做。
-3. 在各台机器的插件设置页「按 Tag 覆盖」，或某个目录的设置页，填 `feishu.account`（默认账号别名）。目录有多个 Tag 时按顺序、靠右的优先，所以 `公司A`、`个人` 两个 Tag 可以路由到不同的飞书账号。没填、且空间里只有一个已登录账号时，自动用它；有多个而没指定会报错并提示。
+3. 在各台机器的插件设置页「按 Tag 覆盖」，或某个目录的设置页，填 `feishu.account`（默认账号别名）。目录有多个 Tag 时按顺序、靠右的优先，所以 `公司A`、`个人` 两个 Tag 可以路由到不同的飞书账号。没填、且空间里只有一个已登录账号时，自动用它；有多个而没指定会报错并提示。目录或 Tag 把 `feishu.account` 显式覆盖成空，也按这条规则在空间里选，不会退回机器自己的默认账号。
 
 同一别名同时被两台在线机器托管，会报冲突：只在其中一台打开 `feishu.host`。
 

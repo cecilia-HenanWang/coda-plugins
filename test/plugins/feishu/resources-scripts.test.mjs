@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -88,12 +88,38 @@ test('a login of another app or site than the settings now name needs signing in
   }
 });
 
-test('a damaged login file fails the command, the reason on its last line', async t => {
+test('a damaged login file is said in its account\'s own record, with sign-in and logout; the other accounts are as they are', async t => {
   const dir = await root(t), state = join(dir, 'state');
-  const environment = await env(dir, { 'feishu.host': true, ...ACCOUNTS }, { work: SECRET });
+  const environment = await env(dir, { 'feishu.host': true, ...ACCOUNTS }, { work: SECRET, lark: SECRET });
   writeToken(login('work'), state);
+  writeToken(login('lark', { appId: 'cli_b', baseUrl: 'https://open.larksuite.com' }), state);
   await writeFile(tokenFile('work', state), '{broken');
-  await assert.rejects(records(environment), /本地凭据已损坏/);
+  const [work, lark] = (await records(environment)).map(each => each.spec);
+  assert.deepEqual(work.resources, [{ name: 'work', values: [], error: '凭据文件损坏，请重新登录',
+    buttons: [{ label: '退出登录', action: 'logout', args: { alias: 'work' }, confirm: '退出该飞书账号并清除本机刷新凭据？' }] }]);
+  assert.equal(work.signIn.installed, true);
+  assert.equal(lark.resources[0].name, '张三'); assert.equal(lark.resources[0].error, undefined);
+  assert.deepEqual(lark.resources[0].values.map(value => value.value), ['Lark', '有效', '自动续期']);
+  // Logging out clears the damaged file.
+  const out = operation(t, 'feishu', 'scripts/act.mjs', { ...environment, CODA_RECORD_KEY: recordKey('work') }, { action: 'logout', args: { alias: 'work' } });
+  assert.equal(await out.ended, 0, out.stderr);
+  assert.deepEqual((await records(environment))[0].spec.resources, []);
+});
+
+test('a login file that is JSON but holds a time no Date can say or a name that is not text is damaged too, for its account only', async t => {
+  for (const bad of [{ expiresAt: 1e20 }, { refreshExpiresAt: -1e20 }, { expiresAt: '2030' }, { user: { name: 5 } }, { user: 'x' }, { session: 7 }]) {
+    const dir = await root(t), state = join(dir, 'state');
+    const environment = await env(dir, { 'feishu.host': true, ...ACCOUNTS }, { work: SECRET, lark: SECRET });
+    await mkdir(join(state, 'tokens'), { recursive: true });
+    await writeFile(tokenFile('work', state), JSON.stringify(login('work', bad)));
+    writeToken(login('lark', { appId: 'cli_b', baseUrl: 'https://open.larksuite.com' }), state);
+    const [work, lark] = (await records(environment)).map(each => each.spec);
+    const said = JSON.stringify(bad);
+    assert.equal(work.resources[0].error, '凭据文件损坏，请重新登录', said);
+    assert.deepEqual(work.resources[0].buttons.map(button => button.action), ['logout'], said);
+    assert.equal(work.signIn.installed, true, said);
+    assert.equal(lark.resources[0].error, undefined, said); assert.equal(lark.resources[0].values[1].value, '有效', said);
+  }
 });
 
 test('logout forgets the login of the record it is pressed on; an unknown action or another record fails', async t => {

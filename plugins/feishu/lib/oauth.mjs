@@ -23,6 +23,17 @@ export class FeishuAuthError extends Error {
 const SIGN_IN_AGAIN = '请到「资源」页重新登录该飞书账号';
 const notSignedIn = account => new FeishuAuthError(`飞书账号「${account.alias}」还没有登录，${SIGN_IN_AGAIN}`, 'needs_sign_in', 'not_signed_in');
 
+// Why a login can give no lease now, in `FeishuAuthError`'s reasons: `not_signed_in`, `account_changed`, `no_refresh_token` (its
+// token has five minutes or less left and cannot be renewed), `login_expired`; null when it can (its token fresh, or renewable).
+// The records (lib/records.mjs), the resources (scripts/resources.mjs) and the leases all judge an account by it.
+export function loginProblem(account, login, now) {
+  if (!login) return 'not_signed_in';
+  if (!tokenMatchesAccount(login, account)) return 'account_changed';
+  if (login.expiresAt - now > FRESH_FOR_MS) return null;
+  if (!login.refreshToken) return 'no_refresh_token';
+  return login.refreshFailure?.generation === generation(login.refreshToken) ? 'login_expired' : null;
+}
+
 const defaults = options => ({ fetch: globalThis.fetch, now: Date.now, sleep: (ms, signal) => delay(ms, undefined, { signal }), ...options });
 // A refresh_token's generation: which one a refresh failure is about, without keeping it twice.
 export const generation = refreshToken => createHash('sha256').update(refreshToken).digest('hex').slice(0, 16);
@@ -140,10 +151,12 @@ export async function deviceLogin(account, { onCode, stateDir = process.env.CODA
 }
 
 // Keeps each account's user_access_token valid: one renewal at a time per account in this process, which every caller
-// asking meanwhile shares.
+// asking meanwhile shares. `onRenewed(account)` is awaited once a renewed login is kept.
 export class TokenRefresher {
   #running = new Map();
-  constructor({ stateDir = process.env.CODA_PLUGIN_STATE, ...options } = {}) { this.stateDir = stateDir; this.options = defaults(options); }
+  constructor({ stateDir = process.env.CODA_PLUGIN_STATE, onRenewed = async () => {}, ...options } = {}) {
+    this.stateDir = stateDir; this.onRenewed = onRenewed; this.options = defaults(options);
+  }
 
   // The account's login with a user_access_token valid for more than five minutes, renewed when it is not.
   ensureValidToken(account) {
@@ -155,15 +168,14 @@ export class TokenRefresher {
   }
 
   async #ensure(account) {
-    const { now } = this.options, login = readToken(account.alias, this.stateDir);
-    if (!login) throw notSignedIn(account);
-    if (!tokenMatchesAccount(login, account))
-      throw new FeishuAuthError(`飞书账号「${account.alias}」的应用或站点已更换，${SIGN_IN_AGAIN}`, 'needs_sign_in', 'account_changed');
-    if (login.expiresAt - now() > FRESH_FOR_MS) return login;
-    if (!login.refreshToken)
-      throw new FeishuAuthError(`飞书账号「${account.alias}」没有 refresh_token：请在开放平台为应用开启「刷新 user_access_token」并发布版本，然后${SIGN_IN_AGAIN}`, 'needs_sign_in', 'no_refresh_token');
-    if (login.refreshFailure?.generation === generation(login.refreshToken))
-      throw new FeishuAuthError(`飞书账号「${account.alias}」的登录已失效，${SIGN_IN_AGAIN}`, 'needs_sign_in', 'login_expired');
+    const at = this.options.now(), login = readToken(account.alias, this.stateDir), problem = loginProblem(account, login, at);
+    if (problem === 'not_signed_in') throw notSignedIn(account);
+    if (problem === 'account_changed')
+      throw new FeishuAuthError(`飞书账号「${account.alias}」的应用或站点已更换，${SIGN_IN_AGAIN}`, 'needs_sign_in', problem);
+    if (problem === 'no_refresh_token')
+      throw new FeishuAuthError(`飞书账号「${account.alias}」没有 refresh_token：请在开放平台为应用开启「刷新 user_access_token」并发布版本，然后${SIGN_IN_AGAIN}`, 'needs_sign_in', problem);
+    if (problem === 'login_expired') throw new FeishuAuthError(`飞书账号「${account.alias}」的登录已失效，${SIGN_IN_AGAIN}`, 'needs_sign_in', problem);
+    if (login.expiresAt - at > FRESH_FOR_MS) return login;
     return this.#refresh(account, login);
   }
 
@@ -187,6 +199,7 @@ export class TokenRefresher {
         expiresAt: at + seconds(body.expires_in, 7200) * 1000, refreshExpiresAt: refreshIn === null ? login.refreshExpiresAt : at + refreshIn * 1000,
         ...(typeof body.scope === 'string' ? { scope: body.scope } : {}), updatedAt: at, refreshFailure: null };
       writeToken(renewed, this.stateDir);
+      await this.onRenewed(account);
       return renewed;
     }
     if (outcome.kind === 'terminal') {

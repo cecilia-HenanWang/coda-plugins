@@ -1,6 +1,7 @@
 // The host's Feishu logins: one file per account alias in `<state>/tokens/` (0700), named by the alias's SHA-256 so that no
 // alias (with `/`, `..`, or apart only in case) names another path; each written whole (0600, a temporary file renamed over it).
-// A file that is not there is an account not signed in; one that cannot be read is an error (`StoreError`).
+// A file that is not there is an account not signed in; one that cannot be read, or whose fields are not what they should be
+// (a time no `Date` can say, a name that is not text), is an error (`StoreError`).
 //
 // A login: { alias, appId, baseUrl, accessToken, refreshToken (null when Feishu gave none), expiresAt, refreshExpiresAt
 // (milliseconds, null when not said), scope, user: { openId, unionId, userId, name, enName } | null, updatedAt,
@@ -27,8 +28,14 @@ function prepare(dir) {
   chmodSync(dir, 0o700);
 }
 
+// A time a `Date` can say; the user's names, text or none.
+const isTime = ms => Number.isFinite(ms) && !Number.isNaN(new Date(ms).getTime());
+const isName = name => name === undefined || name === null || typeof name === 'string';
+const isUser = user => user === undefined || user === null || (typeof user === 'object' && !Array.isArray(user) && isName(user.name) && isName(user.enName));
 const isLogin = value => value && typeof value === 'object' && typeof value.alias === 'string' && typeof value.accessToken === 'string'
-  && (value.refreshToken === null || typeof value.refreshToken === 'string') && Number.isFinite(value.expiresAt);
+  && (value.refreshToken === null || typeof value.refreshToken === 'string') && isTime(value.expiresAt)
+  && (value.refreshExpiresAt === undefined || value.refreshExpiresAt === null || isTime(value.refreshExpiresAt))
+  && (value.session === undefined || typeof value.session === 'string') && isUser(value.user);
 
 function parse(file, alias) {
   let text;
