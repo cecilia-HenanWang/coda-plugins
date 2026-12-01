@@ -92,24 +92,29 @@ function accordOf(net, { root, certificate = ACTIVE, friends = [], pageSize = 20
  * 一端：`root` 是它的个人身份；`dir` 给了就沿用（模拟重启），否则新建；`records` 是宿主里已有的记录（上次运行留下的）。
  * 返回 `{ host, coda, accord, clock, service, sessions(), read(), post(), writes }`。
  */
-export async function side(t, net, { root, dir, records = [], clock = manualClock(), start = true, ...options }) {
+export async function side(t, net, { root, dir, records = [], settings, clock = manualClock(), start = true, ...options }) {
   dir ??= await mkdtemp(join(tmpdir(), 'friend-chat-'));
-  const host = createMockCoda({ plugin: { id: 'friend-chat', state: dir, protocols: [SESSION_PROTOCOL] }, records });
+  const host = createMockCoda({ plugin: { id: 'friend-chat', state: dir, protocols: [SESSION_PROTOCOL] }, settings, records });
   const accord = accordOf(net, { root, ...options });
   const handlers = new Map(), writes = [];
   const coda = {
     ...host.coda,
     get: ref => ref.kind === ACCORD ? Promise.resolve(accord.entry()) : host.coda.get(ref),
-    query: accord.query,
+    // `beforeQuery`：每次读 Accord 记录前等它（测试在同步读到一半时卡住）。
+    query: async (...args) => { await me.beforeQuery?.(); return accord.query(...args); },
     watch: (kind, listener, filter) => kind === ACCORD ? accord.watch(kind, listener, filter) : host.coda.watch(kind, listener, filter),
     pointer: (service, path, extra) => ({ owner: TEST_OWNER, path: `plugins/friend-chat/services/${service}/${path}`, ...extra }),
-    handle(kind, operation, fn) { handlers.set(operation, fn); return host.coda.handle(kind, operation, fn); },
+    handle(kind, operation, fn) {
+      handlers.set(operation, fn);
+      // 数 read 的次数：只读元数据的查询不该走到它。
+      return host.coda.handle(kind, operation, operation === 'read' ? (...args) => { me.reads++; return fn(...args); } : fn);
+    },
     put: async (ref, value) => { writes.push(['put', ref.key]); await me.onWrite?.(); return host.coda.put(ref, value); },
     delete: ref => { writes.push(['delete', ref.key]); return host.coda.delete(ref); },
     replace: async (kind, items) => { writes.push(['replace', items.map(item => item.key)]); await me.onWrite?.(); return host.coda.replace(kind, items); },
   };
   // `onWrite`：每次写会话记录前等它（测试在写入挂起期间推进时钟）。
-  const me = { dir, host, coda, accord, clock, handlers, writes, root, onWrite: null };
+  const me = { dir, host, coda, accord, clock, handlers, writes, root, reads: 0, onWrite: null, beforeQuery: null };
   me.sessions = async () => Object.fromEntries((await host.coda.list(SESSION, { scope: 'local' })).map(entry => [entry.key, entry]));
   me.session = async peer => (await me.sessions())[`${root}:${peer}`];
   me.read = async (peer, input = {}, key = `${root}:${peer}`) => {
@@ -126,6 +131,8 @@ export async function side(t, net, { root, dir, records = [], clock = manualCloc
     assert.deepEqual(Object.keys(result.message).sort(), ['cursor', 'id']);
     return result;
   };
+  // 本插件登记的自用查询（coda.self.handle）。
+  me.self = (name, input) => host.self(name, input);
   me.start = async () => {
     me.service = await startService(coda, clock);
     return me;

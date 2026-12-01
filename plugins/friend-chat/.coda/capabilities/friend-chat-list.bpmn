@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 查找能列出空间里各台机器上的好友对话（只读元数据，不读私聊正文），供 Agent 在 friend-chat-send 之前确认唯一目标。 -->
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0" targetNamespace="https://coda.pub/plugins/friend-chat" id="friend-chat-list-definitions">
+  <process id="friend-chat-list" name="查找好友对话" isExecutable="true" coda:inline="true">
+    <extensionElements>
+      <coda:input name="query" default="" description="可选：按好友名、公钥尾号、机器名或记录 ID 模糊筛选；不写列出全部" />
+    </extensionElements>
+    <startEvent id="start" />
+    <sequenceFlow id="to-list" sourceRef="start" targetRef="list" />
+    <scriptTask id="list" name="查找" scriptFormat="bash" coda:checkout="false" coda:timeout="2">
+      <extensionElements>
+        <coda:env name="PAYLOAD" value="={ query: inputs.query }" />
+        <coda:output name="sessions" />
+        <coda:output name="count" />
+        <coda:output name="message" />
+      </extensionElements>
+      <script>node "$CODA_PLUGIN_PATH/scripts/list-sessions.mjs"</script>
+    </scriptTask>
+    <sequenceFlow id="listed" sourceRef="list" targetRef="end" />
+    <endEvent id="end"><extensionElements>
+      <coda:output name="sessions" value="=list.sessions" />
+      <coda:output name="count" value="=list.count" />
+      <coda:output name="message" value="=list.message" />
+    </extensionElements></endEvent>
+  </process>
+</definitions>

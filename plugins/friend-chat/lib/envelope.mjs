@@ -73,6 +73,12 @@ export function buildMessageEvent({ conv, id, sentAt, text, parts } = {}) {
   return { recordId: `${conv}/${id}`, body };
 }
 
+// 发送前预检纯文本（与 post 一致：非空、合法 UTF-8、事件体积上限）；占位事件 ID 与真实的等长，不合规抛 invalid_input。
+const SAMPLE_ID = '00000000-0000-5000-8000-000000000000';
+export function checkPlainText(text, conv, sentAt = Date.now()) {
+  buildMessageEvent({ conv, id: SAMPLE_ID, sentAt, text });
+}
+
 // 变更目标写成 `<作者>/<eventId>`；不含 `/` 的裸 eventId 指作者自己的消息。
 function targetOf(target, author) {
   const cut = target.indexOf('/');
