@@ -1,0 +1,87 @@
+// 模块的接线：策略同步、本地路由器、向 Coda 登记三个本机逻辑模型服务、协议 model-router/policy@1 的两个操作。
+import { APIS, POLICY, groupNames, revisionOf } from './policy.mjs';
+import { PolicySync } from './sync.mjs';
+import { Cooldowns, RouterServer, SERVICES } from './router.mjs';
+
+const message = error => String(error?.message ?? error).slice(0, 200);
+const defaultLog = text => console.error(`model-router：${text}`);
+
+export class ModelRouter {
+  constructor(coda, { now = Date.now, log = defaultLog, refreshMs, limits } = {}) {
+    Object.assign(this, { coda, now, log, refreshMs, limits });
+    this.leaves = []; this.handles = new Map(); this.disposables = []; this.stopped = false;
+    this.refreshing = null; this.again = false;
+  }
+
+  async start() {
+    const { coda } = this;
+    if (!coda.modelServices) throw new Error('这台机器的 Coda 太旧：没有 coda.modelServices（需要 API Level 30 及以上），模型路由不能启动');
+    this.cooldowns = new Cooldowns(this.now);
+    this.sync = new PolicySync(coda, {
+      now: this.now, log: this.log, refreshMs: this.refreshMs,
+      summary: () => ({ cooldowns: this.cooldowns.size }), onApplied: () => this.revise(),
+    });
+    this.server = new RouterServer({ getPolicy: () => this.sync.applied, getLeaves: () => this.leaves, cooldowns: this.cooldowns, now: this.now, log: this.log, limits: this.limits });
+    try {
+      this.disposables.push(
+        coda.handle(POLICY, 'status', () => this.status()),
+        coda.handle(POLICY, 'save', input => this.sync.save(input)),
+      );
+      await this.sync.start();
+      const port = await this.server.listen();
+      // 先订阅再首次拉取：拉的途中的变化进合并逻辑，不会丢。
+      this.disposables.push(coda.modelServices.onPhysicalChanged(() => { this.refreshLeaves(); }));
+      await this.refreshLeaves();
+      for (const { id, api, base } of SERVICES) {
+        const revision = revisionOf(this.sync.applied, api);
+        const handle = coda.modelServices.registerLocal(id, { url: `http://127.0.0.1:${port}${base}`, revision });
+        this.handles.set(api, { handle, revision });
+        this.log(`本机逻辑模型服务 ${id}：${handle.name}（监听 127.0.0.1:${port}${base}）`);
+      }
+    } catch (error) { await this.stop(); throw error; }
+  }
+
+  // 只有某个接口下可见的组名集合变了才更新 revision：成员、tier、冷却变化都不触发。
+  revise() {
+    for (const [api, entry] of this.handles) {
+      const revision = revisionOf(this.sync.applied, api);
+      if (revision === entry.revision) continue;
+      entry.revision = revision;
+      entry.handle.update({ revision });
+    }
+  }
+
+  // 重新拉物理叶子表；拉的时候又有变化就再拉一次，并发与抖动合并成至多一轮在跑加一轮排队。
+  refreshLeaves() {
+    if (this.refreshing) { this.again = true; return this.refreshing; }
+    this.refreshing = (async () => {
+      do {
+        this.again = false;
+        try { this.leaves = await this.coda.modelServices.listPhysical(); } catch (error) { this.log(`列不出物理模型服务：${message(error)}`); }
+      } while (this.again && !this.stopped);
+    })().finally(() => { this.refreshing = null; });
+    return this.refreshing;
+  }
+
+  // 只含非密信息：不带叶子的地址、路径，也没有请求内容。
+  status() {
+    const policy = this.sync.applied;
+    return {
+      version: policy?.version ?? null,
+      groups: Object.fromEntries(APIS.map(api => [api, groupNames(policy, api)])),
+      leaves: this.leaves.map(({ kind, id, name, owner, location, ref, title, local, offline, heardAt }) => ({ kind, id, name, owner, location, ref, title, local, offline, heardAt })),
+      cooldowns: this.cooldowns.entries(),
+      recent: this.server.recent(),
+    };
+  }
+
+  async stop() {
+    if (this.stopped) return;
+    this.stopped = true;
+    for (const { handle } of this.handles.values()) handle.dispose();
+    this.handles.clear();
+    for (const disposable of this.disposables.splice(0)) disposable.dispose();
+    await this.sync?.stop();
+    await this.server?.close();
+  }
+}
