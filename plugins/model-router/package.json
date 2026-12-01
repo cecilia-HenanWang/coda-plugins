@@ -1,0 +1,273 @@
+{
+  "name": "@coda-console/model-router",
+  "id": "model-router",
+  "displayName": "模型路由",
+  "description": "把空间里的物理模型服务按逻辑模型组路由：本机三个逻辑模型服务，策略在各机之间无中心同步，叶子故障时自动换下一个",
+  "icon": { "symbol": "arrow.triangle.branch", "color": "teal" },
+  "version": "0.1.0",
+  "categories": ["模型与账号"],
+  "type": "module",
+  "main": "main.mjs",
+  "activationEvents": ["onStartupFinished"],
+  "uses": {
+    "coda/machine@1": ["read"],
+    "model-router/policy@1": ["read", "write"]
+  },
+  "contributes": {
+    "modelProviders": [
+      { "id": "openai", "title": "模型路由 · OpenAI Chat", "api": "openai-completions", "scope": "local" },
+      { "id": "responses", "title": "模型路由 · OpenAI Responses", "api": "openai-responses", "scope": "local" },
+      { "id": "anthropic", "title": "模型路由 · Anthropic", "api": "anthropic-messages", "scope": "local" }
+    ],
+    "protocols": [
+      {
+        "name": "model-router/policy@1",
+        "title": "模型路由策略",
+        "description": "逻辑模型组到物理模型服务（叶子）的路由策略。每台装了本插件的机器持有自己的一条记录：spec 是本机已应用的完整策略快照（还没有策略的机器是 `{ version: null, groups: {} }`，各节点一律忽略这样的记录），status 是同步摘要（不含密钥与请求内容）。没有中心：任何节点看到版本更高的合法快照就生效并原样抄进自己的记录，版本按 generation 大者胜、相同按 editor 字典序大者胜。",
+        "spec": {
+          "type": "object",
+          "properties": {
+            "version": {
+              "type": ["object", "null"],
+              "properties": {
+                "generation": { "type": "integer", "minimum": 1 },
+                "editor": { "type": "string", "minLength": 1, "maxLength": 256 }
+              },
+              "required": ["generation", "editor"],
+              "additionalProperties": false
+            },
+            "groups": {
+              "type": "object",
+              "description": "组名 → { canonicalModel?, paidFallback, apis: { <api>: { tiers: [{ name, cost, preferLocal?, members: [{ leafId, model, pool?, enabled }] }] } } }；形状与上限由插件校验。"
+            }
+          },
+          "required": ["version", "groups"],
+          "additionalProperties": false
+        },
+        "status": {
+          "type": "object",
+          "properties": {
+            "version": {
+              "type": ["object", "null"],
+              "properties": {
+                "generation": { "type": "integer", "minimum": 1 },
+                "editor": { "type": "string", "minLength": 1, "maxLength": 256 }
+              },
+              "required": ["generation", "editor"],
+              "additionalProperties": false
+            },
+            "machine": { "type": ["string", "null"] },
+            "refreshedAt": { "type": "integer", "minimum": 0 },
+            "cooldowns": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "operations": {
+          "status": {
+            "safe": true,
+            "description": "本机的路由状态：已应用的策略版本、各接口下的组名、当前的物理叶子表（非密字段）、生效中的冷却项与最近的路由记录（至多 50 条）。",
+            "input": { "type": "object", "additionalProperties": false },
+            "result": {
+              "type": "object",
+              "properties": {
+                "version": {
+                  "type": ["object", "null"],
+                  "properties": {
+                    "generation": { "type": "integer", "minimum": 1 },
+                    "editor": { "type": "string" }
+                  },
+                  "required": ["generation", "editor"],
+                  "additionalProperties": false
+                },
+                "groups": {
+                  "type": "object",
+                  "properties": {
+                    "openai-completions": { "type": "array", "items": { "type": "string" } },
+                    "openai-responses": { "type": "array", "items": { "type": "string" } },
+                    "anthropic-messages": { "type": "array", "items": { "type": "string" } }
+                  },
+                  "required": ["openai-completions", "openai-responses", "anthropic-messages"],
+                  "additionalProperties": false
+                },
+                "leaves": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "kind": { "type": "string" },
+                      "id": { "type": "string" },
+                      "name": { "type": "string" },
+                      "owner": { "type": "string" },
+                      "location": { "type": "string" },
+                      "ref": { "type": "string" },
+                      "title": { "type": "string" },
+                      "local": { "type": "boolean" },
+                      "offline": { "type": "boolean" },
+                      "heardAt": { "type": ["integer", "null"] }
+                    },
+                    "required": ["kind", "id", "name", "owner", "location", "ref", "title", "local", "offline", "heardAt"],
+                    "additionalProperties": false
+                  }
+                },
+                "cooldowns": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "scope": { "enum": ["leaf", "pool"] },
+                      "key": { "type": "string" },
+                      "until": { "type": "integer" },
+                      "reason": { "type": "string" }
+                    },
+                    "required": ["scope", "key", "until", "reason"],
+                    "additionalProperties": false
+                  }
+                },
+                "recent": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "at": { "type": "integer" },
+                      "group": { "type": "string" },
+                      "api": { "type": "string" },
+                      "leafId": { "type": ["string", "null"] },
+                      "model": { "type": ["string", "null"] },
+                      "tier": { "type": ["string", "null"] },
+                      "cost": { "type": ["string", "null"] },
+                      "status": { "type": "integer" },
+                      "ms": { "type": "integer" },
+                      "switched": { "type": "boolean" }
+                    },
+                    "required": ["at", "group", "api", "leafId", "model", "tier", "cost", "status", "ms", "switched"],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": ["version", "groups", "leaves", "cooldowns", "recent"],
+              "additionalProperties": false
+            }
+          },
+          "models": {
+            "safe": true,
+            "description": "在被调用的节点上向一个物理叶子要它的型号名（以占位凭据 GET 叶子的模型列表，10 秒超时、响应体至多 4 MiB，Anthropic 分页至多 3 页）：只回去重、排序、至多 2000 个型号名，不回传任何头或正文。叶子不在本机的叶子表里回 not_found，叶子没有回答或回答不合规回 upstream_failed。",
+            "input": {
+              "type": "object",
+              "properties": { "leafId": { "type": "string", "minLength": 1, "maxLength": 256 } },
+              "required": ["leafId"],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": { "ids": { "type": "array", "maxItems": 2000, "items": { "type": "string" } } },
+              "required": ["ids"],
+              "additionalProperties": false
+            }
+          },
+          "save": {
+            "description": "保存新的路由策略：generation 取本机见过的最大值加一，editor 是本机的稳定机器 ID；校验通过后在本机生效、落盘并写进本机记录，其余机器经记录同步拿到。给了 base 且不等于本机已应用的版本（null 表示本机还没有策略）回 conflict，让调用方刷新后重试。",
+            "input": {
+              "type": "object",
+              "properties": {
+                "groups": { "type": "object" },
+                "base": {
+                  "type": ["object", "null"],
+                  "properties": {
+                    "generation": { "type": "integer", "minimum": 1 },
+                    "editor": { "type": "string" }
+                  },
+                  "required": ["generation", "editor"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["groups"],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "version": {
+                  "type": "object",
+                  "properties": {
+                    "generation": { "type": "integer", "minimum": 1 },
+                    "editor": { "type": "string" }
+                  },
+                  "required": ["generation", "editor"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["version"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "permissions": {
+          "read": { "title": "查看本机的路由状态（策略版本、组名、叶子、冷却与最近的路由记录）、叶子的型号名与各机的策略记录", "read": true, "operations": ["status", "models"] },
+          "write": { "title": "修改模型路由策略", "operations": ["save"] }
+        }
+      },
+      {
+        "name": "model-router/models@1",
+        "title": "模型路由同型号映射",
+        "description": "本机模型路由的同型号映射：逻辑模型组名（Agent 请求的模型 ID）到该组声明的底层型号名（策略里的 `canonicalModel`，不论组配在哪些接口下），连同本机三个逻辑模型服务的资源引用（映射只对走这些服务的请求有效）。与 `magpie/models@1` 同形，Token 榜等据此把走本机模型路由的请求归并成一行。",
+        "spec": {
+          "type": "object",
+          "properties": { "version": { "const": 1 } },
+          "required": ["version"],
+          "additionalProperties": false
+        },
+        "status": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "operations": {
+          "names": {
+            "safe": true,
+            "description": "组名 → 底层型号名，只含声明了 canonicalModel 的组；services 是本机已登记的逻辑模型服务的引用（尚未登记的不列）。只读，不含密钥。",
+            "input": { "type": "object", "additionalProperties": false },
+            "result": {
+              "type": "object",
+              "properties": {
+                "names": {
+                  "type": "object",
+                  "additionalProperties": { "type": "string", "minLength": 1, "maxLength": 200 }
+                },
+                "services": {
+                  "type": "array",
+                  "items": { "type": "string", "minLength": 1 }
+                }
+              },
+              "required": ["names", "services"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "permissions": {
+          "read": { "title": "读取本机模型路由的同型号映射", "read": true, "operations": ["names"] }
+        }
+      }
+    ],
+    "protocolImplementations": ["model-router/policy@1", "model-router/models@1"],
+    "directoryViews": ["manage"],
+    "views": [
+      {
+        "id": "manage",
+        "title": "模型路由",
+        "entry": "view/index.html",
+        "in": ["page"],
+        "icon": "arrow.triangle.branch",
+        "frame": "document"
+      }
+    ]
+  },
+  "engines": { "node": ">=24", "coda": 30 },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/coda-console/coda-plugins.git",
+    "directory": "plugins/model-router"
+  },
+  "publishConfig": { "access": "public" },
+  "files": ["main.mjs", "lib", "view"]
+}

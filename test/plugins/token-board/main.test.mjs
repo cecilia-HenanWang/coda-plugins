@@ -44,7 +44,7 @@ const dayKind = 'coda/token-day', todayKind = 'coda/token-today', usageKind = 'c
 const kindsOf = list => list.map(p => p.kind);
 // 把时钟固定在 now：同一个用例里连续同步，曲线窗口不会因为真实时间跨过 :00 / :30 而滚动。
 const freeze = t => { mock.timers.enable({ apis: ['Date'], now }); t.after(() => mock.timers.reset()); };
-const SOCIAL = 'friends/social@1', SAME = 'magpie/models@1';
+const SOCIAL = 'friends/social@1', SAME = 'magpie/models@1', ROUTER = 'model-router/models@1';
 const gone = code => Object.assign(new Error(`没有好友网关：${code}`), { code });
 const retracts = host => host.retractCalls.map(call => [call.kind, call.id]);
 
@@ -63,6 +63,9 @@ function fake({ settings = {}, usage = [], records = [], friends, state, previou
     sameNames: undefined,      // 本机 Magpie 插件给的映射 { [asked]: 名字 }；undefined 是没装 Magpie 插件，Error 是 names 查询失败
     sameServices: ['coda://openai-responses/11111111-2222-3333-4444-555555555555'],   // 本机 Magpie 插件提供的服务（用量行里 tagged 用的那个）
     sameReads: 0,              // names 查询读了几次
+    routerNames: undefined,    // 本机模型路由插件给的映射（同上）；undefined 是没装，Error 是 names 查询失败
+    routerServices: ['coda://openai-completions/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'],   // 本机模型路由插件提供的服务
+    routerReads: 0,
     machine: undefined,        // 本机的机器 ID；Error 表示读不到
     gateway: true,             // 好友插件在不在
     listError: null,           // 非空就让列出好友网关抛它
@@ -120,6 +123,10 @@ function fake({ settings = {}, usage = [], records = [], friends, state, previou
           if (host.sameNames === undefined) throw gone('not_found');
           return [{ id: 'magpie-1' }];
         }
+        if (kind === ROUTER) {
+          if (host.routerNames === undefined) throw gone('not_found');
+          return [{ id: 'router-1' }];
+        }
         if (kind === 'coda/machine@1') {
           if (host.machine instanceof Error) throw host.machine;
           return host.machine ? [{ id: 'other-machine', local: false }, { id: host.machine, local: true }] : [];
@@ -138,6 +145,13 @@ function fake({ settings = {}, usage = [], records = [], friends, state, previou
           host.sameReads += 1;
           if (host.sameNames instanceof Error) throw host.sameNames;
           return { names: host.sameNames, services: host.sameServices };
+        }
+        if (ref.kind === ROUTER) {
+          assert.deepEqual([ref, operation, input], [{ kind: ROUTER, id: 'router-1' }, 'names', {}]);
+          assert.ok(options.timeout > 0, '读映射要有期限');
+          host.routerReads += 1;
+          if (host.routerNames instanceof Error) throw host.routerNames;
+          return { names: host.routerNames, services: host.routerServices };
         }
         if (ref.kind === 'coda/usage@1') return { buckets: host.usage.filter(b => b.start >= input.from && b.start < input.to), truncated: false };
         assert.deepEqual(ref, { kind: SOCIAL, id: 'local' });
@@ -1104,6 +1118,65 @@ test('同型号映射：没装 Magpie 插件、映射为空、读映射失败，
   assert.ok(!host.touched.has(SAME), '没有带服务又没有 served 的行，不去找 Magpie 插件');
 });
 
+const viaRouter = (at, asked, over = {}) => viaMagpie(at, asked, { service: 'coda://openai-completions/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', ...over });
+const ROUTER_NAMES = { fast: 'deepseek-v4.1-flash', smart: 'claude-x' };
+
+test('同型号映射：只装模型路由插件，它的组名行归并，Magpie 服务的行不动', async t => {
+  freeze(t);
+  const at = startOfBucket(now);
+  const host = fake({ state: mkdir(t), usage: [viaRouter(at, 'fast'), viaRouter(at, 'smart', { input: 30 }), viaRouter(at, 'fast', { served: 'real', input: 7 }), viaRouter(at, 'unlisted', { input: 1 }), viaMagpie(at, 'fast', { input: 2 })] });
+  host.routerNames = ROUTER_NAMES;
+  activate(host.coda);
+  await host.boot();
+  assert.deepEqual(modelsOf(host.summary(...win()).mine), [['deepseek-v4.1-flash', 100, ['fast']], ['claude-x', 30, ['smart']], ['real', 7, ['fast']], ['fast', 2, ['fast']], ['unlisted', 1, ['unlisted']]]);
+  assert.equal(host.routerReads, 1);
+  assert.equal(host.sameReads, 0);
+});
+
+test('同型号映射：两个都装、asked 名相同但服务不同时各套各的，两路的 names 不串', async t => {
+  freeze(t);
+  const at = startOfBucket(now);
+  const host = fake({ state: mkdir(t), settings: { 'token-board.share': true }, usage: [viaMagpie(at, 'shared'), viaRouter(at, 'shared', { input: 30 }), viaMagpie(at, 'only-magpie', { input: 5 }), viaRouter(at, 'only-router', { input: 4 })] });
+  host.sameNames = { shared: 'magpie-model', 'only-magpie': 'm-only' };
+  host.routerNames = { shared: 'router-model', 'only-router': 'r-only' };
+  activate(host.coda);
+  await openAndSync(host);
+  assert.deepEqual(modelsOf(host.summary(...win()).mine), [['magpie-model', 100, ['shared']], ['router-model', 30, ['shared']], ['m-only', 5, ['only-magpie']], ['r-only', 4, ['only-router']]]);
+  assert.deepEqual([host.sameReads, host.routerReads], [1, 1]);
+  const rows = host.published[0].body.days[new Date(at).toISOString().slice(0, 10)].claude;
+  assert.deepEqual(rows.map(row => [row.a, row.i, row.u]).sort(), [['only-magpie', 'openai-responses', 'm-only'], ['only-router', 'openai-completions', 'r-only'], ['shared', 'openai-completions', 'router-model'], ['shared', 'openai-responses', 'magpie-model']]);
+});
+
+test('同型号映射：一路读失败不影响另一路；两路都没装就都不映射；同一个服务出现在两路时先套的（Magpie）生效', async t => {
+  freeze(t);
+  const at = startOfBucket(now), usage = [viaMagpie(at, 'shared'), viaRouter(at, 'shared', { input: 30 })];
+  const read = async setup => {
+    const host = fake({ state: mkdir(t), usage });
+    setup(host);
+    activate(host.coda);
+    await host.boot();
+    const mine = modelsOf(host.summary(...win()).mine);
+    deactivate();
+    return { mine, host };
+  };
+  const magpie = [['magpie-model', 100, ['shared']], ['shared', 30, ['shared']]], router = [['shared', 100, ['shared']], ['router-model', 30, ['shared']]];
+  const bad = new Error('timeout');
+  let one = await read(h => { h.sameNames = bad; h.routerNames = { shared: 'router-model' }; });
+  assert.deepEqual(one.mine, [['shared', 100, ['shared']], ['router-model', 30, ['shared']]]);
+  assert.deepEqual([one.host.sameReads, one.host.routerReads], [1, 1]);
+  one = await read(h => { h.sameNames = { shared: 'magpie-model' }; h.routerNames = bad; });
+  assert.deepEqual(one.mine, magpie);
+  one = await read(h => { h.sameNames = { shared: 'magpie-model' }; });
+  assert.deepEqual(one.mine, magpie);
+  one = await read(h => { h.routerNames = { shared: 'router-model' }; });
+  assert.deepEqual(one.mine, router);
+  one = await read(() => {});
+  assert.deepEqual(one.mine, [['shared', 130, ['shared', 'shared']]]);
+  assert.ok(one.host.touched.has(SAME) && one.host.touched.has(ROUTER));
+  one = await read(h => { h.sameNames = { shared: 'magpie-model' }; h.routerNames = { shared: 'router-model' }; h.routerServices = h.sameServices; });
+  assert.deepEqual(one.mine, [['magpie-model', 100, ['shared']], ['shared', 30, ['shared']]], '重叠的服务：行已被 Magpie 套过，模型路由那路不再改');
+});
+
 test('同型号映射：发布的记录各行带归并名 u，asked 与接口种类照旧；没有归并的行不带；别台读到后直接用', async t => {
   freeze(t);
   const at = startOfBucket(now), state = mkdir(t);
@@ -1286,7 +1359,7 @@ test('零直接访问 coda/accord@1：整套发布、榜单、撤回流程只碰
   for (const file of ['main.mjs', 'lib/usage.mjs', 'view/app.mjs', 'package.json']) assert.ok(!readFileSync(new URL(file, dir), 'utf8').includes('coda/accord@1'), file);
   const manifest = JSON.parse(readFileSync(new URL('package.json', dir), 'utf8'));
   assert.deepEqual(manifest.uses, { 'coda/usage@1': ['read'], 'coda/machine@1': ['read'], [USAGE_PROTOCOL]: ['read'] });
-  assert.deepEqual(manifest.optionalUses, { [SOCIAL]: ['read', 'publish'], [SAME]: ['read'] });
+  assert.deepEqual(manifest.optionalUses, { [SOCIAL]: ['read', 'publish'], [SAME]: ['read'], [ROUTER]: ['read'] });
   assert.equal(manifest.extensionDependencies, undefined);
 });
 

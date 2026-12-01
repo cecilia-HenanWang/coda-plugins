@@ -59,11 +59,11 @@ export const serviceKind = ref => (typeof ref === 'string' ? /^coda:\/\/([a-z][a
  */
 export const modelName = row => row.served ?? row.same ?? row.asked ?? row.model ?? row.api;
 /**
- * 同型号映射（Magpie 插件的 `magpie/models@1`：`names` 是 `{ [asked]: 名字 }`，`services` 是本机 Magpie 插件提供的模型服务的资源引用）套到本机桶上：
- * 只套 `service` 在 `services` 里、没有实际型号（`served` 为空）、`asked` 在 `names` 里的行，名字记在桶的 `same` 上；
+ * 同型号映射（Magpie 插件的 `magpie/models@1` 或模型路由插件的 `model-router/models@1`，一路一次：`names` 是 `{ [asked]: 名字 }`，`services` 是本机这个插件提供的模型服务的资源引用）套到本机桶上：
+ * 只套 `service` 在 `services` 里、没有实际型号（`served` 为空）、`asked` 在 `names` 里、还没有被别的映射套过（`same` 为空，两路的服务本不相交，真重叠时先套的生效）的行，名字记在桶的 `same` 上；
  * 有 `served` 的行、旧标签行、别台或别的插件提供的服务的行、映射里没有的 `asked` 都不动。映射只属于本机，别人记录里的行不走这里。
  */
-const mappable = (bucket, services) => services.includes(bucket.service) && bucket.served == null && typeof bucket.asked === 'string';
+const mappable = (bucket, services) => services.includes(bucket.service) && bucket.served == null && bucket.same == null && typeof bucket.asked === 'string';
 export const needsSame = buckets => buckets.some(bucket => bucket.service && bucket.served == null && typeof bucket.asked === 'string');
 export const markSame = (buckets, names, services) => buckets.map(bucket => (mappable(bucket, services) && Object.hasOwn(names, bucket.asked) ? { ...bucket, same: names[bucket.asked] } : bucket));
 /** 本机桶（coda/usage@1 的 buckets 一行）→ 统一的一行：`api` 是服务的接口种类，计数夹成非负安全整数。 */
