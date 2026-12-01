@@ -46,8 +46,8 @@ const text = value => typeof value === 'string' ? value.trim() : '';
 
 // One row of `feishu.accounts`: its alias, App ID and Secret, site and scopes, and what keeps it from signing in (`problem`,
 // null when nothing does).
-function account(alias, row, secretPath) {
-  const appId = text(row?.appId), appSecret = readSecret(secretPath);
+function account(alias, row, appSecret) {
+  const appId = text(row?.appId);
   let where, problem = null;
   try { where = site(row?.baseUrl); } catch (error) { where = { baseUrl: text(row?.baseUrl), accountsBaseUrl: null }; problem = error.message; }
   if (!problem && !appId) problem = '缺少 App ID，请在插件设置里补齐';
@@ -55,14 +55,19 @@ function account(alias, row, secretPath) {
   return { alias, appId, appSecret, ...where, scopes: normalizeScopes(row?.scopes), problem };
 }
 
-// The settings as `settings` (values) and `secrets` (paths of the secrets' files) give them, by default those Coda gave this process.
-export function loadConfig({ settings = fromEnv('CODA_PLUGIN_SETTINGS'), secrets = fromEnv('CODA_PLUGIN_SECRETS') } = {}) {
-  const rows = settings['feishu.accounts'] ?? {}, paths = secrets['feishu.accounts'] ?? {};
+// The settings as `settings` (values) give them, each account's App Secret as `secretOf(alias)` says (null for none).
+export function configOf(settings, secretOf = () => null) {
   return {
     isHost: settings['feishu.host'] === true,
     defaultAccount: text(settings['feishu.account']),
-    accounts: Object.entries(rows).map(([alias, row]) => account(alias, row, paths[alias]?.appSecret)),
+    accounts: Object.entries(settings['feishu.accounts'] ?? {}).map(([alias, row]) => account(alias, row, secretOf(alias))),
   };
+}
+
+// The settings as `settings` (values) and `secrets` (paths of the secrets' files) give them, by default those Coda gave this process.
+export function loadConfig({ settings = fromEnv('CODA_PLUGIN_SETTINGS'), secrets = fromEnv('CODA_PLUGIN_SECRETS') } = {}) {
+  const paths = secrets['feishu.accounts'] ?? {};
+  return configOf(settings, alias => readSecret(paths[alias]?.appSecret));
 }
 
 // An account's record key (`CODA_RECORD_KEY`), which is also its resource type: a resource type only takes lowercase letters,

@@ -75,8 +75,10 @@ test('a whole sign-in: the code told, pending and slow_down waited out, the logi
   assert.equal(net.to(USER)[0].headers.authorization, 'Bearer u-access-1');
   const at = time.now(), user1 = { openId: 'ou_1', unionId: 'on_1', userId: 'u_1', name: '张三', enName: 'San Zhang' };
   assert.deepEqual(result, { user: user1, refreshToken: true });
-  assert.deepEqual(readToken('work', state), { alias: 'work', appId: 'cli_app', baseUrl: 'https://open.feishu.cn', accessToken: 'u-access-1', refreshToken: 'r-refresh-1',
+  const { session, ...kept } = readToken('work', state);
+  assert.deepEqual(kept, { alias: 'work', appId: 'cli_app', baseUrl: 'https://open.feishu.cn', accessToken: 'u-access-1', refreshToken: 'r-refresh-1',
     expiresAt: at + 7200_000, refreshExpiresAt: at + 604800_000, scope: 'auth:user.id:read offline_access', user: user1, updatedAt: at, refreshFailure: null });
+  assert.match(session, /^[0-9a-f-]{36}$/, 'a name of this sign-in, no secret');
 });
 
 test('a sign-in without user_info or a refresh_token still succeeds, and says there is no refresh_token', async t => {

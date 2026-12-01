@@ -4,7 +4,8 @@
 //
 // A login: { alias, appId, baseUrl, accessToken, refreshToken (null when Feishu gave none), expiresAt, refreshExpiresAt
 // (milliseconds, null when not said), scope, user: { openId, unionId, userId, name, enName } | null, updatedAt,
-// refreshFailure: { code, message, at, generation } | null (the refresh_token of that generation is dead) }.
+// refreshFailure: { code, message, at, generation } | null (the refresh_token of that generation is dead), session (a random
+// name of this sign-in, no secret, kept across renewals) }.
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';

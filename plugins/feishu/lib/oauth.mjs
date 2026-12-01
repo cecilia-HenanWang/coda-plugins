@@ -1,7 +1,7 @@
 // Feishu / Lark user login of a self-built app: the OAuth Device Flow (RFC 8628) and the renewal of its user_access_token with
 // the refresh_token, which Feishu rotates. `fetch`, `now` and `sleep` can be given in place of Node's (tests run without a network).
 // What leaves here as an error never carries a token or the App Secret.
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { readToken, tokenMatchesAccount, writeToken } from './store.mjs';
 
@@ -15,12 +15,13 @@ export const TERMINAL_REFRESH_CODES = [20064, 20073, 20026, 20037];
 const RETRY_CODE = 20050, RETRY_AFTER_MS = 300;
 
 // `code` says what failed: `needs_sign_in` (signing in again is the only way), `aborted`, `denied`, `expired`, `transient`,
-// or `rejected` (Feishu refused, for another reason).
+// or `rejected` (Feishu refused, for another reason). `reason`, why a renewal could not be had, in fixed words: `not_signed_in`,
+// `account_changed`, `no_refresh_token`, `login_expired` (the refresh_token is dead), or the code for the others.
 export class FeishuAuthError extends Error {
-  constructor(message, code) { super(message); this.code = code; }
+  constructor(message, code, reason = code) { super(message); this.code = code; this.reason = reason; }
 }
 const SIGN_IN_AGAIN = '请到「资源」页重新登录该飞书账号';
-const notSignedIn = account => new FeishuAuthError(`飞书账号「${account.alias}」还没有登录，${SIGN_IN_AGAIN}`, 'needs_sign_in');
+const notSignedIn = account => new FeishuAuthError(`飞书账号「${account.alias}」还没有登录，${SIGN_IN_AGAIN}`, 'needs_sign_in', 'not_signed_in');
 
 const defaults = options => ({ fetch: globalThis.fetch, now: Date.now, sleep: (ms, signal) => delay(ms, undefined, { signal }), ...options });
 // A refresh_token's generation: which one a refresh failure is about, without keeping it twice.
@@ -115,13 +116,13 @@ export async function fetchUserInfo(account, accessToken, options = {}) {
 }
 
 const seconds = (value, fallback) => Number.isFinite(value) && value > 0 ? value : fallback;
-// The login kept of a device authorization's token answer.
+// The login kept of a device authorization's token answer; `session` names this login (no secret), the same across renewals.
 function loginOf(account, body, user, at) {
   const refreshIn = seconds(body.refresh_token_expires_in, null);
   return { alias: account.alias, appId: account.appId, baseUrl: account.baseUrl, accessToken: body.access_token,
     refreshToken: typeof body.refresh_token === 'string' && body.refresh_token ? body.refresh_token : null,
     expiresAt: at + seconds(body.expires_in, 7200) * 1000, refreshExpiresAt: refreshIn === null ? null : at + refreshIn * 1000,
-    scope: typeof body.scope === 'string' ? body.scope : account.scopes, user, updatedAt: at, refreshFailure: null };
+    scope: typeof body.scope === 'string' ? body.scope : account.scopes, user, updatedAt: at, refreshFailure: null, session: randomUUID() };
 }
 
 // A whole sign-in: the device code, told `onCode({ url, code })` (awaited) before the wait for the user, then the login kept.
@@ -157,12 +158,12 @@ export class TokenRefresher {
     const { now } = this.options, login = readToken(account.alias, this.stateDir);
     if (!login) throw notSignedIn(account);
     if (!tokenMatchesAccount(login, account))
-      throw new FeishuAuthError(`飞书账号「${account.alias}」的应用或站点已更换，${SIGN_IN_AGAIN}`, 'needs_sign_in');
+      throw new FeishuAuthError(`飞书账号「${account.alias}」的应用或站点已更换，${SIGN_IN_AGAIN}`, 'needs_sign_in', 'account_changed');
     if (login.expiresAt - now() > FRESH_FOR_MS) return login;
     if (!login.refreshToken)
-      throw new FeishuAuthError(`飞书账号「${account.alias}」没有 refresh_token：请在开放平台为应用开启「刷新 user_access_token」并发布版本，然后${SIGN_IN_AGAIN}`, 'needs_sign_in');
+      throw new FeishuAuthError(`飞书账号「${account.alias}」没有 refresh_token：请在开放平台为应用开启「刷新 user_access_token」并发布版本，然后${SIGN_IN_AGAIN}`, 'needs_sign_in', 'no_refresh_token');
     if (login.refreshFailure?.generation === generation(login.refreshToken))
-      throw new FeishuAuthError(`飞书账号「${account.alias}」的登录已失效，${SIGN_IN_AGAIN}`, 'needs_sign_in');
+      throw new FeishuAuthError(`飞书账号「${account.alias}」的登录已失效，${SIGN_IN_AGAIN}`, 'needs_sign_in', 'login_expired');
     return this.#refresh(account, login);
   }
 
@@ -191,7 +192,7 @@ export class TokenRefresher {
     if (outcome.kind === 'terminal') {
       // This refresh_token is marked dead, so that no one asks again.
       writeToken({ ...login, refreshFailure: { code: outcome.code, message: outcome.message, at: now(), generation: generation(login.refreshToken) } }, this.stateDir);
-      throw new FeishuAuthError(`飞书账号「${account.alias}」的登录已失效（${outcome.message}），${SIGN_IN_AGAIN}`, 'needs_sign_in');
+      throw new FeishuAuthError(`飞书账号「${account.alias}」的登录已失效（${outcome.message}），${SIGN_IN_AGAIN}`, 'needs_sign_in', 'login_expired');
     }
     throw new FeishuAuthError(`飞书账号「${account.alias}」续期失败：${outcome.message}`, outcome.kind === 'transient' ? 'transient' : 'rejected');
   }
