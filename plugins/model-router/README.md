@@ -86,14 +86,20 @@
 
 ## `/models` 的口径
 
-`GET …/models` 返回策略里该接口下**全部**组名（叶子离线也保留），一份同时合 OpenAI 与 Anthropic 的列表：
+`GET …/models` 返回策略里该接口下**全部**组名（叶子离线也保留），一份同时合 OpenAI 与 Anthropic 的列表。已知的窗口上限随组透出（`context_length`、`max_output_tokens`，未知的省略）：
 
 ```json
 { "object": "list", "has_more": false, "first_id": "fast", "last_id": "smart",
-  "data": [{ "id": "fast", "object": "model", "type": "model", "display_name": "fast", "created": 1796000000, "created_at": "2026-12-01T00:00:00.000Z", "owned_by": "model-router" }] }
+  "data": [{ "id": "fast", "object": "model", "type": "model", "display_name": "fast", "created": 1796000000, "created_at": "2026-12-01T00:00:00.000Z", "owned_by": "model-router", "context_length": 200000, "max_output_tokens": 32000 }] }
 ```
 
-仓库里 claude、codex、opencode 插件列模型时都只读 `data[].id`（Anthropic 的另看 `has_more`/`last_id` 翻页，这里恒为 `false`），请求会带 `?limit=1000` 之类的查询串，路由器忽略查询串。claude 插件把模型服务地址直接接 `/models`，所以 Anthropic 服务的 `/anthropic/models` 与 `/anthropic/v1/models` 都认。三个插件不用改。
+仓库里 claude、codex、opencode 插件列模型时都读 `data[].id`（Anthropic 的另看 `has_more`/`last_id` 翻页，这里恒为 `false`），opencode 等下游还会读 `context_length` / `max_output_tokens` 来定模型窗口。请求会带 `?limit=1000` 之类的查询串，路由器忽略查询串。claude 插件把模型服务地址直接接 `/models`，所以 Anthropic 服务的 `/anthropic/models` 与 `/anthropic/v1/models` 都认。
+
+**上限怎么来**：路由器在后台向「当前策略引用的在线叶子」拉它们的 `/models`（占位凭据，不阻塞启动与 `/models`，并发至多 4；启动、叶子表变化、策略变化时触发，之后每 5 分钟刷新，失败按 15 秒起步的指数退避重试，封顶 5 分钟），按 `leaf.id` 缓存。`context_length` 依次取叶子条目的 `context_length`、`context_window`、`max_model_len`、`max_input_tokens`，`max_output_tokens` 依次取 `max_output_tokens`、`max_completion_tokens`、`max_tokens`、`max_output_length`，取第一个正的安全整数；不读 `meta.n_ctx_train`（训练窗口不是实际服务窗口）。
+
+**组的口径**：该接口下可进入的 tier（付费 tier 只在 `paidFallback` 时计入）里、未停用、接口匹配的成员（忽略运行时冷却），已知值各自取最小，没有任何成员已知就省略该字段。叶子暂时离线时保留同一身份（接口、地址、`stamp`）的缓存，期间不发请求；叶子移除或身份变化则清掉缓存，拉取失败保留旧值。
+
+**revision**：登记给 Coda 的 `revision` 随可见组名与各组上限联动：组名集合、上限出现、变化或消失都会更新；没有任何上限时与只按组名计算的旧值相同。
 
 ## 已知限制
 
