@@ -9,7 +9,8 @@
 // `new <cwd>` in the file FAKE_AGY_LOG, after FAKE_AGY_DELAY ms; FAKE_AGY_HOLD_CONFIG has the collection's agy (run in the catalog's directory) never answer a set_config_option; FAKE_AGY_FAIL_MODEL is a model it refuses to switch to,
 // FAKE_AGY_SIGNED_OUT has session/new answer -32000, FAKE_AGY_BAD_LEVEL is a model whose thinking level it says is `ultra`,
 // which is not one of the model's. A `session/prompt` is answered `end_turn` (or its params' `stopReason`), after it has appended the steps of
-// FAKE_AGY_TURN ({file, steps, files, updates}) to the transcript file, and written the JSON of `files` (path -> value). `agy models` lists each model and level as agy does (`<id>-<level>\t<name>`, its progress
+// FAKE_AGY_TURN ({file, steps, files, updates, error}) to the transcript file, and written the JSON of `files` (path -> value); an item of `updates` with a
+// `method` is sent as that message of its own (a request to the client, say), and `error` answers the prompt with that JSON-RPC error. `agy models` lists each model and level as agy does (`<id>-<level>\t<name>`, its progress
 // line on the standard error), a line `models` in FAKE_AGY_LOG_MODELS each time; FAKE_AGY_MODELS_FAIL has it fail.
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -108,8 +109,9 @@ createInterface({ input: process.stdin }).on('line', line => {
     send({ id: m.id, result: { configOptions: configOptions(sessionId) } });
   }
   else if (m.method === 'session/prompt') {
-    if (process.env.FAKE_AGY_TURN) { const { file, steps = [], files = {}, updates = [] } = JSON.parse(process.env.FAKE_AGY_TURN); for (const update of updates) send({ method: 'session/update', params: { sessionId, update } }); for (const step of steps) appendFileSync(file, `${JSON.stringify(step)}\n`); for (const [path, value] of Object.entries(files)) { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, JSON.stringify(value)); } }
-    send({ id: m.id, result: { received: m.params, stopReason: m.params.stopReason ?? 'end_turn' } });
+    let error;
+    if (process.env.FAKE_AGY_TURN) { const { file, steps = [], files = {}, updates = [], ...turn } = JSON.parse(process.env.FAKE_AGY_TURN); error = turn.error; for (const update of updates) send(update.method ? update : { method: 'session/update', params: { sessionId, update } }); for (const step of steps) appendFileSync(file, `${JSON.stringify(step)}\n`); for (const [path, value] of Object.entries(files)) { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, JSON.stringify(value)); } }
+    send({ id: m.id, ...(error ? { error } : { result: { received: m.params, stopReason: m.params.stopReason ?? 'end_turn' } }) });
   }
   else if (m.method === 'session/close') { note('close'); send({ id: m.id, result: {} }); }
   else if (m.method === 'fake/refuse') { refusing.add(sessionId); send({ id: m.id, result: {} }); }
