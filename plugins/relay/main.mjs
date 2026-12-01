@@ -1,6 +1,6 @@
 // 跨机器 Agent。两台各有一半，每台装了都是两半都有：
 //   「Agent 所在那台」：放一条本机的 relay/host@1 记录，实现它的两条流 out、in（lib/host.mjs）；
-//   「用的那台」：Agent `relay` 的入口连上这里开的 socket，在上面说 ACP（lib/client.mjs）。见 README。
+//   「用的那台」：接线入口（entrance.mjs）连上这里开的 socket，模块把它接到那台（lib/client.mjs）。见 README。
 import { RelayHost } from './lib/host.mjs';
 import { RelayClient } from './lib/client.mjs';
 
