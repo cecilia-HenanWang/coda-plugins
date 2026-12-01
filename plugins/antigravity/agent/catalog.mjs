@@ -100,6 +100,7 @@ export function createCatalog({ state, binary, home = homedir(), now = Date.now,
   const lockFile = n => file(`catalog-v1.lock.${n}`);
   let child = null, holding = 0, aborted = false;
   const cleaning = new Set(); // the cleans of collections' conversations that have not ended
+  const collecting = new Set(); // the collections that have not ended: each ends only after it has put its clean (if any) in `cleaning`
 
   const readJson = async path => { try { return JSON.parse(await fs.readFile(path, 'utf8')); } catch { return null; } };
   const log = async event => {
@@ -169,9 +170,20 @@ export function createCatalog({ state, binary, home = homedir(), now = Date.now,
   const unlock = async () => { if (holding) { const n = holding; holding = 0; await fs.writeFile(`${lockFile(n)}.free`, ''); } };
 
   // One collection, through an agy of its own: the catalog, or a CatalogError.
-  async function collect(print) {
+  function collect(print) {
+    const run = collectOnce(print);
+    const ended = () => collecting.delete(run);
+    collecting.add(run);
+    run.then(ended, ended);
+    return run;
+  }
+  async function collectOnce(print) {
     await fs.mkdir(paths.cwd, { recursive: true });
-    const proc = child = spawn(binary, ['acp'], { cwd: paths.cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+    const proc = spawn(binary, ['acp'], { cwd: paths.cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+    // `terminated`: the collection's agy is being ended, by its `finally` or by `abort` (which kills `child`).
+    let terminate;
+    const terminated = new Promise(resolve => { terminate = resolve; });
+    child = { kill: signal => { terminate(); proc.kill(signal); } };
     const pending = new Map();
     let next = 0, rest = '', said = '', timer;
     const send = message => { if (proc.stdin.writable) proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`); };
@@ -197,12 +209,33 @@ export function createCatalog({ state, binary, home = homedir(), now = Date.now,
       pending.set(id, m => m.error ? reject(new CatalogError(`${method}：${m.error.message}`, m.error.code === SIGNED_OUT ? SIGNED_OUT : undefined)) : resolve(m.result));
       send({ id, method, params });
     })]);
+    // The conversation is empty. Once this agy has really ended (it is not cleaned under a running one) `conversations clean`
+    // removes it, off the way of the collection and its lock, which do not wait for it; a failure is logged and nothing more.
+    // It is set up as soon as the session exists, not left to the `finally`, so that an abort at any point after it still has it
+    // cleaned: the entry waits for it (`drain`) before it ends.
+    const cleanLater = sessionId => {
+      // `exit` comes as the process itself ends; `close` waits for its pipes too, which a descendant it left may hold.
+      const task = (async () => {
+        const ended = await new Promise(resolve => {
+          if (proc.exitCode !== null || proc.signalCode !== null) return resolve(true);
+          let timer;
+          const end = () => { clearTimeout(timer); resolve(true); };
+          proc.once('exit', end); proc.once('close', end); proc.once('error', end);
+          terminated.then(() => { timer = setTimeout(() => resolve(false), limits.stop).unref(); });
+        });
+        const error = ended ? await deleteSession(binary, sessionId, limits.clean) : { message: `agy acp ${limits.stop / 1000} 秒内没有结束，不清理它的会话` };
+        await log(error ? { event: 'collect.clean_failed', sessionId, reason: error.message } : { event: 'collect.cleaned', sessionId });
+      })().finally(() => cleaning.delete(task));
+      cleaning.add(task);
+    };
     let sessionId;
     try {
       await call('initialize', { protocolVersion: 1, clientCapabilities: {} });
       const opened = await call('session/new', { cwd: paths.cwd, mcpServers: [] });
       sessionId = opened?.sessionId;
+      if (typeof sessionId === 'string' && sessionId) cleanLater(sessionId);
       await log({ event: 'collect.session', sessionId });
+      if (aborted) throw new CatalogError('入口正在结束，不再读取模型目录');
       const { models, modes, configOptions } = opened ?? {};
       const model = Array.isArray(configOptions) ? configOptions.find(option => option?.category === 'model' && option.type === 'select') : null;
       if (!model) throw new CatalogError('agy 的 session/new 没给 category 为 model 的配置项');
@@ -223,25 +256,9 @@ export function createCatalog({ state, binary, home = homedir(), now = Date.now,
     } finally {
       clearTimeout(timer);
       child = null;
+      terminate();
       proc.stdin.end(); proc.kill();
       setTimeout(() => proc.kill('SIGKILL'), 800).unref();
-      // The conversation is empty. Once this agy has really ended (it is not cleaned under a running one) `conversations clean`
-      // removes it, off the way of the collection and its lock, which do not wait for it; a failure is logged and nothing more.
-      // An abort does not skip it: the entry waits for it (`drain`) before it ends.
-      if (typeof sessionId === 'string' && sessionId) {
-        // `exit` comes as the process itself ends; `close` waits for its pipes too, which a descendant it left may hold.
-        const task = (async () => {
-          const ended = await new Promise(resolve => {
-            if (proc.exitCode !== null || proc.signalCode !== null) return resolve(true);
-            const timer = setTimeout(() => resolve(false), limits.stop).unref();
-            const end = () => { clearTimeout(timer); resolve(true); };
-            proc.once('exit', end); proc.once('close', end); proc.once('error', end);
-          });
-          const error = ended ? await deleteSession(binary, sessionId, limits.clean) : { message: `agy acp ${limits.stop / 1000} 秒内没有结束，不清理它的会话` };
-          await log(error ? { event: 'collect.clean_failed', sessionId, reason: error.message } : { event: 'collect.cleaned', sessionId });
-        })().finally(() => cleaning.delete(task));
-        cleaning.add(task);
-      }
     }
   }
   // Collects and writes the catalog, all of it or nothing; a failure is remembered. `listed`: agy models' list, when a check
@@ -325,8 +342,14 @@ export function createCatalog({ state, binary, home = homedir(), now = Date.now,
         await log({ event: 'stale', reason });
       })().catch(() => {});
     },
-    // The cleans started by collections, waited for: each is bounded (the agy of the collection is killed, `limits.clean` for the clean).
-    async drain() { await Promise.allSettled([...cleaning]); },
+    // The collections under way (waited for a while: an abort has killed their agy, and their `finally` puts the clean in `cleaning`),
+    // then the cleans they started, each bounded (the agy of the collection is killed, `limits.clean` for the clean).
+    async drain() {
+      let timer;
+      await Promise.race([Promise.allSettled([...collecting]), new Promise(resolve => { timer = setTimeout(resolve, limits.stop + limits.poll); })]);
+      clearTimeout(timer);
+      while (cleaning.size) await Promise.allSettled([...cleaning]);
+    },
     // The entry is going: its collection, if any, and its lock go with it.
     abort() {
       aborted = true;

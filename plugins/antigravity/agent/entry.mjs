@@ -2,7 +2,7 @@
 // 1. Session instructions: when agy declares `_meta.antigravity.systemPrompt.append` in `initialize`, the entry declares ACP's
 //    `systemPrompt` session capability, and a `session/new`, `session/load` or `session/resume` carrying `systemPrompt` has it
 //    moved into `_meta.antigravity.systemPrompt.append` (instructions.mjs); one that is not text appended to agy's own is refused
-//    with -32602 and never reaches agy. Everything else of the requests, additionalDirectories included, is passed on as it is.
+//    with -32602 and never reaches agy (a probe's `session/new` is checked the same way). Everything else of the requests, additionalDirectories included, is passed on as it is.
 // 2. A virtual mode `full` ("allow everything"). agy has no such mode and cannot change its permission policy once it
 //    runs, so a session in `full` runs in agy's `default` and the entry answers each of its permission requests itself
 //    with the allow_once option. Switching in and out is rewritten on the way: Coda sees `full` as an ordinary mode.
@@ -17,7 +17,7 @@
 // 6. A command agy moves into the background, and a sub-agent it starts, is told to Coda as a `_coda/wait`, from agy's own files of the
 //    session, read only, for a Coda that declares `_meta.coda.waits` (background.mjs, subagents.mjs).
 // 7. agy's ACP has no session/delete (-32601, 1.5.20): the entry declares it and answers it with `agy conversations clean`
-//    (delete.mjs), never sending it to agy; a probe session (`coda-probe:`) only forgets it, with no command run.
+//    (delete.mjs; only for a full UUID, as agy takes a shorter id as a prefix), never sending it to agy; a probe session (`coda-probe:`) only forgets it, with no command run.
 // 8. A prompt agy answers `end_turn` while the last step of the turn in its transcript is an upstream error is answered with that error
 //    instead (failure.mjs), unless the turn already said something on ACP (a reply text, a tool that succeeded) or the transcript could
 //    not be read. Nothing else of the relay changes.
@@ -30,7 +30,7 @@ import { retryNotice } from './retry.mjs';
 import { Background } from './background.mjs';
 import { failedError } from './failure.mjs';
 import { deleteSession } from './delete.mjs';
-import { translateInstructions } from './instructions.mjs';
+import { sessionInstructions, translateInstructions } from './instructions.mjs';
 
 const binary = agyBinary() ?? 'agy';
 const agy = spawn(binary, ['acp'], { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -95,7 +95,11 @@ relay(process.stdin, agy.stdin, message => {
   const { method, params, id } = message;
   if (method === 'session/new' && probeMark(params) !== undefined) {
     if (!('id' in message)) return false;
-    if (probeMark(params)) probe(id); else answer(id, { error: { code: -32602, message: '_meta.coda.probe 只能为 true' } });
+    if (!probeMark(params)) answer(id, { error: { code: -32602, message: '_meta.coda.probe 只能为 true' } });
+    else {
+      try { sessionInstructions(params.systemPrompt); } catch (error) { answer(id, { error: { code: -32602, message: error.message } }); return false; }
+      probe(id);
+    }
     return false;
   }
   if (typeof params?.sessionId === 'string' && params.sessionId.startsWith(PREFIX)) {
@@ -220,6 +224,7 @@ agy.on('close', (code, signal) => {
     process.stderr.write(`${message}\n`);
     for (const id of prompts.keys()) answer(id, { error: endedError(message) });
   }
+  catalog.abort(); // agy may end by itself, with Coda's input still open: a collection still running is stopped, and so is its wait
   catalog.drain().then(() => process.stdout.write('', () => process.exit(exitCode)));
 });
 process.stdin.on('end', stop);

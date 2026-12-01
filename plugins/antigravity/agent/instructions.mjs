@@ -11,7 +11,7 @@ export function sessionInstructions(systemPrompt) {
   return content.map(block => block.text).join('\n\n');
 }
 
-// Moves `params.systemPrompt` into `_meta.antigravity.systemPrompt.append`, keeping what else is there. Throws as sessionInstructions does.
+// Moves `params.systemPrompt` into `_meta.antigravity.systemPrompt.append`, keeping what else is there (an append already there comes first). Throws as sessionInstructions does.
 export function translateInstructions(params) {
   if (!isObject(params) || !('systemPrompt' in params)) return;
   const instructions = sessionInstructions(params.systemPrompt);
@@ -20,5 +20,5 @@ export function translateInstructions(params) {
   const meta = isObject(params._meta) ? params._meta : {};
   const antigravity = isObject(meta.antigravity) ? meta.antigravity : {};
   const systemPrompt = isObject(antigravity.systemPrompt) ? antigravity.systemPrompt : {};
-  params._meta = { ...meta, antigravity: { ...antigravity, systemPrompt: { ...systemPrompt, append: instructions } } };
+  params._meta = { ...meta, antigravity: { ...antigravity, systemPrompt: { ...systemPrompt, append: typeof systemPrompt.append === 'string' && systemPrompt.append ? `${systemPrompt.append}\n\n${instructions}` : instructions } } };
 }

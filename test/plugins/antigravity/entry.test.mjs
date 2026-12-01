@@ -1,6 +1,6 @@
 // The Antigravity entry on a fake `agy acp`, as Coda starts it.
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { AgentProcess } from '../../helpers/agent.mjs';
 import { manifest } from '../command.mjs';
 import { pluginDir } from '../plugin.mjs';
+import { CLEAN, session as fakeSession, uuid } from './ids.mjs';
 
 const quote = s => `'${s.replaceAll("'", "'\\''")}'`;
 
@@ -54,7 +55,7 @@ test('the entry declares systemPrompt only when agy declares _meta.antigravity.s
   }
 });
 
-test('systemPrompt of a session request becomes _meta.antigravity.systemPrompt.append, beside what is already there', async t => {
+test('systemPrompt of a session request becomes _meta.antigravity.systemPrompt.append, after what is already there', async t => {
   const { request } = start(t);
   await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
   const systemPrompt = { mode: 'append', content: [text('第一段'), text('第二段')] };
@@ -63,7 +64,13 @@ test('systemPrompt of a session request becomes _meta.antigravity.systemPrompt.a
     assert.deepEqual((await request(method, { ...base, systemPrompt })).received, { ...base, _meta: { antigravity: { systemPrompt: { append: '第一段\n\n第二段' } } } }, method);
     const own = { coda: { x: 1 }, antigravity: { other: 2, systemPrompt: { keep: 3, append: 'old' } } };
     assert.deepEqual((await request(method, { ...base, systemPrompt, _meta: own })).received,
-      { ...base, _meta: { coda: { x: 1 }, antigravity: { other: 2, systemPrompt: { keep: 3, append: '第一段\n\n第二段' } } } }, method);
+      { ...base, _meta: { coda: { x: 1 }, antigravity: { other: 2, systemPrompt: { keep: 3, append: 'old\n\n第一段\n\n第二段' } } } }, method);
+    for (const append of ['', 7, null]) {
+      const { received } = await request(method, { ...base, systemPrompt, _meta: { antigravity: { systemPrompt: { append } } } });
+      assert.equal(received._meta.antigravity.systemPrompt.append, '第一段\n\n第二段', JSON.stringify(append));
+    }
+    const { received } = await request(method, { ...base, _meta: own });
+    assert.equal(received._meta.antigravity.systemPrompt.append, 'old', 'without a systemPrompt what is there stays');
     for (const _meta of ['x', [1], { antigravity: 'x' }, { antigravity: { systemPrompt: [] } }]) {
       const { received } = await request(method, { ...base, systemPrompt, _meta });
       assert.equal(received.systemPrompt, undefined);
@@ -97,7 +104,7 @@ test('systemPrompt that is not text appended is refused with -32602 and never re
   }
   for (const method of METHODS) p.notify(method, { ...sessionParams(method), systemPrompt: 'x' });
   // The fake names its sessions by how many it knows: it knows none of the refused ones.
-  assert.equal((await request('session/new', { cwd: '/work', mcpServers: [] })).sessionId, 's1', 'agy opened no session for the refused requests');
+  assert.equal((await request('session/new', { cwd: '/work', mcpServers: [] })).sessionId, fakeSession(1), 'agy opened no session for the refused requests');
 });
 
 test('the entry declares session/delete and answers it with `agy conversations clean`, never passing it to agy', async t => {
@@ -107,36 +114,84 @@ test('the entry declares session/delete and answers it with `agy conversations c
   const { sessionId } = await request('session/new', { cwd: '/work', mcpServers: [] });
   assert.deepEqual(await request('session/delete', { sessionId }), {});
   assert.deepEqual(lines('clean.log'), [`clean --yes -- ${sessionId}`]);
-  for (const [id, code, message] of [['gone', -32002, 'Error: conversation "gone" not found'], ['odd', -32603, '没有确认删除：something else'],
-    ['mute', -32603, '没有确认删除：没有输出'], ['broken', -32603, 'Error: storage is locked'], ['quiet', -32603, '退出码 3'], ['killed', -32603, '被信号 SIGKILL 结束']]) {
+  for (const [name, code, message] of [['gone', -32002, `Error: conversation "${CLEAN.gone}" not found`], ['missing2', -32002, `Error: conversation "${CLEAN.missing2}" not found`],
+    ['odd', -32603, '没有确认删除：something else'], ['mute', -32603, '没有确认删除：没有输出'], ['broken', -32603, 'Error: storage is locked'], ['quiet', -32603, '退出码 3'],
+    ['killed', -32603, '被信号 SIGKILL 结束']]) {
+    const id = CLEAN[name];
     const r = await p.request('session/delete', { sessionId: id }, { timeout: 5000 });
     assert.equal(r.result, undefined, id);
     assert.equal(r.error.code, code, id);
     assert.ok(r.error.message.endsWith(message), r.error.message);
   }
   for (const params of [{}, { sessionId: '' }, { sessionId: 7 }, { sessionId: 'a\0b' }]) assert.equal((await p.request('session/delete', params, { timeout: 5000 })).error.code, -32602);
-  p.notify('session/delete', { sessionId: 'note' });
+  // agy takes a shorter id as a prefix of a conversation's: such an id never starts the command, however the fake would answer it.
+  const shorts = [sessionId.slice(0, 8), 'gone', "a'b", `"${sessionId}"`];
+  for (const short of shorts) {
+    const r = await p.request('session/delete', { sessionId: short }, { timeout: 5000 });
+    assert.deepEqual(r.error, { code: -32002, message: `Antigravity 会话不存在：${short}` }, short);
+  }
+  p.notify('session/delete', { sessionId: uuid(0xf0f0) });
   assert.deepEqual(await request('session/set_mode', { sessionId, modeId: 'plan' }), { received: { sessionId, modeId: 'plan' } });
-  assert.equal(lines('clean.log').length, 7, 'neither the invalid requests nor the notification start the command');
-  assert.ok(!lines('clean.log').some(line => line.includes('note')));
+  assert.equal(lines('clean.log').length, 8, 'neither the invalid requests, the short ids nor the notification start the command');
+  assert.ok(!lines('clean.log').some(line => [...shorts, uuid(0xf0f0)].some(id => line === `clean --yes -- ${id}`)));
+});
+
+test('a probe session/new with a systemPrompt agy could not take is refused with -32602, and starts no collection', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'antigravity-probe-prompt-')), natives = join(dir, 'natives.log');
+  mkdirSync(join(dir, 'state'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { p, request } = start(t, { CODA_PLUGIN_STATE: join(dir, 'state'), FAKE_AGY_LOG: natives });
+  await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+  const probe = { _meta: { coda: { probe: true } } };
+  for (const [systemPrompt, message] of [[{ mode: 'replace', content: [text('x')] }, '会话指令只支持 append 模式'], [{ mode: 'append', content: [{ type: 'image', data: 'x' }] }, '会话指令只接受文本块'], ['x', '会话指令只支持 append 模式']]) {
+    const r = await p.request('session/new', { cwd: '/work', mcpServers: [], systemPrompt, ...probe }, { timeout: 5000 });
+    assert.deepEqual(r.error, { code: -32602, message }, JSON.stringify(systemPrompt));
+    assert.equal(r.result, undefined, 'no virtual session');
+  }
+  assert.equal(existsSync(natives), false, 'no collection for a refused probe');
+  // A valid, null or missing one goes on to the probe, which collects the catalog the first time.
+  for (const systemPrompt of [undefined, null, { mode: 'append', content: [text('x')] }]) {
+    const r = await p.request('session/new', { cwd: '/work', mcpServers: [], ...(systemPrompt !== undefined && { systemPrompt }), ...probe }, { timeout: 15000 });
+    assert.ok(r.result.sessionId.startsWith('coda-probe:'), JSON.stringify(systemPrompt));
+  }
+  assert.equal(existsSync(natives), true);
 });
 
 test('a close that comes while a delete still runs waits for it, and reaches agy after the conversation is gone', async t => {
   const { home, p } = start(t);
   await p.request('initialize', { protocolVersion: 1, clientCapabilities: {} }, { timeout: 5000 });
-  const [deleted, closed] = await Promise.all([p.request('session/delete', { sessionId: 'slow' }, { timeout: 5000 }),
-    p.request('session/close', { sessionId: 'slow' }, { timeout: 5000 })]);
+  const [deleted, closed] = await Promise.all([p.request('session/delete', { sessionId: CLEAN.slow }, { timeout: 5000 }),
+    p.request('session/close', { sessionId: CLEAN.slow }, { timeout: 5000 })]);
   assert.deepEqual([deleted.result, closed.result], [{}, {}]);
   assert.deepEqual(readFileSync(join(home, 'order.log'), 'utf8').trim().split('\n'), ['clean', 'delete-done', 'close']);
 });
 
 test('a close waits for every delete of the session, however they end', async t => {
-  const { home, p } = start(t);
+  const hold = mkdtempSync(join(tmpdir(), 'antigravity-hold-'));
+  t.after(() => rmSync(hold, { recursive: true, force: true }));
+  const { home, p } = start(t, { FAKE_AGY_CLEAN_HOLD: hold });
   await p.request('initialize', { protocolVersion: 1, clientCapabilities: {} }, { timeout: 5000 });
-  const replies = await Promise.all([p.request('session/delete', { sessionId: 'twice' }, { timeout: 5000 }),
-    p.request('session/delete', { sessionId: 'twice' }, { timeout: 5000 }), p.request('session/close', { sessionId: 'twice' }, { timeout: 5000 })]);
-  assert.deepEqual(replies.map(r => r.result), [{}, {}, {}]);
-  assert.deepEqual(readFileSync(join(home, 'order.log'), 'utf8').trim().split('\n'), ['clean', 'clean', 'delete-done', 'delete-done', 'close']);
+  const sessionId = CLEAN.twice, order = () => readFileSync(join(home, 'order.log'), 'utf8').trim().split('\n');
+  const ready = () => readdirSync(hold).filter(name => name.startsWith('ready.')).map(name => name.slice('ready.'.length));
+  const until = async (done, what) => { for (const end = Date.now() + 5000; !done(); await new Promise(resolve => setTimeout(resolve, 10))) assert.ok(Date.now() < end, what); };
+  const settled = new Set();
+  const asking = (name, method) => { const request = p.request(method, { sessionId }, { timeout: 8000 }); request.then(() => settled.add(name)); return request; };
+  // The first delete starts its command and waits at its own latch; only then are the second delete and the close sent.
+  const first = asking('delete1', 'session/delete');
+  await until(() => ready().length === 1, 'the first command starts');
+  const [pid1] = ready();
+  const second = asking('delete2', 'session/delete'), closed = asking('close', 'session/close');
+  await until(() => ready().length === 2, 'the second command starts');
+  const pid2 = ready().find(pid => pid !== pid1);
+  // The second delete ends first: it is answered, while the first delete and the close still wait.
+  writeFileSync(join(hold, `go.${pid2}`), '');
+  assert.deepEqual((await second).result, {});
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.deepEqual([...settled], ['delete2'], 'neither the first delete nor the close is answered yet');
+  assert.ok(!order().includes('close'), 'the close was not passed on to agy');
+  writeFileSync(join(hold, `go.${pid1}`), '');
+  assert.deepEqual([(await first).result, (await closed).result], [{}, {}]);
+  assert.deepEqual(order(), ['clean', 'clean', 'delete-done', 'delete-done', 'close']);
 });
 
 const allow = { optionId: 'yes', kind: 'allow_once', name: 'allow' };

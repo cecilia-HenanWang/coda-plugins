@@ -12,9 +12,11 @@ import { fileURLToPath } from 'node:url';
 import { askModels, createCatalog } from '../../../plugins/antigravity/agent/catalog.mjs';
 import { manifest } from '../command.mjs';
 import { pluginDir } from '../plugin.mjs';
+import { session } from './ids.mjs';
 
 const quote = s => `'${s.replaceAll("'", "'\\''")}'`;
 const FIXTURE = fileURLToPath(new URL('./fixture.mjs', import.meta.url));
+const S1 = session(1);
 const PROBE = { _meta: { coda: { probe: true } } };
 
 // A client of the entry, as Coda is: one JSON message a line, split at LF alone.
@@ -137,14 +139,14 @@ test('the collection\'s empty conversation is cleaned once its agy has ended, an
   assert.ok(!order().includes('delete-done'), 'the probe is answered without waiting for the clean');
   writeFileSync(gate, '');
   await logged(state, /"event":"collect.cleaned"/);
-  assert.deepEqual(cleans(), ['clean --yes -- s1']);
+  assert.deepEqual(cleans(), [`clean --yes -- ${S1}`]);
   assert.deepEqual(order(), ['acp-exit', 'clean', 'delete-done'], 'cleaned after the collection\'s agy was gone');
-  await logged(state, /"event":"collect.cleaned","sessionId":"s1"/);
+  await logged(state, new RegExp(`"event":"collect.cleaned","sessionId":"${S1}"`));
   const { sessionId } = m.result;
   assert.deepEqual((await c.request('session/delete', { sessionId })).result, {});
   assert.equal((await c.request('session/delete', { sessionId })).error.code, -32002, 'it is gone');
   assert.equal((await c.request('session/delete', { sessionId: 'coda-probe:nobody' })).error.code, -32002);
-  assert.deepEqual(cleans(), ['clean --yes -- s1'], 'no command for a probe session');
+  assert.deepEqual(cleans(), [`clean --yes -- ${S1}`], 'no command for a probe session');
 });
 
 test('an entry closed right after a probe is answered still ends the clean of the collection\'s conversation, and ends with 0', async t => {
@@ -157,7 +159,7 @@ test('an entry closed right after a probe is answered still ends the clean of th
   setTimeout(() => writeFileSync(gate, ''), 500);
   assert.equal(await closed, 0, c.errors);
   assert.ok(order().includes('delete-done'), 'the entry did not end before the clean did');
-  assert.match(readFileSync(join(state, 'catalog-v1.log'), 'utf8'), /"event":"collect.cleaned","sessionId":"s1"/);
+  assert.match(readFileSync(join(state, 'catalog-v1.log'), 'utf8'), new RegExp(`"event":"collect.cleaned","sessionId":"${S1}"`));
 });
 
 test('a descendant the collection\'s agy leaves holding its pipes does not hold the entry back from cleaning and ending', async t => {
@@ -174,7 +176,7 @@ test('a descendant the collection\'s agy leaves holding its pipes does not hold 
     const pid = Number(readFileSync(ready, 'utf8'));
     assert.equal(await closed, 0, c.errors);
     assert.ok(order().includes('delete-done'));
-    assert.match(readFileSync(join(state, 'catalog-v1.log'), 'utf8'), /"event":"collect.cleaned","sessionId":"s1"/);
+    assert.match(readFileSync(join(state, 'catalog-v1.log'), 'utf8'), new RegExp(`"event":"collect.cleaned","sessionId":"${S1}"`));
     assert.ok(!existsSync(exited), 'the descendant ended before the entry did');
     assert.doesNotThrow(() => process.kill(pid, 0), 'the descendant no longer holds the pipes');
   } finally {
@@ -196,19 +198,35 @@ test('the exit code of agy is the entry\'s, though Coda\'s input closes while th
   assert.equal(await c.exited, 7);
 });
 
+test('agy ending by itself while Coda\'s input is open stops a collection that holds its session, cleans it, and ends with agy\'s code', async t => {
+  const { state, entry, cleans, order } = machine(t);
+  const c = entry({ FAKE_AGY_HOLD_CONFIG: '1' });
+  await c.init();
+  // The collection has its session and waits for an answer that never comes; the probe is not answered.
+  c.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 'probe', method: 'session/new', params: { cwd: '/work', mcpServers: [], ...PROBE } })}\n`);
+  await logged(state, /"event":"collect.session"/);
+  c.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 'x', method: 'fake/exit', params: { code: 7 } })}\n`);
+  let timer;
+  const code = await Promise.race([c.exited, new Promise(resolve => { timer = setTimeout(() => resolve('hung'), 8000); })]);
+  clearTimeout(timer);
+  assert.equal(code, 7, 'the entry ends in bounded time, with the code of agy');
+  assert.deepEqual(cleans(), [`clean --yes -- ${S1}`]);
+  assert.ok(order().includes('delete-done'), 'it did not end before the clean did');
+});
+
 test('a collection that fails midway cleans its conversation too, and a clean that fails is only logged', async t => {
   const { probe, cleans } = machine(t);
   const failed = await probe('/work', { FAKE_AGY_FAIL_MODEL: 'xh' });
   assert.match(failed.m.error.message, /invalid model xh/);
   await failed.c.said(/collect\.cleaned/);
-  assert.deepEqual(cleans(), ['clean --yes -- s1']);
+  assert.deepEqual(cleans(), [`clean --yes -- ${S1}`]);
   const second = machine(t);
   const ok = await second.probe('/work', { FAKE_AGY_CLEAN_FAIL: '1' });
   assert.ok(ok.m.result.sessionId.startsWith('coda-probe:'), JSON.stringify(ok.m.error));
   assert.ok(existsSync(second.catalogFile), 'the catalog is kept');
   await ok.c.said(/collect\.clean_failed/);
-  await logged(second.state, /"event":"collect.clean_failed","sessionId":"s1","reason":"Error: storage is locked"/);
-  assert.deepEqual(second.cleans(), ['clean --yes -- s1']);
+  await logged(second.state, new RegExp(`"event":"collect.clean_failed","sessionId":"${S1}","reason":"Error: storage is locked"`));
+  assert.deepEqual(second.cleans(), [`clean --yes -- ${S1}`]);
 });
 
 test('probes arriving together at a cold catalog collect it once', async t => {
@@ -255,7 +273,7 @@ test('a collection that fails answers the probe with an error, sends it to no na
   assert.equal(readFileSync(catalogFile, 'utf8'), kept);
   assert.deepEqual(natives(), [catalogCwd, catalogCwd, catalogCwd]);
   assert.ok(JSON.parse(readFileSync(join(state, 'catalog-v1.failure.json'), 'utf8')).reason.includes('invalid model none'));
-  assert.match(readFileSync(join(state, 'catalog-v1.log'), 'utf8'), /"event":"collect.session","sessionId":"s1"/, 'the collection\'s session is logged');
+  assert.match(readFileSync(join(state, 'catalog-v1.log'), 'utf8'), new RegExp(`"event":"collect.session","sessionId":"${S1}"`), 'the collection\'s session is logged');
 });
 
 test('signed out is -32000 and is not held back by a cool-down', async t => {
@@ -347,7 +365,7 @@ test('two probe sessions do not reach each other, nor real sessions of the same 
   assert.equal(option(own, 'thought_level').currentValue, 'low');
   // A real session and a probe asked for at once: each answer goes to its own request.
   const [real, virtual] = await Promise.all([c.request('session/new', { cwd: '/real', mcpServers: [] }, 7), c.request('session/new', { cwd: '/real', mcpServers: [], ...PROBE }, '7')]);
-  assert.equal(real.result.sessionId, 's1');
+  assert.equal(real.result.sessionId, S1);
   assert.ok(virtual.result.sessionId.startsWith('coda-probe:'));
   assert.deepEqual(natives().slice(1), ['/real']);
 });
@@ -559,4 +577,28 @@ test('options agy answers that do not hold together fail the collection and leav
   await assert.rejects(catalog.get(), /切到模型 xh 后 agy 给的配置不对：配置项 thought_level 的当前值 ultra 不在它的选项里/);
   assert.equal(readFileSync(join(state, 'catalog-v1.json'), 'utf8'), kept);
   assert.match(readFileSync(join(state, 'catalog-v1.failure.json'), 'utf8'), /ultra/);
+});
+
+test('a collection stopped right after its session exists, with its log line blocked for good, still has its conversation cleaned by abort and drain', async t => {
+  const { state, home, cleans, order } = machine(t);
+  // The clean runs with the test's own environment (deleteSession starts it itself).
+  const saved = { log: process.env.FAKE_AGY_CLEAN_LOG, order: process.env.FAKE_AGY_ORDER };
+  process.env.FAKE_AGY_CLEAN_LOG = join(home, 'clean.log'); process.env.FAKE_AGY_ORDER = join(home, 'order.log');
+  t.after(() => { for (const [key, value] of [['FAKE_AGY_CLEAN_LOG', saved.log], ['FAKE_AGY_ORDER', saved.order]]) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } });
+  // The collection has its session and is held at the log line that says so, which stays blocked until the end of the test.
+  let open, reached;
+  const gate = new Promise(resolve => { open = resolve; }), held = new Promise(resolve => { reached = resolve; });
+  const fs = { ...fsPromises, appendFile: async (path, data, ...rest) => { if (`${data}`.includes('collect.session')) { reached(); await gate; } return fsPromises.appendFile(path, data, ...rest); } };
+  const catalog = createCatalog({ state, home, binary: join(home, '.local/bin/agy'), version: async () => '1.5.9', models: async () => [['m', 'M']], fs });
+  const collected = assert.rejects(catalog.get(), /不再读取模型目录/);
+  await held;
+  catalog.abort();
+  let timer;
+  const bounded = await Promise.race([catalog.drain().then(() => 'drained'), new Promise(resolve => { timer = setTimeout(() => resolve('hung'), 5000); })]);
+  clearTimeout(timer);
+  assert.equal(bounded, 'drained', 'drain ends in bounded time though the collection is still held');
+  assert.deepEqual(cleans(), [`clean --yes -- ${S1}`]);
+  assert.ok(order().includes('delete-done'), 'drain ended after the clean did');
+  open();
+  await collected;
 });
