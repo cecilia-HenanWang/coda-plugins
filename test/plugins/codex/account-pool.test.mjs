@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { accountHost, hostingMode, isHostMode, isRemoteMode, multipleAccounts, usesAccountBridge, usesManagedStore } from '../../../plugins/codex/lib/config.mjs';
 import { QuotaExhaustedError, RateLimitError, SignInAgain, TransientError, faultFromJSON, faultOf, needsSignIn } from '../../../plugins/codex/lib/errors.mjs';
-import { AccountPool } from '../../../plugins/codex/lib/pool.mjs';
+import { AccountPool, MAX_RETRY_AFTER_MS } from '../../../plugins/codex/lib/pool.mjs';
 import { identity, leaseTokens, list, readAuth, saveLogin, tokenGeneration, tokens } from '../../../plugins/codex/scripts/manager.mjs';
 import { managedResource } from '../../../plugins/codex/scripts/quota.mjs';
 
@@ -291,6 +291,12 @@ test('a cooldown is recorded without secrets, runs to its end and is then forgot
   assert.deepEqual(pool.statusSnapshot().accounts.map(a => a.accountId).sort(), ['c', 'd']);
   clock += 3_600_000; assert.deepEqual(pool.statusSnapshot(), { accounts: [] });
   assert.throws(() => pool.reportFault({ accountId: 'a', kind: 'bogus' }));
+  // A wait out of range (more than 30 days, or past what a time can say) is refused whole: nothing is kept, and nothing after is harmed.
+  const fresh = new AccountPool({ now: () => clock });
+  for (const retryAfterMs of [Number.MAX_SAFE_INTEGER, MAX_RETRY_AFTER_MS + 1, 1e300]) assert.throws(() => fresh.reportFault({ accountId: 'x', kind: 'rate_limited', retryAfterMs }), /超出范围/);
+  assert.throws(() => fresh.reportFault({ accountId: 'x', kind: 'quota_exhausted', retryAfterMs: Number.MAX_SAFE_INTEGER }), /超出范围/);
+  assert.deepEqual(fresh.statusSnapshot(), { accounts: [] }); assert.equal(fresh.getCooldown('x'), null);
+  assert.equal(fresh.reportFault({ accountId: 'x', kind: 'rate_limited', retryAfterMs: MAX_RETRY_AFTER_MS }).remainingMs, MAX_RETRY_AFTER_MS);
 });
 
 test('what the pool says of a failure is said by its kind, and no secret passes through it', async () => {

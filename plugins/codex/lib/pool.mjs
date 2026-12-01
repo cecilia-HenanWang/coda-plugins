@@ -5,6 +5,8 @@
 import { SignInAgain, TransientError, faultOf } from './errors.mjs';
 
 const KINDS = ['rate_limited', 'quota_exhausted'];
+// The longest a service may ask to wait (30 days); a cooldown past what a time can say is no cooldown.
+export const MAX_RETRY_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
 // A model's name is kept only when it is plain (and not shaped like a token); no free text of a caller or of the service is kept.
 const MODEL = /^[\w.:/-]{1,64}$/;
 const plainModel = model => typeof model === 'string' && MODEL.test(model) && model.split('.').length < 3;
@@ -95,6 +97,7 @@ export class AccountPool {
     const now = this.#now(), reset = resetAt === undefined ? NaN : new Date(resetAt).getTime();
     const wait = kind === 'rate_limited' ? (Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? retryAfterMs : this.#rateMs)
       : Number.isFinite(reset) && reset > now ? reset - now : this.#exhaustedMs;
+    if ((retryAfterMs !== undefined && !(retryAfterMs <= MAX_RETRY_AFTER_MS)) || !Number.isFinite(new Date(now + wait).getTime())) throw new Error('冷却的时间超出范围');
     const until = now + wait, known = this.#cooldowns.get(accountId);
     if (known && known.until > until) return this.getCooldown(accountId);
     this.#cooldowns.set(accountId, { kind, until, ...(plainModel(model) ? { model } : {}) });

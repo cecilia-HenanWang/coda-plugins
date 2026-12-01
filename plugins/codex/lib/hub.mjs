@@ -1,0 +1,121 @@
+// The hosting centre (`codex.accountHosting` = host): this machine keeps the managed accounts and gives the rest of the space, and
+// its own sessions, short-lived tokens of the chosen one. One record of `codex/account-pool@1` says only whether the centre is
+// ready; the tokens leave through the stream `tokens` alone, one request and one answer, never through a call, a query or a record.
+// The pool (lib/pool.mjs) serves every asker: a renewal asked for on a rejected generation is made once, and a cooldown reported
+// from one machine holds for all. What reads (`chosen`, `list`, `leaseTokens`, `withManagedAccount`) is handed in for the tests.
+import * as manager from '../scripts/manager.mjs';
+import { AccountPool } from './pool.mjs';
+import { Fault } from './errors.mjs';
+import { KEY, KIND, MAX_BODY, NoAccount, PLUGIN, asFault, said, statusOf } from './wire.mjs';
+
+const HEADERS = { 'content-type': 'application/json', 'cache-control': 'no-store' };
+const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: HEADERS });
+const refuse = (status, code, message) => reply(status, { error: { code, message } });
+
+export class CodexHub {
+  constructor(coda, { at, chosen = manager.chosen, list = manager.list, peekAccounts = manager.peekAccounts, selection = manager.selection, leaseTokens = manager.leaseTokens,
+    withManagedAccount = manager.withManagedAccount, ...poolOptions } = {}) {
+    this.coda = coda;
+    this.at = at ?? manager.paths({ ...process.env, CODA_PLUGIN_STATE: coda.plugin.state });
+    this.chosen = chosen; this.list = list; this.peekAccounts = peekAccounts; this.selection = selection;
+    this.pool = new AccountPool({ at: this.at, leaseTokens,
+      readQuota: (account, here) => withManagedAccount(account, server => server.request('account/rateLimits/read'), here), ...poolOptions });
+    this.served = []; this.published = null; this.recorded = false; this.running = false;
+  }
+  async start() {
+    const { coda } = this;
+    // From here a record of ours may be there (an earlier run's, or the one about to be written), until it is deleted.
+    this.running = true; this.recorded = true;
+    this.served.push(await coda.stream(KIND, 'tokens', (request, ctx) => this.tokens(request, ctx)));
+    this.served.push(coda.handle(KIND, 'status', (input, ctx) => { this.admit(ctx?.caller); return this.status(); }));
+    this.served.push(coda.handle(KIND, 'report-fault', (input, ctx) => { this.admit(ctx?.caller); return this.reportFault(input); }));
+    await this.syncStatus();
+  }
+  // Only this plugin's own other half asks: not a permission, but nothing else is answered.
+  admit(caller) {
+    if (caller?.plugin !== PLUGIN) throw this.coda.error('forbidden', '托管中心只收 Codex 插件自己的来访', { effects: 'none' });
+  }
+  async selected() {
+    try { return await this.chosen(this.at); } catch (error) { throw error instanceof Fault ? error : new NoAccount(); }
+  }
+  // Only what Codex takes leaves, whatever the manager's lease held.
+  async lease(account, options) {
+    const { tokens, generation, expiresAt } = await this.pool.lease(account, options);
+    return { tokens: manager.rpcTokens(tokens), generation, expiresAt };
+  }
+  quota(account, options) { return this.pool.quota(account, options); }
+  async invalidateQuota(account) { this.pool.invalidateQuota(account); await this.syncStatus(); }
+  async forget(account) { this.pool.forget(account); await this.syncStatus(); }
+  // What the pool refuses (an account or a kind not named, a time out of range) is said as it says it.
+  reportFault(info) {
+    try { return this.pool.reportFault(info); } catch (error) { throw said(error.message, 'invalid_input'); }
+  }
+  // What the record says: whether the accounts can be read, how many there are, whether one is chosen. No email, no name, no token.
+  // Reading them may import this machine's own Codex login (the manager's `list`): only starting and a told change do that.
+  async summary() {
+    const accounts = await this.list(this.at).catch(() => null), selected = await this.chosen(this.at).catch(() => null);
+    return { ready: accounts !== null, accountCount: accounts?.length ?? 0, hasSelection: selected !== null };
+  }
+  // Writes the record when what it says changed.
+  async #publish(status) {
+    const text = JSON.stringify(status);
+    if (!this.running || text === this.published) return;
+    await this.coda.replace(KIND, [{ key: KEY, spec: {}, status }]);
+    this.published = text;
+  }
+  async syncStatus() {
+    const status = await this.summary();
+    await this.#publish(status);
+    return status;
+  }
+  // A query only reads: what is already stored here (nothing is imported or written, the record is left as it is) and the pool's
+  // memory. Of the chosen account only its ID is said, never the name, which may be an email.
+  status() {
+    const read = work => { try { return work(); } catch { return null; } };
+    const accounts = read(() => this.peekAccounts(this.at)), id = read(() => this.selection(this.at));
+    const selected = accounts?.some(account => account.identity === id) ? { id } : null;
+    return { ready: accounts !== null, accountCount: accounts?.length ?? 0, hasSelection: selected !== null, selected, pool: this.pool.statusSnapshot() };
+  }
+  // The whole body, up to the limit: null when it is longer (what is read of it is let go).
+  async #body(request) {
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of request.body ?? []) {
+      size += chunk.length;
+      if (size > MAX_BODY) return null;
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  }
+  // One request, one answer. The body is read whole before anything is said (a stream is one way at a time).
+  async tokens(request, { caller }) {
+    this.admit(caller);
+    const text = await this.#body(request);
+    if (text === null) return refuse(413, 'too_large', `请求超过 ${MAX_BODY} 字节`);
+    let input;
+    try { input = JSON.parse(text); } catch { return refuse(400, 'invalid_input', '请求不是 JSON'); }
+    try {
+      if (input?.op === 'selected') return reply(200, { selected: await this.selected() });
+      const { account, refresh, rejectedGeneration } = input ?? {};
+      if (input?.op !== 'tokens' || typeof account !== 'string' || !account || account.length > 256
+        || (rejectedGeneration !== undefined && (typeof rejectedGeneration !== 'string' || rejectedGeneration.length > 64))) return refuse(400, 'invalid_input', '请求的 op 或参数不对');
+      return reply(200, await this.lease(account, { refresh: Boolean(refresh), rejectedGeneration }));
+    } catch (error) {
+      const fault = asFault(error);
+      return reply(statusOf(fault), { error: fault.toJSON() });
+    }
+  }
+  // Each step is its own: the stream and the handlers are withdrawn first, then the record, and what could not be withdrawn is kept
+  // for the next try (a failure is thrown after the rest was done).
+  async stop() {
+    this.running = false;
+    const errors = [];
+    for (const served of [...this.served]) {
+      try { await served.dispose(); this.served.splice(this.served.indexOf(served), 1); } catch (error) { errors.push(error); }
+    }
+    if (this.recorded) {
+      try { await this.coda.delete({ kind: KIND, key: KEY }); this.recorded = false; this.published = null; } catch (error) { errors.push(error); }
+    }
+    if (errors.length) throw errors[0];
+  }
+}

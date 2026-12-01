@@ -65,6 +65,8 @@ function stored(at) {
     return value.accounts;
   } catch (error) { if (error.code === 'ENOENT') return null; throw new Error('读不了插件保存的账号列表'); }
 }
+// The accounts already stored here, read as they are: no import of this machine's own Codex login and nothing written (none yet: none).
+export const peekAccounts = at => stored(at) ?? [];
 // Import the existing Codex login once, as an ordinary managed account. A store, even an empty one, records that this
 // has happened: removing the imported account must not make it reappear on the next reading.
 export async function list(at = paths(), { recoverImport = false } = {}) {

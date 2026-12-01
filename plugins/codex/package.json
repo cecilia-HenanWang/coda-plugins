@@ -4,8 +4,13 @@
   "displayName": "Codex",
   "description": "用 OpenAI Codex 跑会话",
   "version": "2.5.0",
+  "type": "module",
+  "main": "main.mjs",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "engines": {
-    "coda": 21
+    "coda": 28
   },
   "categories": [
     "Agent"
@@ -70,10 +75,214 @@
           "order": 2,
           "default": false,
           "description": "在 Coda 里管理多个 Codex 账号：资源页的「Codex」改为每个账号一行（首次打开时导入这台机器已有的 Codex 登录），可添加、切换、移除账号和使用完全重置；会话在开始和两轮之间换到所选的账号，令牌由插件续期。关着时用这台机器上 Codex 自己的登录。"
+        },
+        "codex.accountHosting": {
+          "type": "string",
+          "enum": [
+            "local",
+            "host",
+            "remote"
+          ],
+          "default": "local",
+          "title": "账号托管",
+          "order": 3,
+          "description": "Codex 账号放在哪里：local（本机，默认）：各机器用自己的 Codex 登录，开了「多账号」时用本机管理的账号；host（空间托管中心）：这台机器集中保管账号并给空间里别的机器发短期令牌，别的机器设成 remote 就能用这里的账号；remote（使用空间托管）：会话的令牌都向空间里的托管机领取，托管机离线时直接报错，不会退回本机登录。"
+        },
+        "codex.accountHost": {
+          "type": "string",
+          "default": "",
+          "title": "指定托管机",
+          "order": 4,
+          "description": "只在「账号托管」为 remote 时生效：留空时自动使用空间里唯一的托管机；空间里有多台托管机时，填要用的那台的机器 ID 或机器名。"
         }
       }
     },
+    "protocols": [
+      {
+        "name": "codex/account-pool@1",
+        "title": "Codex 账号托管中心",
+        "description": "空间里集中保管 Codex 账号的一台机器，每台一条：别的机器上的 Codex 插件经它领取所选账号的短期访问令牌、上报限流与额度故障。记录与操作都不含令牌、邮箱或登录凭据；令牌只经一次性请求的流 tokens 送出。",
+        "spec": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "status": {
+          "type": "object",
+          "properties": {
+            "ready": {
+              "type": "boolean"
+            },
+            "accountCount": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "hasSelection": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        "operations": {
+          "status": {
+            "safe": true,
+            "description": "托管中心的池状态：账号数、所选账号的 ID（不含名字与邮箱）、各账号的登录与冷却摘要。只读：不导入本机的 Codex 登录，不写记录，不含令牌。",
+            "input": {
+              "type": "object",
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "ready": {
+                  "type": "boolean"
+                },
+                "accountCount": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "hasSelection": {
+                  "type": "boolean"
+                },
+                "selected": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ],
+                  "additionalProperties": false
+                },
+                "pool": {
+                  "type": "object",
+                  "properties": {
+                    "accounts": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
+                  },
+                  "required": [
+                    "accounts"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "ready",
+                "accountCount",
+                "hasSelection",
+                "selected",
+                "pool"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "report-fault": {
+            "description": "上报某个账号被限流或额度用完，托管中心据此让它冷却一段时间；只收故障的种类与时间，不收自由文本。结果是生效的冷却，没有（已过期）为 null。",
+            "input": {
+              "type": "object",
+              "properties": {
+                "accountId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "kind": {
+                  "enum": [
+                    "rate_limited",
+                    "quota_exhausted"
+                  ]
+                },
+                "retryAfterMs": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2592000000
+                },
+                "resetAt": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "model": {
+                  "type": "string",
+                  "maxLength": 64
+                }
+              },
+              "required": [
+                "accountId",
+                "kind"
+              ],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "rate_limited",
+                    "quota_exhausted"
+                  ]
+                },
+                "until": {
+                  "type": "string"
+                },
+                "remainingMs": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "model": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "until",
+                "remainingMs"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "streams": {
+          "tokens": {
+            "description": "一次性请求：请求体是至多 16 KiB 的 JSON，{ op: \"selected\" } 回答 { selected: { id, name } }；{ op: \"tokens\", account, refresh?, rejectedGeneration? } 回答 { tokens: { accessToken, chatgptAccountId, chatgptPlanType? }, generation, expiresAt }。回答带 Cache-Control: no-store；失败是 { error: { code, message, retryAfterMs?, resetAt? } }，文案固定，不转述上游的话。",
+            "shape": "write",
+            "input": {
+              "type": "object",
+              "properties": {},
+              "additionalProperties": false
+            }
+          }
+        },
+        "permissions": {
+          "pool": {
+            "title": "向空间里的 Codex 托管机领取账号的短期令牌，上报账号故障",
+            "operations": [
+              "status",
+              "report-fault"
+            ],
+            "streams": [
+              "tokens"
+            ]
+          }
+        }
+      }
+    ],
     "protocolImplementations": [
+      "codex/account-pool@1",
       {
         "kind": "coda/resource@1",
         "commands": {
@@ -99,6 +308,7 @@
     "access": "public"
   },
   "files": [
+    "main.mjs",
     "lib",
     "agent",
     "scripts",
