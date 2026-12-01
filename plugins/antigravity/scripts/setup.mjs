@@ -2,7 +2,7 @@
 // The plugin's setup (`contributes.setup`), which Coda runs on each machine when the user installs or updates the plugin, and the
 // `install` operation of `coda/resource@1` (「安装」 on the resource page): it ends well once the machine can run the agent.
 // Without an Antigravity CLI, Google's installer puts the latest in ~/.local/bin, where the agent looks first; one older than MINIMUM (the CLI the `agy acp` entry was checked against: the
-// subcommand is there from 1.5.0, Auto mode and keeping the mode from 1.5.4, context usage from 1.5.8) is brought up with its
+// subcommand is there from 1.5.0, Auto mode and keeping the mode from 1.5.4, context usage from 1.5.8, `agy conversations clean` for session/delete from 1.5.20) is brought up with its
 // own `agy update`; a newer one is kept. The installer does nothing where ~/.local/bin/agy exists, so a CLI that does not run
 // is never replaced: it is reported. Why the machine is not ready is said in one line on standard error; the result, when it is, is `{}`.
 import { spawnSync } from 'node:child_process';
@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { agyBinary, asked, older, versionOf } from './agy.mjs';
 
-export const MINIMUM = '1.5.9';
+export const MINIMUM = '1.5.20';
 
 // What the machine needs, given the CLI found (`binary`, null for none) and how its `--version` runs (`run`):
 // `install`, `upgrade`, `broken` (found, but does not run) or `none`, and why.

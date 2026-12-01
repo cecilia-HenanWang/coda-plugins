@@ -1,6 +1,6 @@
 // The Antigravity entry on a fake `agy acp`, as Coda starts it: Coda is given no additional directories to pass.
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -15,23 +15,63 @@ function start(t) {
   const messages = [];
   const home = mkdtempSync(join(tmpdir(), 'antigravity-entry-'));
   mkdirSync(join(home, '.local/bin'), { recursive: true });
-  writeFileSync(join(home, '.local/bin/agy'), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fileURLToPath(new URL('./fixture.mjs', import.meta.url)))}\n`, { mode: 0o755 });
+  writeFileSync(join(home, '.local/bin/agy'), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fileURLToPath(new URL('./fixture.mjs', import.meta.url)))} "$@"\n`, { mode: 0o755 });
   const p = new AgentProcess({ onMessage: message => messages.push(message), command: manifest('antigravity').contributes.agents[0].command, cwd: home,
-    env: { ...process.env, HOME: home, CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('antigravity') } });
+    env: { ...process.env, HOME: home, CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('antigravity'),
+      FAKE_AGY_CLEAN_LOG: join(home, 'clean.log'), FAKE_AGY_ORDER: join(home, 'order.log') } });
   t.after(async () => { await p.terminate(1500); p.kill(); rmSync(home, { recursive: true, force: true }); });
-  return { p, messages, request: async (method, params) => (await p.request(method, params, { timeout: 5000 })).result };
+  return { home, p, messages, request: async (method, params) => (await p.request(method, params, { timeout: 5000 })).result };
 }
 
 test('the entry takes additionalDirectories out of the capabilities agy declares and out of session requests', async t => {
   const { request } = start(t);
   const { agentCapabilities } = await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
-  assert.deepEqual(agentCapabilities, { loadSession: true, sessionCapabilities: { list: {} }, session_capabilities: { list: {} }, _meta: { coda: { probe: {}, waits: {} } } });
+  assert.deepEqual(agentCapabilities, { loadSession: true, sessionCapabilities: { list: {}, delete: {} }, session_capabilities: { list: {}, delete: {} }, _meta: { coda: { probe: {}, waits: {} } } });
   const params = { cwd: '/work', mcpServers: [], additionalDirectories: ['/b-extra', '/c-extra'] };
   const { additionalDirectories, ...rest } = params;
   assert.deepEqual((await request('session/new', params)).received, rest);
   assert.deepEqual((await request('session/load', { ...params, sessionId: 's' })).received, { ...rest, sessionId: 's' });
   assert.deepEqual((await request('session/resume', { ...params, sessionId: 's' })).received, { ...rest, sessionId: 's' });
   assert.deepEqual((await request('session/prompt', { sessionId: 's', additionalDirectories })).received, { sessionId: 's', additionalDirectories }, 'other requests are not touched');
+});
+
+test('the entry declares session/delete and answers it with `agy conversations clean`, never passing it to agy', async t => {
+  const { home, p, request } = start(t);
+  const lines = file => { try { return readFileSync(join(home, file), 'utf8').trim().split('\n'); } catch { return []; } };
+  await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+  const { sessionId } = await request('session/new', { cwd: '/work', mcpServers: [] });
+  assert.deepEqual(await request('session/delete', { sessionId }), {});
+  assert.deepEqual(lines('clean.log'), [`clean --yes -- ${sessionId}`]);
+  for (const [id, code, message] of [['gone', -32002, 'Error: conversation "gone" not found'], ['odd', -32603, '没有确认删除：something else'],
+    ['mute', -32603, '没有确认删除：没有输出'], ['broken', -32603, 'Error: storage is locked'], ['quiet', -32603, '退出码 3'], ['killed', -32603, '被信号 SIGKILL 结束']]) {
+    const r = await p.request('session/delete', { sessionId: id }, { timeout: 5000 });
+    assert.equal(r.result, undefined, id);
+    assert.equal(r.error.code, code, id);
+    assert.ok(r.error.message.endsWith(message), r.error.message);
+  }
+  for (const params of [{}, { sessionId: '' }, { sessionId: 7 }, { sessionId: 'a\0b' }]) assert.equal((await p.request('session/delete', params, { timeout: 5000 })).error.code, -32602);
+  p.notify('session/delete', { sessionId: 'note' });
+  assert.deepEqual(await request('session/set_mode', { sessionId, modeId: 'plan' }), { received: { sessionId, modeId: 'plan' } });
+  assert.equal(lines('clean.log').length, 7, 'neither the invalid requests nor the notification start the command');
+  assert.ok(!lines('clean.log').some(line => line.includes('note')));
+});
+
+test('a close that comes while a delete still runs waits for it, and reaches agy after the conversation is gone', async t => {
+  const { home, p } = start(t);
+  await p.request('initialize', { protocolVersion: 1, clientCapabilities: {} }, { timeout: 5000 });
+  const [deleted, closed] = await Promise.all([p.request('session/delete', { sessionId: 'slow' }, { timeout: 5000 }),
+    p.request('session/close', { sessionId: 'slow' }, { timeout: 5000 })]);
+  assert.deepEqual([deleted.result, closed.result], [{}, {}]);
+  assert.deepEqual(readFileSync(join(home, 'order.log'), 'utf8').trim().split('\n'), ['clean', 'delete-done', 'close']);
+});
+
+test('a close waits for every delete of the session, however they end', async t => {
+  const { home, p } = start(t);
+  await p.request('initialize', { protocolVersion: 1, clientCapabilities: {} }, { timeout: 5000 });
+  const replies = await Promise.all([p.request('session/delete', { sessionId: 'twice' }, { timeout: 5000 }),
+    p.request('session/delete', { sessionId: 'twice' }, { timeout: 5000 }), p.request('session/close', { sessionId: 'twice' }, { timeout: 5000 })]);
+  assert.deepEqual(replies.map(r => r.result), [{}, {}, {}]);
+  assert.deepEqual(readFileSync(join(home, 'order.log'), 'utf8').trim().split('\n'), ['clean', 'clean', 'delete-done', 'delete-done', 'close']);
 });
 
 const allow = { optionId: 'yes', kind: 'allow_once', name: 'allow' };

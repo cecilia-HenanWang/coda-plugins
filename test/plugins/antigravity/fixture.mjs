@@ -10,8 +10,9 @@
 // which is not one of the model's. A `session/prompt` is answered `end_turn` (or its params' `stopReason`), after it has appended the steps of
 // FAKE_AGY_TURN ({file, steps, files, updates}) to the transcript file, and written the JSON of `files` (path -> value). `agy models` lists each model and level as agy does (`<id>-<level>\t<name>`, its progress
 // line on the standard error), a line `models` in FAKE_AGY_LOG_MODELS each time; FAKE_AGY_MODELS_FAIL has it fail.
-import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
 if (process.argv[2] === '--version') { console.log(process.env.FAKE_AGY_VERSION ?? '1.5.9'); process.exit(0); }
@@ -24,10 +25,39 @@ if (process.argv[2] === 'models') {
   for (const [model, levels] of Object.entries(LEVELS).reverse()) for (const level of levels ?? [null]) process.stdout.write(level ? `${model}-${level}\t模型 ${model} (${level})\n` : `${model}\t模型 ${model}\n`);
   process.exit(0);
 }
+// `agy conversations clean --yes -- <id>` as agy 1.5.20 answers it, by the id: `gone` is not found, `odd` and `mute` exit 0 without the
+// confirmation line, `broken` fails with a message, `quiet` exits 3 silent, `killed` ends by SIGKILL, `slow` takes 300 ms; any other is
+// deleted; `noisy` is not found after a line of diagnostics before it; `twice` takes 600 ms the first time it is asked and 100 the
+// next (so two asked together end in reverse order). FAKE_AGY_CLEAN_GATE (a path) holds the others until a file is there (10 s at most, then they fail); FAKE_AGY_CLEAN_FAIL fails every one. Each run is a line of its arguments in FAKE_AGY_CLEAN_LOG, and `clean` (`delete-done`
+// when it ends) in FAKE_AGY_ORDER.
+const note = line => { if (process.env.FAKE_AGY_ORDER) appendFileSync(process.env.FAKE_AGY_ORDER, `${line}\n`); };
+if (process.argv[2] === 'conversations') {
+  const args = process.argv.slice(3), id = args.at(-1);
+  if (process.env.FAKE_AGY_CLEAN_LOG) appendFileSync(process.env.FAKE_AGY_CLEAN_LOG, `${args.join(' ')}\n`);
+  note('clean');
+  const fail = (text, code = 1) => { process.stderr.write(`${text}\n`); process.exit(code); };
+  const done = () => { note('delete-done'); console.log('Deleted 1 conversation(s), reclaimed 416.0 KB.'); process.exit(0); };
+  if (process.env.FAKE_AGY_CLEAN_FAIL) fail('Error: storage is locked');
+  if (args.slice(0, 3).join(' ') !== 'clean --yes --') fail('Error: unexpected arguments');
+  if (id === 'noisy') fail(`warning: index is rebuilding\nError: conversation "${id}" not found`);
+  if (id === 'gone') fail(`Error: conversation "${id}" not found`);
+  if (id === 'odd') { console.log('something else'); process.exit(0); }
+  if (id === 'mute') process.exit(0);
+  if (id === 'broken') fail('Error: storage is locked');
+  if (id === 'quiet') process.exit(3);
+  if (id === 'killed') process.kill(process.pid, 'SIGKILL');
+  else if (id === 'slow') setTimeout(done, 300);
+  else if (id === 'twice') setTimeout(done, readFileSync(process.env.FAKE_AGY_CLEAN_LOG, 'utf8').split('\n').filter(line => line.endsWith(' twice')).length === 1 ? 600 : 100);
+  else if (process.env.FAKE_AGY_CLEAN_GATE) {
+    let waited = 0;
+    const gate = setInterval(() => { if (existsSync(process.env.FAKE_AGY_CLEAN_GATE)) { clearInterval(gate); done(); } else if ((waited += 20) > 10_000) fail('Error: gate never opened'); }, 20);
+  } else done();
+} else {
 const modes = new Map();
 const models = new Map();
 const asking = new Map();
 const refusing = new Set();
+if (process.env.FAKE_AGY_EXIT_DELAY) process.on('SIGTERM', () => {});
 const send = message => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
 const announce = (sessionId, modeId) => { modes.set(sessionId, modeId); send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'current_mode_update', currentModeId: modeId } } }); };
 const configOptions = sessionId => {
@@ -70,10 +100,18 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (process.env.FAKE_AGY_TURN) { const { file, steps = [], files = {}, updates = [] } = JSON.parse(process.env.FAKE_AGY_TURN); for (const update of updates) send({ method: 'session/update', params: { sessionId, update } }); for (const step of steps) appendFileSync(file, `${JSON.stringify(step)}\n`); for (const [path, value] of Object.entries(files)) { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, JSON.stringify(value)); } }
     send({ id: m.id, result: { received: m.params, stopReason: m.params.stopReason ?? 'end_turn' } });
   }
+  else if (m.method === 'session/close') { note('close'); send({ id: m.id, result: {} }); }
   else if (m.method === 'fake/refuse') { refusing.add(sessionId); send({ id: m.id, result: {} }); }
   else if (m.method === 'fake/updates') { for (const update of m.params.updates) send({ method: 'session/update', params: { sessionId, update } }); send({ id: m.id, result: {} }); }
   else if (m.method === 'fake/exit') process.exit(m.params.code ?? 0);
   else if (m.method === 'fake/mode') { announce(sessionId, m.params.modeId); send({ id: m.id, result: {} }); }
   else if (m.method === 'fake/permission') { asking.set(`perm-${m.id}`, m.id); send({ id: `perm-${m.id}`, method: 'session/request_permission', params: { sessionId, toolCall: { toolCallId: 't' }, options: m.params.options } }); }
   else send({ id: m.id, result: { received: m.params } });
-}).on('close', () => process.exit(0));
+}).on('close', () => {
+  // FAKE_AGY_EXIT_DELAY: it takes that long to end once its input is closed, and does not give way to SIGTERM.
+  const delay = Number(process.env.FAKE_AGY_EXIT_DELAY ?? 0);
+  // FAKE_AGY_ORPHAN: the collection's agy (it runs in the catalog's directory) leaves a descendant holding its pipes for 4 seconds (as it ends, so with FAKE_AGY_EXIT_DELAY, which keeps it from SIGTERM).
+  if (process.env.FAKE_AGY_ORPHAN && process.cwd().endsWith('catalog-cwd')) spawn('sleep', ['4'], { stdio: ['ignore', 'inherit', 'inherit'], detached: true }).unref();
+  setTimeout(() => { note('acp-exit'); process.exit(0); }, delay);
+});
+}

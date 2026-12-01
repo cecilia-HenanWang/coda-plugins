@@ -16,7 +16,9 @@
 //    would keep it as the reply's text, while the turn goes on. The entry writes it to its own stderr instead (retry.mjs).
 // 6. A command agy moves into the background, and a sub-agent it starts, is told to Coda as a `_coda/wait`, from agy's own files of the
 //    session, read only, for a Coda that declares `_meta.coda.waits` (background.mjs, subagents.mjs).
-// 7. A prompt agy answers `end_turn` while the last step of the turn in its transcript is an upstream error is answered with that error
+// 7. agy's ACP has no session/delete (-32601, 1.5.20): the entry declares it and answers it with `agy conversations clean`
+//    (delete.mjs), never sending it to agy; a probe session (`coda-probe:`) only forgets it, with no command run.
+// 8. A prompt agy answers `end_turn` while the last step of the turn in its transcript is an upstream error is answered with that error
 //    instead (failure.mjs), unless the turn already said something on ACP (a reply text, a tool that succeeded) or the transcript could
 //    not be read. Nothing else of the relay changes.
 import { spawn } from 'node:child_process';
@@ -27,6 +29,7 @@ import { describeExit, endedError } from './exit.mjs';
 import { retryNotice } from './retry.mjs';
 import { Background } from './background.mjs';
 import { failedError } from './failure.mjs';
+import { deleteSession } from './delete.mjs';
 
 const binary = agyBinary() ?? 'agy';
 const agy = spawn(binary, ['acp'], { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -38,6 +41,9 @@ const initializing = new Set();
 const sessionRequests = new Set();
 const configRequests = new Map(); // request id -> { sessionId, was }: a set_config_option, whose answer lists the options; `was` for a mode switch, undone if agy refuses it
 const full = new Set(); // sessions in `full`
+// The deletes under way, by session (a set of them, as one may be asked twice): a `session/close` that comes while
+// `conversations clean` still runs waits for all of them.
+const deleting = new Map();
 const FULL_NAME = '全部放行';
 const FULL_DESCRIPTION = 'Approve everything without asking.';
 const catalog = createCatalog({ state: process.env.CODA_PLUGIN_STATE, binary });
@@ -95,6 +101,29 @@ relay(process.stdin, agy.stdin, message => {
     if ('id' in message) answer(id, probes.handle(method, params));
     return false;
   }
+  if (method === 'session/delete') {
+    if (!('id' in message)) return false;
+    if (typeof params?.sessionId !== 'string' || !params.sessionId || params.sessionId.includes('\0')) { answer(id, { error: { code: -32602, message: '缺少 sessionId 或其含 NUL' } }); return false; }
+    const sessionId = params.sessionId;
+    const runs = deleting.get(sessionId) ?? new Set();
+    deleting.set(sessionId, runs);
+    const run = deleteSession(binary, sessionId).then(error => {
+      runs.delete(run);
+      if (!runs.size && deleting.get(sessionId) === runs) deleting.delete(sessionId);
+      if (!error) full.delete(sessionId);
+      answer(id, error ? { error } : { result: {} });
+    });
+    runs.add(run);
+    return false;
+  }
+  if (method === 'session/close' && deleting.has(params?.sessionId)) {
+    const { sessionId } = params;
+    Promise.all(deleting.get(sessionId)).then(() => {
+      background.closeSession(sessionId);
+      if (!stopping && agy.stdin.writable) agy.stdin.write(`${JSON.stringify(message)}\n`);
+    });
+    return false;
+  }
   if (method === 'session/prompt' && 'id' in message) {
     prompts.set(id, params?.sessionId);
     if (typeof params?.sessionId === 'string') background.begin(params.sessionId);
@@ -128,7 +157,10 @@ relay(agy.stdout, process.stdout, message => {
     }
     if (initializing.delete(id) && message.result?.agentCapabilities) {
       const capabilities = message.result.agentCapabilities;
-      for (const key of ['sessionCapabilities', 'session_capabilities']) delete capabilities[key]?.additionalDirectories;
+      for (const key of ['sessionCapabilities', 'session_capabilities']) {
+        delete capabilities[key]?.additionalDirectories;
+        if (key === 'sessionCapabilities' || capabilities[key]) capabilities[key] = { ...capabilities[key], delete: {} };
+      }
       capabilities._meta = { ...capabilities._meta, coda: { ...capabilities._meta?.coda, probe: {}, waits: {} } };
     }
     if (sessionRequests.delete(id) && message.result) {
@@ -174,13 +206,14 @@ const stop = () => {
 agy.stdin.on('error', () => {});
 agy.on('error', () => process.exit(1));
 agy.on('close', (code, signal) => {
+  const exitCode = stopping ? 0 : code ?? 1; // as agy ended: Coda's input closing during the drain below does not make it a stop
   if (!stopping) background.closeAll();
   if (!stopping && (code !== 0 || prompts.size)) {
     const message = describeExit({ code, signal, stderr });
     process.stderr.write(`${message}\n`);
     for (const id of prompts.keys()) answer(id, { error: endedError(message) });
   }
-  process.stdout.write('', () => process.exit(stopping ? 0 : code ?? 1));
+  catalog.drain().then(() => process.stdout.write('', () => process.exit(exitCode)));
 });
 process.stdin.on('end', stop);
 for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.once(signal, stop);

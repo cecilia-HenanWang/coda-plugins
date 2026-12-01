@@ -1,7 +1,7 @@
 // The sessions of Coda's configuration probes (the protocol's「配置探测」): `session/new` marked `_meta.coda.probe: true`
 // opens one in this connection alone, answered from the catalog (catalog.mjs) and never sent to agy. Each has its own copy
 // of the catalog's options; switching the model takes that model's whole list. It takes no prompt, cannot be loaded or
-// resumed, and goes with the connection.
+// resumed, and goes with the connection; `session/delete` of one only forgets it (agy never heard of it).
 import { randomUUID } from 'node:crypto';
 import { values } from './catalog.mjs';
 
@@ -44,7 +44,7 @@ export class Probes {
     if (!session) return refuse(UNKNOWN, `配置探测会话 ${sessionId} 不存在或已失效`);
     if (method === 'session/load' || method === 'session/resume') return refuse(INVALID, '配置探测会话不能恢复');
     if (method === 'session/prompt') return refuse(INVALID, '配置探测会话不接受 prompt');
-    if (method === 'session/close') { this.sessions.delete(sessionId); return { result: {} }; }
+    if (method === 'session/close' || method === 'session/delete') { this.sessions.delete(sessionId); return { result: {} }; }
     if (method === 'session/set_config_option') return this.configure(session, params);
     if (method === 'session/set_mode') {
       if (!session.modes?.availableModes?.some(mode => mode?.id === params.modeId)) return refuse(INVALID, `没有模式 ${params.modeId}`);

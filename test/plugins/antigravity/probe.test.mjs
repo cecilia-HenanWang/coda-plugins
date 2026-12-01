@@ -64,16 +64,19 @@ class Client {
 // sessions in. `entry(env)` starts the entry there; `natives()` is the cwd of each native session/new so far.
 function machine(t) {
   const home = mkdtempSync(join(tmpdir(), 'antigravity-probe-')), state = join(home, 'state'), log = join(home, 'natives.log');
+  const cleanLog = join(home, 'clean.log'), orderLog = join(home, 'order.log');
   mkdirSync(join(home, '.local/bin'), { recursive: true });
   mkdirSync(state);
   writeFileSync(join(home, '.local/bin/agy'), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(FIXTURE)} "$@"\n`, { mode: 0o755 });
   const clients = [];
   t.after(async () => { for (const c of clients) c.kill(); chmodSync(state, 0o755); rmSync(home, { recursive: true, force: true }); });
   const entry = (env = {}) => {
-    const c = new Client({ ...process.env, HOME: home, CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('antigravity'), CODA_PLUGIN_STATE: state, FAKE_AGY_LOG: log, ...env });
+    const c = new Client({ ...process.env, HOME: home, CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('antigravity'), CODA_PLUGIN_STATE: state, FAKE_AGY_LOG: log, FAKE_AGY_CLEAN_LOG: cleanLog, FAKE_AGY_ORDER: orderLog, ...env });
     clients.push(c);
     return c;
   };
+  const lines = file => existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean) : [];
+  const cleans = () => lines(cleanLog), order = () => lines(orderLog);
   const natives = () => existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean).map(line => line.slice(4)) : [];
   // A probe from a new entry, as Coda makes one: initialize, then the marked session/new. Its whole answer.
   const probe = async (cwd = '/work', env) => {
@@ -82,7 +85,16 @@ function machine(t) {
     const m = await c.request('session/new', { cwd, mcpServers: [], ...PROBE });
     return { c, m };
   };
-  return { home, state, log, entry, natives, probe, catalogFile: join(state, 'catalog-v1.json'), catalogCwd: join(state, 'catalog-cwd') };
+  return { home, state, log, entry, natives, cleans, order, probe, catalogFile: join(state, 'catalog-v1.json'), catalogCwd: join(state, 'catalog-cwd') };
+}
+// The catalog's log file once it has a line matching `pattern` (the entry writes a line to its stderr first, then to the file).
+async function logged(state, pattern) {
+  for (let i = 0; i < 500; i++) {
+    const text = existsSync(join(state, 'catalog-v1.log')) ? readFileSync(join(state, 'catalog-v1.log'), 'utf8') : '';
+    if (pattern.test(text)) return text;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  throw new Error(`the log never had ${pattern}`);
 }
 const option = (configOptions, id) => configOptions.find(o => o.id === id);
 const choices = o => o?.options.map(x => x.value);
@@ -93,7 +105,8 @@ test('initialize declares the probe capability beside what agy declares', async 
   const { agentCapabilities } = await entry().init();
   assert.deepEqual(agentCapabilities._meta, { coda: { probe: {}, waits: {} } });
   assert.equal(agentCapabilities.loadSession, true);
-  assert.equal(agentCapabilities.sessionCapabilities.delete, undefined, 'no native delete is claimed');
+  assert.deepEqual(agentCapabilities.sessionCapabilities.delete, {}, 'the entry declares the delete it answers itself');
+  assert.deepEqual(agentCapabilities.session_capabilities.delete, {});
 });
 
 test('a cold catalog is collected once, in the neutral directory; warm probes from any cwd open no native session', async t => {
@@ -114,6 +127,73 @@ test('a cold catalog is collected once, in the neutral directory; warm probes fr
   const saved = readFileSync(catalogFile, 'utf8');
   assert.doesNotMatch(saved, /"sessionId"|received/, 'neither the collection\'s session nor what it said of it is kept');
   assert.deepEqual(Object.keys(JSON.parse(saved).byModel), ['m', 'xh', 'none']);
+});
+
+test('the collection\'s empty conversation is cleaned once its agy has ended, and a probe session\'s delete runs no command', async t => {
+  const { probe, cleans, order, state, home } = machine(t);
+  const gate = join(home, 'clean.gate');
+  const { c, m } = await probe('/work', { FAKE_AGY_EXIT_DELAY: '300', FAKE_AGY_CLEAN_GATE: gate });
+  assert.ok(m.result.sessionId.startsWith('coda-probe:'));
+  assert.ok(!order().includes('delete-done'), 'the probe is answered without waiting for the clean');
+  writeFileSync(gate, '');
+  await logged(state, /"event":"collect.cleaned"/);
+  assert.deepEqual(cleans(), ['clean --yes -- s1']);
+  assert.deepEqual(order(), ['acp-exit', 'clean', 'delete-done'], 'cleaned after the collection\'s agy was gone');
+  await logged(state, /"event":"collect.cleaned","sessionId":"s1"/);
+  const { sessionId } = m.result;
+  assert.deepEqual((await c.request('session/delete', { sessionId })).result, {});
+  assert.equal((await c.request('session/delete', { sessionId })).error.code, -32002, 'it is gone');
+  assert.equal((await c.request('session/delete', { sessionId: 'coda-probe:nobody' })).error.code, -32002);
+  assert.deepEqual(cleans(), ['clean --yes -- s1'], 'no command for a probe session');
+});
+
+test('an entry closed right after a probe is answered still ends the clean of the collection\'s conversation, and ends with 0', async t => {
+  const { probe, order, state, home } = machine(t);
+  const gate = join(home, 'clean.gate');
+  const { c, m } = await probe('/work', { FAKE_AGY_EXIT_DELAY: '100', FAKE_AGY_CLEAN_GATE: gate });
+  assert.ok(m.result.sessionId.startsWith('coda-probe:'));
+  assert.ok(!order().includes('delete-done'));
+  const closed = c.close();
+  setTimeout(() => writeFileSync(gate, ''), 500);
+  assert.equal(await closed, 0, c.errors);
+  assert.ok(order().includes('delete-done'), 'the entry did not end before the clean did');
+  assert.match(readFileSync(join(state, 'catalog-v1.log'), 'utf8'), /"event":"collect.cleaned","sessionId":"s1"/);
+});
+
+test('a descendant the collection\'s agy leaves holding its pipes does not hold the entry back from cleaning and ending', async t => {
+  const { probe, order, state } = machine(t);
+  const { c } = await probe('/work', { FAKE_AGY_ORPHAN: '1', FAKE_AGY_EXIT_DELAY: '50' });
+  const started = Date.now();
+  assert.equal(await c.close(), 0, c.errors);
+  assert.ok(Date.now() - started < 3000, 'the entry ended before the descendant (4 s) let go of the pipes');
+  assert.ok(order().includes('delete-done'));
+  assert.match(readFileSync(join(state, 'catalog-v1.log'), 'utf8'), /"event":"collect.cleaned","sessionId":"s1"/);
+});
+
+test('the exit code of agy is the entry\'s, though Coda\'s input closes while the entry still waits for a clean', async t => {
+  const { probe, home } = machine(t);
+  const gate = join(home, 'clean.gate');
+  const { c } = await probe('/work', { FAKE_AGY_CLEAN_GATE: gate });
+  c.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 'x', method: 'fake/exit', params: { code: 7 } })}\n`);
+  await c.said(/Antigravity 进程意外退出（退出码 7）/);
+  c.child.stdin.end();
+  setTimeout(() => writeFileSync(gate, ''), 300);
+  assert.equal(await c.exited, 7);
+});
+
+test('a collection that fails midway cleans its conversation too, and a clean that fails is only logged', async t => {
+  const { probe, cleans } = machine(t);
+  const failed = await probe('/work', { FAKE_AGY_FAIL_MODEL: 'xh' });
+  assert.match(failed.m.error.message, /invalid model xh/);
+  await failed.c.said(/collect\.cleaned/);
+  assert.deepEqual(cleans(), ['clean --yes -- s1']);
+  const second = machine(t);
+  const ok = await second.probe('/work', { FAKE_AGY_CLEAN_FAIL: '1' });
+  assert.ok(ok.m.result.sessionId.startsWith('coda-probe:'), JSON.stringify(ok.m.error));
+  assert.ok(existsSync(second.catalogFile), 'the catalog is kept');
+  await ok.c.said(/collect\.clean_failed/);
+  await logged(second.state, /"event":"collect.clean_failed","sessionId":"s1","reason":"Error: storage is locked"/);
+  assert.deepEqual(second.cleans(), ['clean --yes -- s1']);
 });
 
 test('probes arriving together at a cold catalog collect it once', async t => {
@@ -284,6 +364,8 @@ function catalogAt(t, extra = {}) {
   const run = (cmd, args, options) => spawn(cmd, args, { ...options, env: { ...process.env, FAKE_AGY_LOG: log } });
   const models = async () => { asked.models++; if (asked.listed instanceof Error) throw asked.listed; return structuredClone(asked.listed); };
   const catalog = createCatalog({ state, home, binary: join(home, '.local/bin/agy'), now: () => clock, spawn: run, version: async () => '1.5.9', models, ...extra });
+  const lines = file => existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean) : [];
+  const cleans = () => lines(cleanLog), order = () => lines(orderLog);
   const natives = () => existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean).length : 0;
   return { catalog, natives, state, asked, tick: ms => { clock += ms; } };
 }
