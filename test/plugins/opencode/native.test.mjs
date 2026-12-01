@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createServer } from 'node:http';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -202,7 +202,7 @@ for (const { api, keyed, regression } of cases)
 // the entry ends the turn with the service's reason. The service stands in by what each turn asks last (`answers`, given
 // how often that was asked before: the wait it asks for in seconds, `subagent` for a call of OpenCode's subagent tool, null
 // for an answer); what OpenCode asks without its tools (the session's title) is answered.
-async function retrying(t, answers, config = {}) {
+async function retrying(t, answers, config = {}, decide) {
   const root = mkdtempSync(join(tmpdir(), 'coda-opencode-retry-')), turns = [], updates = [];
   let agent;
   t.after(async () => { if (agent) { await agent.terminate(1000); agent.kill(); } rmSync(root, { recursive: true, force: true }); });
@@ -238,22 +238,33 @@ async function retrying(t, answers, config = {}) {
   writeFileSync(join(root, 'opencode.json'), JSON.stringify({ $schema: 'https://opencode.ai/config.json', model: 'fixture/native', small_model: 'fixture/native', autoupdate: false, ...config,
     provider: { fixture: { npm: '@ai-sdk/openai-compatible', options: { baseURL: `http://127.0.0.1:${server.address().port}/v1`, apiKey: 'fixture-key' },
       models: { native: { name: 'Native fixture', limit: { context: 32768, output: 4096 }, tool_call: true } } } } }));
-  agent = new AgentProcess({ command: manifest.contributes.agents[0].command, cwd: root,
-    env: { PATH: process.env.PATH, HOME: root, XDG_CONFIG_HOME: join(root, 'config'), XDG_DATA_HOME: join(root, 'data'),
-      XDG_CACHE_HOME: join(root, 'cache'), XDG_STATE_HOME: join(root, 'state'), OPENCODE_DISABLE_DEFAULT_PLUGINS: 'true', OPENCODE_DISABLE_MODELS_FETCH: 'true',
-      CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('opencode'), CODA_PLUGIN_SETTINGS: '{}' },
-    onMessage: message => {
-      updates.push(message);
-      if (message.method === 'session/request_permission') agent.respond(message.id, { outcome: { outcome: 'selected', optionId: 'once' } });
-    } });
+  // `decide(message)`: the option a permission request is answered with (default: once). `restart()`: the same state
+  // directories under a fresh entry process, as when Coda starts the Agent again for a resumed session.
+  const start = () => {
+    agent = new AgentProcess({ command: manifest.contributes.agents[0].command, cwd: root,
+      env: { PATH: process.env.PATH, HOME: root, XDG_CONFIG_HOME: join(root, 'config'), XDG_DATA_HOME: join(root, 'data'),
+        XDG_CACHE_HOME: join(root, 'cache'), XDG_STATE_HOME: join(root, 'state'), OPENCODE_DISABLE_DEFAULT_PLUGINS: 'true', OPENCODE_DISABLE_MODELS_FETCH: 'true',
+        CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('opencode'), CODA_PLUGIN_SETTINGS: '{}' },
+      onMessage: message => {
+        updates.push(message);
+        if (message.method === 'session/request_permission') agent.respond(message.id, { outcome: { outcome: 'selected', optionId: decide?.(message) ?? 'once' } });
+      } });
+  };
+  start();
   const request = (method, params) => agent.request(method, params, { timeout: 45_000 });
   assert.equal((await request('initialize', { protocolVersion: 1, clientCapabilities: {} })).error, undefined);
-  const { sessionId } = (await request('session/new', { cwd: root, mcpServers: [] })).result;
+  const { sessionId, configOptions } = (await request('session/new', { cwd: root, mcpServers: [] })).result;
   const prompt = async text => {
     const started = Date.now(), reply = await request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
     return { ...reply, took: Date.now() - started, stderr: agent.stderr };
   };
-  return { prompt, turns, updates, request, sessionId, agent };
+  const restart = async () => {
+    await agent.terminate(1000); agent.kill();
+    start();
+    assert.equal((await request('initialize', { protocolVersion: 1, clientCapabilities: {} })).error, undefined);
+    return (await request('session/load', { sessionId, cwd: root, mcpServers: [] })).result;
+  };
+  return { prompt, turns, updates, request, sessionId, configOptions, restart, root, get agent() { return agent; } };
 }
 const STOPPED = '用量窗口已满，明天 17:42 重置\n\nOpenCode 要等约 15 分钟才会重试，这一轮先结束。';
 
@@ -412,4 +423,97 @@ test('real OpenCode: nested native child is registered under the child that laun
   assert.equal(waiting[0].sessionId, client.sessionId);
   assert.equal(waiting[1].sessionId, waiting[0].childSessionId);
   assert.equal(client.updates.filter(m => m.method === '_coda/wait' && m.params.state === 'done').length, 2);
+});
+
+// Coda's four permission modes against the real CLI: the service answers a turn's keyword with one tool call, then, given
+// the tool's result, with text. What the tool did is read off the disk and the ACP traffic.
+const MODES = { 'coda-safe': '只读', 'coda-manual': '人工审批', 'coda-auto': '自动', 'coda-full': '完全放开' };
+const modeOption = options => options?.find(option => option.category === 'mode');
+const modeValues = options => modeOption(options)?.options.map(option => option.value);
+const asked = client => client.updates.filter(m => m.method === 'session/request_permission');
+const tool = (name, input) => n => n ? null : { tool: name, input };
+const setMode = async (client, value) => {
+  const reply = await client.request('session/set_config_option', { sessionId: client.sessionId, configId: modeOption(client.configOptions).id, value });
+  assert.equal(reply.error, undefined, JSON.stringify(reply));
+  return reply.result;
+};
+const toolStatus = (client, name) => client.updates.filter(m => m.params?.update?.sessionUpdate === 'tool_call_update'
+  && client.updates.some(c => c.params?.update?.sessionUpdate === 'tool_call' && c.params.update.toolCallId === m.params.update.toolCallId && c.params.update.name === name))
+  .map(m => m.params.update.status);
+
+test('real OpenCode: the four Coda modes are listed with compact names beside build and plan, and survive a restart',
+  { skip: !binary, timeout: 120_000 }, async t => {
+  const client = await retrying(t, {});
+  const listed = modeOption(client.configOptions);
+  assert.ok(listed, JSON.stringify(client.configOptions));
+  for (const id of [...Object.keys(MODES), 'build', 'plan']) assert.ok(modeValues(client.configOptions).includes(id), JSON.stringify(listed));
+  for (const [id, shortName] of Object.entries(MODES)) assert.equal(listed.options.find(option => option.value === id)._meta?.coda?.shortName, shortName, id);
+  for (const id of ['build', 'plan']) assert.equal(listed.options.find(option => option.value === id)._meta?.coda?.shortName, undefined, id);
+  // The manifest registers exactly these as the permission tiers; the native modes are not tiers.
+  const { modes } = manifest.contributes.agents[0];
+  assert.deepEqual([modes.safe, modes.manual, modes.auto, modes.full], [['coda-safe'], 'coda-manual', 'coda-auto', 'coda-full']);
+  const changed = await setMode(client, 'coda-manual');
+  assert.equal(modeOption(changed.configOptions).currentValue, 'coda-manual');
+  const resumed = await client.restart();
+  assert.deepEqual(modeValues(resumed.configOptions), modeValues(client.configOptions));
+  const again = modeOption(resumed.configOptions);
+  assert.equal(again.currentValue, 'coda-manual');
+  for (const [id, shortName] of Object.entries(MODES)) assert.equal(again.options.find(option => option.value === id)._meta?.coda?.shortName, shortName, id);
+});
+
+test('real OpenCode: coda-safe refuses edits and commands and lets reading through, without asking',
+  { skip: !binary, timeout: 120_000 }, async t => {
+  const client = await retrying(t, { Write: tool('edit', { path: 'target.txt', oldString: 'before', newString: 'after' }),
+    Run: tool('shell', { command: 'printf ran > ran.txt' }), Peek: tool('read', { path: 'seen.txt' }) });
+  writeFileSync(join(client.root, 'seen.txt'), 'visible');
+  writeFileSync(join(client.root, 'target.txt'), 'before');
+  await setMode(client, 'coda-safe');
+  for (const word of ['Write', 'Run', 'Peek']) assert.equal((await client.prompt(`${word}, please.`)).result?.stopReason, 'end_turn', word);
+  assert.equal(readFileSync(join(client.root, 'target.txt'), 'utf8'), 'before');
+  assert.equal(existsSync(join(client.root, 'ran.txt')), false);
+  assert.deepEqual(asked(client), []);
+  assert.deepEqual(['edit', 'shell', 'read'].map(name => toolStatus(client, name).at(-1)), ['failed', 'failed', 'completed']);
+});
+
+// OpenCode saves an "always allow" for the whole project, every agent in it; `coda-manual` must still ask, and not offer it.
+test('real OpenCode: coda-manual asks again for what the project saved as always allowed, without offering to save it',
+  { skip: !binary, timeout: 120_000 }, async t => {
+  let choose = options => options.find(option => option.kind === 'allow_always').optionId;
+  const client = await retrying(t, { Save: tool('shell', { command: 'printf saved > saved.txt' }), Reuse: tool('shell', { command: 'printf saved > saved.txt' }),
+    Manual: tool('shell', { command: 'printf saved > saved.txt' }), Other: tool('shell', { command: 'printf other > other.txt' }) },
+    { permission: { shell: 'ask' } }, message => choose(message.params.options));
+  await setMode(client, 'build');
+  assert.equal((await client.prompt('Save, please.')).result?.stopReason, 'end_turn');
+  assert.equal(readFileSync(join(client.root, 'saved.txt'), 'utf8'), 'saved');
+  assert.equal(asked(client).length, 1);
+  assert.ok(asked(client)[0].params.options.some(option => option.kind === 'allow_always'), 'build is offered always allow');
+  // The same command, now saved for the project, runs unasked in an agent that does not hold it back.
+  writeFileSync(join(client.root, 'saved.txt'), '');
+  assert.equal((await client.prompt('Reuse, please.')).result?.stopReason, 'end_turn');
+  assert.equal(asked(client).length, 1, 'the saved approval is used by build');
+  assert.equal(readFileSync(join(client.root, 'saved.txt'), 'utf8'), 'saved');
+
+  choose = options => options.find(option => option.kind === 'allow_once').optionId;
+  await setMode(client, 'coda-manual');
+  assert.equal((await client.prompt('Manual, please.')).result?.stopReason, 'end_turn');
+  assert.equal((await client.prompt('Other, please.')).result?.stopReason, 'end_turn');
+  const manual = asked(client).slice(1);
+  assert.equal(manual.length, 2, 'both commands ask, the saved one too: ' + JSON.stringify(manual.map(m => m.params.toolCall)));
+  for (const { params } of manual) {
+    assert.deepEqual(params.options.map(option => option.kind).sort(), ['allow_once', 'reject_once']);
+    assert.ok(params.options.length >= 2 && !params.options.some(option => option.kind === 'allow_always'), JSON.stringify(params.options));
+  }
+  assert.equal(readFileSync(join(client.root, 'other.txt'), 'utf8'), 'other');
+});
+
+test('real OpenCode: coda-full runs edits and commands without asking, whatever the config asks for',
+  { skip: !binary, timeout: 120_000 }, async t => {
+  const client = await retrying(t, { Write: tool('edit', { path: 'target.txt', oldString: 'before', newString: 'after' }),
+    Run: tool('shell', { command: 'printf ran > ran.txt' }) }, { permission: { edit: 'ask', shell: 'ask' } });
+  writeFileSync(join(client.root, 'target.txt'), 'before');
+  await setMode(client, 'coda-full');
+  for (const word of ['Write', 'Run']) assert.equal((await client.prompt(`${word}, please.`)).result?.stopReason, 'end_turn', word);
+  assert.deepEqual(asked(client), []);
+  assert.equal(readFileSync(join(client.root, 'target.txt'), 'utf8'), 'after');
+  assert.equal(readFileSync(join(client.root, 'ran.txt'), 'utf8'), 'ran');
 });

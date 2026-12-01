@@ -2,7 +2,20 @@
 
 OpenCode Agent：接入原生子会话的状态、过程与停止，跟踪后台命令。
 
-清单的 `modes` 里 `manual`、`auto`、`full` 都是 `null`（`build`／`plan` 是 Agent 模式，不是审批档；工具权限沿用运行机配置），`safe` 是 `["plan"]`，`default` 是 `auto`。
+清单的 `modes` 登记 Coda 的四档权限：`safe` 是 `["coda-safe"]`，`manual` 是 `coda-manual`，`auto` 是 `coda-auto`，`full` 是 `coda-full`，`default` 是 `auto`；选了 Agent 的「OpenCode 默认」（`unset`）就沿用运行机的默认模式与配置。需要 OpenCode 2.1.4 及以上（核对过 2.1.4 与 2.4.3）。
+
+四档是入口启动 `opencode acp` 时写进子进程 `OPENCODE_CONFIG_CONTENT` 的四个 `primary` Agent（`agent/modes.mjs` 定义，`agent/mode-config.mjs` 合并；用户的其他配置与自有 Agent 原样保留，同 ID 的用户 Agent 被替换，权限不会被调松），不改运行机上的任何配置文件。它们与 OpenCode 原生的 `build`、`plan` 和用户自定义的 Agent 并存，都在 ACP 的模式列表里；OpenCode 自身的强制策略（如机器、项目的限制）仍然生效。
+
+| 模式 | 短名 | 权限边界 |
+| --- | --- | --- |
+| `coda-safe` | 只读 | 只能读取、搜索、提问；不修改文件、不执行命令、不访问网络；`.env` 一类文件也不读（`.env.example` 除外，直接放行读取；路径大小写匹配随 OpenCode 版本） |
+| `coda-manual` | 人工审批 | 读取与搜索自动进行，其余逐项由你批准；`.env` 类文件的读取也要批准（精确小写的 `.env.example` 除外，直接放行读取；钩子按精确小写放行） |
+| `coda-auto` | 自动 | 工作区内的读写、执行、联网与技能自动放行，工作区外（`external_directory`）、`.env` 类文件（`.env.example` 除外，路径大小写匹配随 OpenCode 版本）、子 Agent（`subagent`）与其他工具需要批准，并遵循 OpenCode 项目中已保存的持久批准（防穿透钩子只作用于 `coda-manual`） |
+| `coda-full` | 完全放开 | 全部放行，只受 OpenCode 的强制策略限制 |
+
+- 短名：ACP 列出模式的各处（会话开启、切换答复、实时更新）给四档加 `_meta.coda.shortName`（`agent/display.mjs`）；`build`、`plan` 与用户 Agent 的 ID 和名称不动，模式 ID 也不动。
+- `coda-auto` 对 `subagent` 保持询问：OpenCode 按子 Agent 的 ID 判断这项权限，而内置的 `explore` 按自己的规则就能执行任意命令、读工作区外的文件，放行它会绕开本档要问的事。
+- `coda-manual` 防项目级持久批准穿透：OpenCode 把「始终允许」存给整个项目、所有 Agent，之后会把别处的询问直接变成放行。`runtime/server.mjs` 的原生插件用 `permission.evaluate` 钩子，在会话的 Agent 是 `coda-manual` 时，把本档不自动放行的请求重新改回询问（拒绝不动）；入口（`agent/mode-sessions.mjs`）还在这类会话的 `session/request_permission` 里去掉 `allow_always` 选项，只留一次允许与拒绝，不让它看起来像一个会生效的选择。
 
 不声明 `systemPrompt`；会话指令由 Coda 后端在新会话第一次非斜杠命令的用户输入前送入单独的文本块，恢复会话不再送，插件不用处理。
 
