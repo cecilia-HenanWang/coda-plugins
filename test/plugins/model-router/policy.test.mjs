@@ -1,7 +1,8 @@
 // 路由策略的校验与全序比较。
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { LIMITS, compare, groupNames, hasApi, hasGroup, revisionOf, validateGroups, validateSnapshot } from '../../../plugins/model-router/lib/policy.mjs';
+import { LIMITS, compare, groupNames, hasApi, hasGroup, validateGroups, validateSnapshot } from '../../../plugins/model-router/lib/policy.mjs';
+import { revisionOf } from '../../../plugins/model-router/lib/revision.mjs';
 import { groups, leafId, snapshot } from './harness.mjs';
 
 const one = { g: { tiers: [{ name: '免费', members: [[1, 'm']] }] } };

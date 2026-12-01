@@ -1,5 +1,7 @@
-// 模块的接线：策略同步、本地路由器、向 Coda 登记三个本机逻辑模型服务、协议 model-router/policy@1 的两个操作。
-import { APIS, POLICY, groupNames, revisionOf } from './policy.mjs';
+// 模块的接线：策略同步、本地路由器、向 Coda 登记三个本机逻辑模型服务、协议 model-router/policy@1 的三个操作。
+import { fetchModelIds } from './models.mjs';
+import { APIS, POLICY, groupNames } from './policy.mjs';
+import { revisionOf } from './revision.mjs';
 import { PolicySync } from './sync.mjs';
 import { Cooldowns, RouterServer, SERVICES } from './router.mjs';
 
@@ -7,8 +9,8 @@ const message = error => String(error?.message ?? error).slice(0, 200);
 const defaultLog = text => console.error(`model-router：${text}`);
 
 export class ModelRouter {
-  constructor(coda, { now = Date.now, log = defaultLog, refreshMs, limits } = {}) {
-    Object.assign(this, { coda, now, log, refreshMs, limits });
+  constructor(coda, { now = Date.now, log = defaultLog, refreshMs, limits, listing } = {}) {
+    Object.assign(this, { coda, now, log, refreshMs, limits, listing });
     this.leaves = []; this.handles = new Map(); this.disposables = []; this.stopped = false;
     this.refreshing = null; this.again = false;
   }
@@ -25,6 +27,7 @@ export class ModelRouter {
     try {
       this.disposables.push(
         coda.handle(POLICY, 'status', () => this.status()),
+        coda.handle(POLICY, 'models', input => this.models(input)),
         coda.handle(POLICY, 'save', input => this.sync.save(input)),
       );
       await this.sync.start();
@@ -73,6 +76,15 @@ export class ModelRouter {
       cooldowns: this.cooldowns.entries(),
       recent: this.server.recent(),
     };
+  }
+
+  // 管理页不能直接发 HTTP：由被调用的节点替它去问叶子要型号名。
+  async models({ leafId }) {
+    const leaf = (await this.coda.modelServices.listPhysical()).find(one => one.id === leafId);
+    if (!leaf) throw this.coda.error('not_found', `没有这个物理模型服务：${leafId}`, { effects: 'none' });
+    try { return { ids: await fetchModelIds(leaf, this.listing) }; } catch (error) {
+      throw this.coda.error('upstream_failed', `拉不到型号列表：${message(error)}`, { effects: 'none' });
+    }
   }
 
   async stop() {

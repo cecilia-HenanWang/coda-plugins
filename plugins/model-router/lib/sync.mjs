@@ -1,4 +1,5 @@
-// 无中心的策略同步：每台节点只写自己的一条 model-router/policy@1 记录（key `node`），spec 是本机已应用的完整快照。
+// 无中心的策略同步：每台节点只写自己的一条 model-router/policy@1 记录（key `node`），spec 是本机已应用的完整快照；
+// 还没有策略的节点也发布记录，spec 是 `{ version: null, groups: {} }`（让管理页找得到它、能存第一份），这样的记录一律忽略。
 // 看到任何记录的版本严格高于本机已应用的、且结构合法，就生效、落盘 policy.json、把同一个 version 原样抄进本机记录
 // （不升 generation、不改 editor），所以编辑者离线后新上线的机器也能从任一存活节点拿到最新策略，且不会引起写入风暴。
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -30,7 +31,7 @@ export class PolicySync {
     this.watching = await this.coda.watch(POLICY, change => this.observe(change));
     this.timer = setInterval(() => this.refresh(), this.refreshMs);
     this.timer.unref?.();
-    if (this.applied) this.flush();
+    this.flush();
   }
 
   async stop() {
@@ -84,7 +85,9 @@ export class PolicySync {
   observe({ type, entry }) {
     if (this.stopped || type === 'DELETED') return;
     try {
-      const spec = entry?.spec, bad = validateVersion(spec?.version);
+      const spec = entry?.spec;
+      if (spec?.version === null) return;   // 还没有策略的节点的记录
+      const bad = validateVersion(spec?.version);
       if (bad) { this.log(`记录 ${entry?.id} 的版本不合规则，忽略：${bad}`); return; }
       this.maxGeneration = Math.max(this.maxGeneration, spec.version.generation);
       if (compare(spec.version, this.applied?.version) <= 0) return;
@@ -96,11 +99,11 @@ export class PolicySync {
     } catch (error) { this.log(`处理策略记录出错：${message(error)}`); }
   }
 
-  // 本机记录：spec 是已应用的快照，status 是同步摘要（不含密钥与请求内容）。写入排队，一次一条；回答这一次的失败（成功为 null）。
+  // 本机记录：spec 是已应用的快照（还没有策略时是 `{ version: null, groups: {} }`），status 是同步摘要（不含密钥与请求内容）。写入排队，一次一条；回答这一次的失败（成功为 null）。
   flush() {
     const write = this.writing.then(async () => {
-      if (!this.applied || this.stopped) return null;
-      const { version, groups } = this.applied, summary = this.summary();
+      if (this.stopped) return null;
+      const { version, groups } = this.applied ?? { version: null, groups: {} }, summary = this.summary();
       const status = { version, machine: this.machineName, refreshedAt: this.now(), cooldowns: summary.cooldowns };
       try {
         await this.coda.put({ kind: POLICY, key: KEY }, { spec: { version, groups }, status });
@@ -117,7 +120,7 @@ export class PolicySync {
 
   // 定时：摘要变了（或上次写失败）才写，所以冷却不变时记录不动。
   refresh() {
-    if (this.applied && (this.failed || this.digest() !== this.written)) return this.flush();
+    if (this.failed || this.digest() !== this.written) return this.flush();
     return this.writing;
   }
 

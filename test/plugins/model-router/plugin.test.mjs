@@ -5,9 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { activate, deactivate } from '../../../plugins/model-router/main.mjs';
-import { revisionOf } from '../../../plugins/model-router/lib/policy.mjs';
+import { revisionOf } from '../../../plugins/model-router/lib/revision.mjs';
 import { PolicySync } from '../../../plugins/model-router/lib/sync.mjs';
-import { MACHINE_ID, createHarness, groups, json, leaf, leafId, settle, snapshot, upstream, waitFor } from './harness.mjs';
+import { FakeTimers, MACHINE_ID, createHarness, groups, json, leaf, leafId, resetting, settle, snapshot, upstream, waitFor } from './harness.mjs';
 
 const POLICY = 'model-router/policy@1';
 const free = members => [{ name: '免费', members }];
@@ -31,7 +31,8 @@ test('启动：向 Coda 登记三个本机逻辑模型服务，地址按各自�
   assert.equal(responses.pathname, '/responses/v1');
   assert.equal(anthropic.pathname, '/anthropic');
   assert.equal(openai.port, responses.port);
-  assert.equal(await h.own(), null);   // 还没有策略，不写记录
+  assert.deepEqual((await h.own()).spec, { version: null, groups: {} });   // 还没有策略：发布空策略记录，让管理页找得到这台节点
+  assert.equal((await h.own()).status.version, null);
 });
 
 test('旧宿主没有 modelServices：给出清楚的错误', async t => {
@@ -51,7 +52,7 @@ test('同步：看到更高的合法版本就生效、落盘，并把同一个 v
   assert.deepEqual(own.spec, peer);   // 不升 generation，不改 editor
   assert.equal(own.status.machine, 'Mac A');
   assert.deepEqual(own.status.version, peer.version);
-  assert.equal(h.counts.puts, 1);
+  assert.equal(h.counts.puts, 2);
   const status = await h.call('status', {});
   assert.deepEqual(status.version, peer.version);
   assert.deepEqual(status.groups['openai-completions'], ['g']);
@@ -171,12 +172,12 @@ test('save 等到落盘与本机记录都完成：写记录被拒以错误返回
   });
   assert.equal(sync.applied.version.generation, 1);   // 内存已生效、policy.json 已落盘
   assert.deepEqual(JSON.parse(readFileSync(join(h.host.coda.plugin.state, 'policy.json'), 'utf8')).version, sync.applied.version);
-  assert.equal(await h.own(), null);
+  assert.equal((await h.own()).spec.version, null);   // 记录还是启动时写的空策略
   h.fail.put = false;
   await sync.refresh();   // 定时刷新重试写记录
   assert.deepEqual((await h.own()).spec.version, { generation: 1, editor: MACHINE_ID });
   await sync.refresh();
-  assert.equal(h.counts.puts, 2);
+  assert.equal(h.counts.puts, 3);
 });
 
 test('save 读不到机器 ID 时拒绝，不用别的东西冒充 editor', async t => {
@@ -192,25 +193,58 @@ test('同步写入有节流：策略变了立即写，摘要不变不写，冷�
   await sync.start();
   t.after(async () => { await sync.stop(); h.host.close(); rmSync(h.host.coda.plugin.state, { recursive: true, force: true }); });
   await settle();
-  assert.equal(h.counts.puts, 0);   // 还没有策略，不写
+  assert.equal(h.counts.puts, 1);   // 还没有策略：写一次空策略记录
+  await sync.refresh();
+  assert.equal(h.counts.puts, 1);
   h.emit(snapshot(5, 'p', one));
   await sync.writing;
-  assert.equal(h.counts.puts, 1);   // 策略变了：立即写（自己的回声同版本，被忽略）
+  assert.equal(h.counts.puts, 2);   // 策略变了：立即写（自己的回声同版本，被忽略）
   await settle();
-  assert.equal(h.counts.puts, 1);
+  assert.equal(h.counts.puts, 2);
   clock.t += 120_000;
   await sync.refresh();
-  assert.equal(h.counts.puts, 1);   // 摘要没变：不写，时间再久也不写
+  assert.equal(h.counts.puts, 2);   // 摘要没变：不写，时间再久也不写
   cooldowns = 3;
-  assert.equal(h.counts.puts, 1);   // 冷却变化本身不触发写
+  assert.equal(h.counts.puts, 2);   // 冷却变化本身不触发写
   await sync.refresh();
-  assert.equal(h.counts.puts, 2);
+  assert.equal(h.counts.puts, 3);
   const own = await h.own();
   assert.equal(own.status.cooldowns, 3);
   assert.equal(own.status.refreshedAt, clock.t);
   assert.deepEqual(own.spec.version, { generation: 5, editor: 'p' });
   await sync.refresh();
-  assert.equal(h.counts.puts, 2);
+  assert.equal(h.counts.puts, 3);
+});
+
+test('全新空间：节点发布 version 为 null 的空策略记录，别的节点一律忽略它（不当作更高的版本、不记日志、不写）；页面存的第一份（base: null）经 watch 被另一个节点应用并原样抄进它的记录', async t => {
+  const logs = [];
+  const a = await start(t, { options: { log: text => logs.push(text) } });
+  const empty = (await a.own()).spec;
+  assert.deepEqual(empty, { version: null, groups: {} });
+  const puts = a.counts.puts;
+  a.emit(empty);
+  a.emit({ version: null, groups: { g: 1 } });
+  await settle(); await settle();
+  assert.equal(a.counts.puts, puts);
+  assert.deepEqual(logs.filter(text => /不合规则|忽略/.test(text)), []);
+  assert.equal((await a.call('status', {})).version, null);
+  await assert.rejects(a.call('save', { groups: groups(one), base: { generation: 1, editor: 'x' } }), { code: 'conflict' });
+  const { version } = await a.call('save', { groups: groups(one), base: null });
+  assert.deepEqual(version, { generation: 1, editor: MACHINE_ID });
+  const saved = (await a.own()).spec;
+  assert.deepEqual(saved, { version, groups: groups(one) });
+  // 另一台节点（同样刚装好、没有策略）经 watch 看到 a 的记录。
+  const state = mkdtempSync(join(tmpdir(), 'model-router-'));
+  const b = createHarness({ state, machine: 'machine-bbbb' });
+  const sync = new PolicySync(b.coda, { log: () => {}, refreshMs: 3_600_000 });
+  await sync.start();
+  t.after(async () => { await sync.stop(); b.host.close(); rmSync(state, { recursive: true, force: true }); });
+  await settle();
+  assert.deepEqual((await b.own()).spec, { version: null, groups: {} });
+  b.emit(saved);
+  await sync.writing;
+  assert.deepEqual((await b.own()).spec, saved, '不升 generation、不改 editor');
+  assert.deepEqual(JSON.parse(readFileSync(join(state, 'policy.json'), 'utf8')), saved);
 });
 
 test('revision：只在一个接口下的组名集合变化时更新，成员、tier 变化不触发', async t => {
@@ -303,7 +337,7 @@ test('deactivate：释放全部资源（登记的服务、订阅、监听端口�
   await assert.rejects(fetch(`http://127.0.0.1:${port}/openai/v1/models`));
   h.emit(snapshot(99, 'z', { late: { tiers: free([[1, 'm']]) } }));   // 退出后看到的记录不再生效
   await settle();
-  assert.equal(h.counts.puts, 1);
+  assert.equal(h.counts.puts, 2);
   await deactivate();
   await deactivate();
 });
@@ -315,4 +349,85 @@ test('重新 activate 先收掉上一次的资源', async t => {
   await activate(again.coda, { log: () => {}, refreshMs: 3_600_000 });
   assert.deepEqual(h.services.state.handles.map(({ disposed }) => disposed), [true, true, true]);
   assert.equal(h.services.state.listeners.size, 0);
+});
+
+// ——— 操作 models：替管理页向叶子要型号名 ———
+const models = ids => json(200, { object: 'list', data: ids.map(id => ({ id, object: 'model' })) });
+
+test('models：OpenAI 叶子 GET 叶子地址/models，带占位凭据，只回去重排序的型号名', async t => {
+  const up = await upstream(json(200, { object: 'list', data: [{ id: 'b', owned_by: 'secret-owner' }, { id: 'a' }, { id: 'b' }, { id: '' }, { notId: 1 }], extra: 'upstream-body' }, { 'x-secret-header': 'h' }));
+  t.after(() => up.close());
+  const h = await start(t, { leaves: [leaf(1, `${up.url}/v1`), leaf(2, `${up.url}/r`, { kind: 'openai-responses' })] });
+  const result = await h.call('models', { leafId: leafId(1) });
+  assert.deepEqual(result, { ids: ['a', 'b'] });
+  assert.deepEqual([up.requests[0].method, up.requests[0].url, up.requests[0].headers.authorization], ['GET', '/v1/models', 'Bearer coda']);
+  await h.call('models', { leafId: leafId(2) });
+  assert.deepEqual([up.requests[1].url, up.requests[1].headers.authorization], ['/r/models', 'Bearer coda']);
+});
+
+test('models：Anthropic 叶子 GET 叶子地址/v1/models，带占位 x-api-key，按 has_more / last_id 翻页', async t => {
+  const up = await upstream((req, res) => {
+    const first = !req.url.includes('after_id');
+    json(200, first ? { data: [{ id: 'claude-b' }, { id: 'claude-a' }], has_more: true, last_id: 'claude-a' } : { data: [{ id: 'claude-c' }, { id: 'claude-a' }], has_more: false, last_id: 'claude-c' })(req, res);
+  });
+  t.after(() => up.close());
+  const h = await start(t, { leaves: [leaf(1, up.url, { kind: 'anthropic-messages' })] });
+  assert.deepEqual(await h.call('models', { leafId: leafId(1) }), { ids: ['claude-a', 'claude-b', 'claude-c'] });
+  assert.deepEqual(up.requests.map(request => request.url), ['/v1/models?limit=1000', '/v1/models?limit=1000&after_id=claude-a']);
+  assert.deepEqual([up.requests[0].headers['x-api-key'], up.requests[0].headers['anthropic-version'], up.requests[0].headers.authorization], ['coda', '2023-06-01', undefined]);
+});
+
+test('models：Anthropic 翻页至多 3 页；型号名至多 2000 个，过长的（不能填成员型号）丢掉', async t => {
+  const up = await upstream((req, res) => {
+    const page = up.requests.length - 1;
+    json(200, { data: Array.from({ length: 1000 }, (_, i) => ({ id: `m-${String(page * 1000 + i).padStart(5, '0')}` })).concat({ id: 'x'.repeat(201) }), has_more: true, last_id: `p${page}` })(req, res);
+  });
+  t.after(() => up.close());
+  const h = await start(t, { leaves: [leaf(1, up.url, { kind: 'anthropic-messages' })] });
+  const { ids } = await h.call('models', { leafId: leafId(1) });
+  assert.equal(up.requests.length, 3);
+  assert.equal(ids.length, 2000);
+  assert.deepEqual([ids[0], ids.at(-1)], ['m-00000', 'm-01999']);
+});
+
+test('models：叶子不在本机的叶子表里是 not_found，不发任何请求', async t => {
+  const up = await upstream(models(['a']));
+  t.after(() => up.close());
+  const h = await start(t, { leaves: [leaf(1, `${up.url}/v1`)] });
+  await assert.rejects(h.call('models', { leafId: leafId(9) }), { code: 'not_found' });
+  assert.deepEqual(up.requests, []);
+});
+
+test('models：上游非 2xx、响应不是 JSON、没有 data 列表都回 upstream_failed，消息里没有上游的正文', async t => {
+  const replies = [json(500, { error: 'upstream-secret' }), (req, res) => { res.writeHead(200); res.end('<html>upstream-secret</html>'); }, json(200, { models: ['upstream-secret'] }), json(302, {}, { location: '/elsewhere' })];
+  const up = await upstream((req, res, request) => replies[up.requests.length - 1](req, res, request));
+  t.after(() => up.close());
+  const h = await start(t, { leaves: [leaf(1, `${up.url}/v1`)] });
+  const failures = [];
+  for (let i = 0; i < replies.length; i++) failures.push(await h.call('models', { leafId: leafId(1) }).then(() => null, error => error));
+  assert.deepEqual(failures.map(error => error.code), Array(4).fill('upstream_failed'));
+  assert.deepEqual(failures.map(error => error.message.replace('拉不到型号列表：', '')), ['HTTP 500', '响应不是 JSON', '响应里没有 data 列表', 'HTTP 302']);
+  assert.ok(failures.every(error => !/upstream-secret/.test(error.message)));
+  assert.equal(up.requests.length, 4, '不跟随重定向');
+});
+
+test('models：连不上的叶子回 upstream_failed', async t => {
+  const dead = await resetting();
+  t.after(() => dead.close());
+  const h = await start(t, { leaves: [leaf(1, `${dead.url}/v1`)] });
+  await assert.rejects(h.call('models', { leafId: leafId(1) }), { code: 'upstream_failed' });
+});
+
+test('models：响应体超过上限、等不到响应都放弃', async t => {
+  const up = await upstream((req, res) => { if (req.url.startsWith('/slow')) return; json(200, { data: [{ id: 'a'.repeat(100) }] })(req, res); });
+  t.after(() => up.close());
+  const timers = new FakeTimers();
+  const h = await start(t, { leaves: [leaf(1, `${up.url}/v1`), leaf(2, `${up.url}/slow`)], options: { listing: { timers, limits: { bytes: 50 } } } });
+  await assert.rejects(h.call('models', { leafId: leafId(1) }), { code: 'upstream_failed', message: /超过 50 字节/ });
+  const pending = h.call('models', { leafId: leafId(2) }).then(() => null, error => error);
+  await waitFor(() => timers.live(10_000).length === 1, '等响应的超时定时器');
+  timers.fire(10_000);
+  const error = await pending;
+  assert.equal(error.code, 'upstream_failed');
+  assert.match(error.message, /超过 10000 毫秒没有回应/);
 });

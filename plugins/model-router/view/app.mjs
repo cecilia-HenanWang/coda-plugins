@@ -1,0 +1,320 @@
+// 模型路由管理页：目录聚合视图，只靠一个不带 machine 的 `coda.watch` 读各节点的 model-router/policy@1 记录（spec 是它已应用的完整策略快照，status 是同步摘要），
+// 第一次 watch 给完才画第一屏。`status` / `models` / `save` 调「锚点」那个节点的记录：优先本机，其次已应用版本最高者；调用失败（离线、超时）自动换下一个候选并提示。
+// 编辑在本地草稿里做，保存时以加载时的版本作 base，被别处更新过就回 conflict、让人重新加载，从不静默覆盖；校验直接用 lib/policy.mjs。
+// 诊断（冷却、最近的路由记录）是锚点那台机器的本地信息。外来文字（机器名、型号名、叶子名）只经 textContent / 文本节点渲染，从不拼进 innerHTML。
+import { APIS, POLICY, compare, validateSnapshot } from '../lib/policy.mjs';
+import { API_LABELS, blankGroup, blankMember, blankTier, duplicateName, move, toDraft, toGroups } from './draft.mjs';
+import { editorName, highest, nodesOf, rank } from './nodes.mjs';
+
+const coda = window.coda;
+const root = document.getElementById('root');
+const TIMEOUTS = { status: 8_000, models: 30_000, save: 30_000 };
+// 节点自己的回答（不是连不上）：不换锚点，原样给人看。
+const ANSWERED = new Set(['conflict', 'invalid_input', 'not_found', 'forbidden', 'write_failed', 'upstream_failed']);
+const COST_LABELS = { free: '免费', paid: '付费' };
+const CHIPS = 30;
+const LEAF_PREVIEW = 20;
+const PLACEHOLDER_VERSION = { generation: 1, editor: 'page' };
+
+const build = (node, attrs, children) => {
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value === undefined || value === null || value === false) continue;
+    if (key.startsWith('on')) node.addEventListener(key.slice(2), value); else node.setAttribute(key, value === true ? '' : value);
+  }
+  node.append(...children.flat().filter(c => c !== null && c !== undefined && c !== false));
+  return node;
+};
+const h = (tag, attrs = {}, ...children) => build(document.createElement(tag), attrs, children);
+// 原生 replaceChildren 会把 null、数组当文字插进去：重画都经它，先摊平、去掉空的。
+const fill = (node, ...children) => node.replaceChildren(...children.flat().filter(c => c !== null && c !== undefined && c !== false));
+const message = error => String(error?.message ?? error);
+const pad = n => String(n).padStart(2, '0');
+const stamp = at => { const d = new Date(at); return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; };
+const clock = at => stamp(at).slice(6);
+const span = ms => { const s = Math.max(1, Math.ceil(ms / 1000)); return s < 60 ? `${s} 秒` : `${Math.floor(s / 60)} 分 ${s % 60} 秒`; };
+const versionText = version => `第 ${version.generation} 版`;
+const shortId = id => String(id).slice(0, 8);
+
+// ——— 状态 ———
+const records = new Map();                 // 记录 ID → 目录条目
+let ready = false, loadError = null;
+let anchor = null, status = null, connecting = null, notice = null, lastFailure = null, unreachable = false;   // 锚点（节点 ID）、它的 status 回答、正在连的、换锚点的提示、还没交代的失败
+const failed = new Set();                  // 这一轮没回应的节点 ID；它又写了记录（活着）就移出
+let draft = [], base = null, loaded = false, dirty = false, saving = false, saveNote = null, revision = 0;   // 草稿、加载时的版本、保存后的提示 { kind, text }、草稿改过几次
+const modelLists = new Map();              // 叶子 ID → { state: 'loading' | 'ok' | 'error', ids, error }
+
+const nodes = () => nodesOf([...records.values()]);
+const anchorNode = () => nodes().find(node => node.id === anchor);
+const ref = node => ({ kind: POLICY, id: node.id });
+const leaves = () => status?.leaves ?? [];
+const leafTitle = id => leaves().find(leaf => leaf.id === id)?.title ?? shortId(id);
+
+// ——— 读记录 ———
+let queued = false;
+const redraw = () => {
+  if (!ready || queued) return;
+  queued = true;
+  (globalThis.requestAnimationFrame ?? queueMicrotask)(() => { queued = false; drawTop(); });
+};
+function onChange({ type, entry }) {
+  if (type === 'DELETED') records.delete(entry.id); else { records.set(entry.id, entry); failed.delete(entry.id); }
+  if (!ready) return;
+  redraw();
+  if (!anchor || !anchorNode()) connect().then(drawAll);
+  else if (!loaded && !dirty && status) { loadDraft(); drawEditor(); }
+}
+
+// ——— 锚点 ———
+// 取一台能回答 status 的节点作锚点：当前的优先，其次按 rank 排的、这一轮没失败的候选；中途失败了换下一个并留提示。
+function connect() {
+  connecting ??= (async () => {
+    for (;;) {
+      const list = rank(nodes()), next = list.find(node => node.id === anchor) ?? list.find(node => !failed.has(node.id));
+      if (!next) {
+        anchor = null; unreachable = list.length > 0;
+        if (lastFailure) notice = `${lastFailure} 没有回应，也没有别的节点可换`;
+        lastFailure = null;
+        return false;
+      }
+      try {
+        const result = await coda.query(ref(next), 'status', {}, { timeout: TIMEOUTS.status });
+        const changed = anchor !== next.id;
+        anchor = next.id; status = result; unreachable = false;
+        if (lastFailure) notice = `${lastFailure} 没有回应，已换到 ${next.name}`;
+        lastFailure = null;
+        if (changed && (!dirty || !loaded)) loadDraft();
+        return true;
+      } catch (error) {
+        failed.add(next.id);
+        lastFailure = `${next.name}（${message(error)}）`;
+        if (anchor === next.id) anchor = null;
+      }
+    }
+  })().finally(() => { connecting = null; });
+  return connecting;
+}
+
+// 调锚点的一个操作；连不上、超时就换下一个候选再来。save 只在确认什么也没写（effects 为 none）时才换，结果不明的原样抛给人。
+async function viaAnchor(operation, input, { safe }) {
+  for (;;) {
+    if (!anchorNode() && !(await connect())) throw new Error('没有能连上的节点');
+    const node = anchorNode();
+    if (!node) continue;
+    try { return await (safe ? coda.query : coda.call)(ref(node), operation, input, { timeout: TIMEOUTS[operation] }); } catch (error) {
+      if (ANSWERED.has(error?.code)) throw error;
+      failed.add(node.id);
+      lastFailure = `${node.name}（${message(error)}）`;
+      anchor = null;
+      if (!safe && error?.effects !== 'none') throw error;
+    }
+  }
+}
+
+// 草稿取自「锚点已应用的那一版」：status 里的版本对应的快照在节点记录里（锚点自己的优先）；记录还没同步到页面就先不给编辑。
+function loadDraft() {
+  const version = status.version, all = nodes(), own = anchorNode();
+  const snapshot = version ? [own, ...all].find(node => node && compare(node.version, version) === 0)?.spec : { groups: {} };
+  loaded = Boolean(snapshot); dirty = false; saveNote = null;
+  draft = snapshot ? toDraft(snapshot.groups) : [];
+  base = snapshot ? version : null;
+}
+
+async function refresh() {
+  notice = null;
+  const ok = await connect();
+  return ok;
+}
+async function reload() {
+  if (await refresh()) loadDraft();
+  drawAll();
+}
+
+// ——— 拉型号 ———
+async function fetchModels(leafId) {
+  modelLists.set(leafId, { state: 'loading' });
+  drawLeaves(); drawEditor();
+  try { modelLists.set(leafId, { state: 'ok', ids: (await viaAnchor('models', { leafId }, { safe: true })).ids }); } catch (error) { modelLists.set(leafId, { state: 'error', error: message(error) }); }
+  drawAll();
+}
+
+// ——— 保存 ———
+function problemOf() {
+  const duplicate = duplicateName(draft);
+  if (duplicate !== undefined) return `组名重复：${JSON.stringify(duplicate)}`;
+  return validateSnapshot({ version: PLACEHOLDER_VERSION, groups: toGroups(draft) });
+}
+async function save() {
+  if (saving || !dirty) return;
+  const problem = problemOf();
+  if (problem) { saveNote = { kind: 'error', text: `不能保存：${problem}` }; drawFoot(); return; }
+  saving = true; saveNote = null; drawFoot();
+  const sent = revision;
+  try {
+    const { version } = await viaAnchor('save', { groups: toGroups(draft), base }, { safe: false });
+    base = version;
+    // 保存途中又改过草稿：提交的是旧的那一版，新的修改还没保存。
+    dirty = revision !== sent;
+    saveNote = { kind: 'ok', text: `已保存，新版本是${versionText(version)}${dirty ? '；保存期间又有新的修改，还没保存' : ''}` };
+  } catch (error) {
+    if (error?.code === 'conflict') saveNote = { kind: 'error', text: '策略已被别处更新，你的修改没有保存。请重新加载最新的策略再改' };
+    else if (ANSWERED.has(error?.code) || error?.effects === 'none') saveNote = { kind: 'error', text: `保存失败：${message(error)}` };
+    else {
+      // 结果不明（超时、断开）：草稿留着、不重发；viaAnchor 已把这个锚点标为连不上，后面的读都换到下一个可达的节点。
+      saveNote = { kind: 'error', text: `保存结果未知，请刷新确认（上面各节点的版本）：${message(error)}` };
+      await connect();
+    }
+  }
+  saving = false;
+  drawAll();
+}
+
+// ——— 画面 ———
+const parts = { top: h('section'), editor: h('section', { class: 'editor' }), foot: h('div', { class: 'foot' }), leaves: h('section', { class: 'leaves' }), diag: h('section', { class: 'diag' }) };
+const empty = (text, small) => h('p', { class: small ? 'empty small' : 'empty' }, text);
+const tag = (text, kind) => h('span', { class: `tag${kind ? ` ${kind}` : ''}` }, text);
+const act = (text, onclick, extra = {}) => h('button', { class: 'act', onclick, ...extra }, text);
+
+function drawAll() { drawTop(); drawEditor(); drawLeaves(); drawDiag(); }
+
+function drawTop() {
+  const list = nodes(), best = highest(list), at = anchorNode();
+  const head = best ? h('p', { class: 'version' }, `当前最高策略版本：${versionText(best)} · 编辑者 ${editorName(list, best)}`) : null;
+  const rows = rank(list).map(node => h('div', { class: 'node' },
+    h('span', { class: 'who truncate' }, node.name, node.local ? tag('本机') : null, node.id === anchor ? tag('锚点', 'on') : null),
+    h('span', { class: 'meta num' }, node.version ? versionText(node.version) : '还没有策略', compare(node.version, best) < 0 ? tag('落后', 'warn') : null),
+    h('span', { class: 'meta secondary num' }, node.refreshedAt === null ? '未刷新过' : `刷新于 ${stamp(node.refreshedAt)}`),
+    h('span', { class: 'meta secondary num' }, `冷却 ${node.cooldowns}`)));
+  fill(parts.top,
+    h('h2', {}, '各节点的策略', act('刷新', () => refresh().then(drawAll))),
+    head,
+    list.length ? h('div', { class: 'card nodes' }, rows) : empty('没有找到装了模型路由的节点：节点启动后会在这里出现。'),
+    list.length ? h('p', { class: 'anchor secondary' }, at ? `锚点：${at.name}（读取状态、拉型号、保存都找它）` : unreachable ? '没有能连上的节点，下面显示的是最后一次读到的内容' : '正在连接锚点…') : null,
+    notice ? h('p', { class: 'warn' }, notice) : null,
+    loadError ? h('p', { class: 'warn' }, `读不到记录：${loadError}`) : null,
+    unreachable ? act('重试连接', () => { failed.clear(); refresh().then(drawAll); }) : null);
+}
+
+const input = (value, placeholder, oninput, label) => h('input', { type: 'text', value, placeholder, 'aria-label': label, oninput: event => { oninput(event.target.value); touch(); } });
+const check = (checked, text, onchange) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked, onchange: event => { onchange(event.target.checked); touch(); drawEditor(); } }), text);
+const select = (value, options, onchange, label) => h('select', { 'aria-label': label, onchange: event => { onchange(event.target.value); touch(); drawEditor(); } },
+  options.map(([key, text]) => h('option', { value: key, selected: key === value }, text)));
+const GLYPHS = { 上移: '↑', 下移: '↓', 删除: '删除' };
+const step = (label, onclick) => h('button', { class: 'step', 'aria-label': label, title: label, onclick: () => { onclick(); touch(); drawEditor(); } }, GLYPHS[label]);
+function touch() {
+  revision++;
+  if (!dirty) { dirty = true; saveNote = null; drawFoot(); }
+}
+
+function drawEditor() {
+  if (!anchor && !draft.length) {
+    fill(parts.editor, h('h2', {}, '逻辑模型组'), empty(unreachable ? '连不上任何节点，暂时不能编辑。' : nodes().length ? '正在连接锚点…' : '没有节点可连，暂时不能编辑。'));
+    drawFoot();
+    return;
+  }
+  fill(parts.editor,
+    h('h2', {}, '逻辑模型组', loaded ? act('添加组', () => { draft.push(blankGroup()); touch(); drawEditor(); }) : null),
+    loaded ? null : empty('锚点已应用的那一版策略还没同步到本页（记录一到会自动载入），也可以点下面的「重新加载」。'),
+    loaded && !draft.length ? empty('还没有逻辑模型组。点「添加组」建第一个：组名就是 Agent 请求里的 model。') : null,
+    loaded ? draft.map(groupCard) : null,
+    parts.foot);
+  drawFoot();
+}
+
+function groupCard(group, index) {
+  return h('div', { class: 'card group' },
+    h('div', { class: 'line' }, input(group.name, '组名（请求里的 model）', value => { group.name = value; }, '组名'), step('删除', () => draft.splice(index, 1))),
+    h('div', { class: 'line' }, input(group.canonicalModel, '标准型号（可选）', value => { group.canonicalModel = value; }, '标准型号'),
+      check(group.paidFallback, '允许付费兜底', value => { group.paidFallback = value; })),
+    APIS.map(api => apiBlock(group, api)));
+}
+
+function apiBlock(group, api) {
+  const config = group.apis[api];
+  return h('div', { class: 'api' },
+    h('h3', {}, API_LABELS[api], config ? null : tag('未提供'),
+      config ? act('添加 tier', () => { config.tiers.push(blankTier()); touch(); drawEditor(); }) : act('提供此协议', () => { group.apis[api] = { tiers: [] }; touch(); drawEditor(); }),
+      config ? act('不再提供', () => { delete group.apis[api]; touch(); drawEditor(); }) : null),
+    config && !config.tiers.length ? empty('还没有 tier：请求到这个协议下会回 503。', true) : null,
+    config?.tiers.map((tier, index) => tierBlock(api, config.tiers, tier, index)));
+}
+
+function tierBlock(api, tiers, tier, index) {
+  const own = leaves().filter(leaf => leaf.kind === api);
+  return h('div', { class: 'tier' },
+    h('div', { class: 'line' }, input(tier.name, 'tier 名称', value => { tier.name = value; }, 'tier 名称'),
+      select(tier.cost, Object.entries(COST_LABELS), value => { tier.cost = value; }, '费用层'),
+      check(tier.preferLocal !== false, '本机优先', value => { tier.preferLocal = value; }),
+      step('上移', () => move(tiers, index, -1)), step('下移', () => move(tiers, index, 1)), step('删除', () => tiers.splice(index, 1))),
+    tier.members.map((member, at) => memberRow(api, own, tier.members, member, at)),
+    act('添加成员', () => { tier.members.push(blankMember(own[0]?.id ?? '')); touch(); drawEditor(); }, { disabled: !own.length }),
+    own.length ? null : empty('没有这个协议的叶子，加不了成员。', true));
+}
+
+function memberRow(api, own, members, member, index) {
+  const known = own.some(leaf => leaf.id === member.leafId);
+  const options = [...own.map(leaf => [leaf.id, `${leaf.location} · ${leaf.title}${leaf.offline ? '（离线）' : ''}`]), ...(known ? [] : [[member.leafId, `未知叶子 ${shortId(member.leafId)}`]])];
+  const chips = h('div', { class: 'chips' });
+  const list = modelLists.get(member.leafId);
+  const drawChips = () => {
+    if (list?.state !== 'ok') { fill(chips); return; }
+    const hits = list.ids.filter(id => id.toLowerCase().includes(member.model.toLowerCase()));
+    fill(chips, ...hits.slice(0, CHIPS).map(id => h('button', { class: 'chip', onclick: () => { member.model = id; touch(); drawEditor(); } }, id)),
+      hits.length > CHIPS ? h('span', { class: 'secondary small' }, `共 ${hits.length} 个，继续输入缩小范围`) : null, hits.length ? null : h('span', { class: 'secondary small' }, '没有匹配的型号'));
+  };
+  drawChips();
+  return h('div', { class: member.enabled ? 'member' : 'member off' },
+    h('div', { class: 'line' }, select(member.leafId, options, value => { member.leafId = value; }, '叶子'), check(member.enabled, '启用', value => { member.enabled = value; }),
+      step('上移', () => move(members, index, -1)), step('下移', () => move(members, index, 1)), step('删除', () => members.splice(index, 1))),
+    h('div', { class: 'line' }, input(member.model, '型号', value => { member.model = value; drawChips(); }, '型号'), input(member.pool, '额度池（可选）', value => { member.pool = value; }, '额度池'),
+      act(list?.state === 'loading' ? '拉取中…' : '拉取型号', () => fetchModels(member.leafId), { disabled: !known || list?.state === 'loading' })),
+    list?.state === 'error' ? h('p', { class: 'warn small' }, `拉不到型号：${list.error}`) : null,
+    chips);
+}
+
+function drawFoot() {
+  fill(parts.foot,
+    saveNote ? h('p', { class: saveNote.kind === 'ok' ? 'ok' : 'warn' }, saveNote.text) : null,
+    dirty ? h('p', { class: 'secondary small' }, '有尚未保存的修改') : null,
+    h('div', { class: 'line' }, act(saving ? '保存中…' : '保存', save, { disabled: !loaded || !dirty || saving }), act(dirty ? '放弃修改并重新加载' : '重新加载', reload, { disabled: saving })));
+}
+
+function drawLeaves() {
+  const at = anchorNode(), all = [...leaves()];
+  const places = [...new Set(all.sort((a, b) => Number(b.local) - Number(a.local)).map(leaf => leaf.location))];
+  fill(parts.leaves,
+    h('h2', {}, '物理叶子', at ? h('span', { class: 'secondary' }, `来自锚点 ${at.name}`) : null),
+    all.length ? places.map(place => h('div', { class: 'card place' }, h('h3', {}, place),
+      APIS.map(api => { const group = all.filter(leaf => leaf.location === place && leaf.kind === api).sort((a, b) => a.title.localeCompare(b.title)); return group.length ? h('div', { class: 'proto' },
+        h('div', { class: 'secondary small' }, API_LABELS[api]), group.map(leafRow)) : null; }))) : empty(status ? '锚点上没有物理模型服务：别的插件在空间里提供模型服务后会出现在这里。' : '连上锚点后列出空间里的物理模型服务。'));
+}
+
+function leafRow(leaf) {
+  const list = modelLists.get(leaf.id);
+  return h('div', { class: 'leaf' },
+    h('div', { class: 'line' }, h('span', { class: 'who truncate' }, leaf.title, leaf.local ? tag('本机') : null, tag(leaf.offline ? '离线' : '在线', leaf.offline ? 'warn' : 'on')),
+      act(list?.state === 'loading' ? '拉取中…' : '拉取型号', () => fetchModels(leaf.id), { disabled: list?.state === 'loading' })),
+    list?.state === 'ok' ? h('p', { class: 'secondary small models' }, list.ids.length ? `${list.ids.length} 个型号：${list.ids.slice(0, LEAF_PREVIEW).join('、')}${list.ids.length > LEAF_PREVIEW ? '…' : ''}` : '叶子没有列出型号') : null,
+    list?.state === 'error' ? h('p', { class: 'warn small' }, `拉不到型号：${list.error}`) : null);
+}
+
+function drawDiag() {
+  const at = anchorNode(), now = Date.now(), cooldowns = status?.cooldowns ?? [], recent = [...(status?.recent ?? [])].reverse();
+  const known = id => leafTitle(id);
+  fill(parts.diag,
+    h('h2', {}, '诊断', act('刷新', () => refresh().then(drawAll))),
+    h('p', { class: 'secondary small' }, at ? `这是锚点 ${at.name} 这台机器的本地信息，别的机器各有各的冷却与路由记录。` : '连上锚点后显示它的冷却与最近的路由记录。'),
+    status ? h('div', { class: 'card' },
+      h('h3', {}, '生效中的冷却'),
+      cooldowns.length ? cooldowns.map(item => h('div', { class: 'row' }, h('span', { class: 'truncate' }, `${item.scope === 'leaf' ? '叶子' : '额度池'} ${item.scope === 'leaf' ? known(item.key) : item.key}`),
+        h('span', { class: 'secondary num' }, `剩余 ${span(item.until - now)} · ${item.reason}`))) : empty('没有冷却中的叶子或额度池。', true),
+      h('h3', {}, '最近的路由'),
+      recent.length ? recent.map(item => h('div', { class: 'route' },
+        h('div', { class: 'num' }, `${clock(item.at)} ${item.group} · ${API_LABELS[item.api] ?? item.api}${item.switched ? ' · 切换过' : ''}`),
+        h('div', { class: 'secondary num' }, [item.leafId ? known(item.leafId) : '无可用叶子', item.model, item.tier ? `${item.tier}（${COST_LABELS[item.cost] ?? item.cost}）` : null, item.status, `${item.ms} 毫秒`].filter(x => x !== null && x !== '').join(' · ')))) : empty('还没有路由记录。', true)) : null);
+}
+
+// ——— 启动 ———
+try { coda.header({ text: '模型路由' })?.catch?.(() => {}); } catch {}
+root.replaceChildren(h('div', { class: 'page' }, parts.top, parts.editor, parts.leaves, parts.diag));
+// 第一次 watch 给完（现有的记录都到了）才画第一屏。
+Promise.resolve(coda.watch(POLICY, onChange)).catch(error => { loadError = message(error); }).then(() => { ready = true; drawAll(); return connect(); }).then(() => drawAll());

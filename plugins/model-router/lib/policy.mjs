@@ -1,6 +1,5 @@
-// 路由策略快照：形状、校验与全序比较。纯函数，不碰 Coda。
+// 路由策略快照：形状、校验与全序比较。纯函数，不碰 Coda，也不用 node:*（管理页在 WebView 里直接 import 它）。
 //   { version: { generation, editor }, groups: { <组名>: { canonicalModel?, paidFallback, apis: { <api>: { tiers: [{ name, cost, preferLocal?, members: [{ leafId, model, pool?, enabled }] }] } } } } }
-import { createHash } from 'node:crypto';
 
 export const POLICY = 'model-router/policy@1';
 export const APIS = ['openai-completions', 'openai-responses', 'anthropic-messages'];
@@ -88,7 +87,7 @@ export function validateSnapshot(snapshot) {
   if (stray) return `快照不认识 ${stray}`;
   const problem = validateVersion(snapshot.version) ?? validateGroups(snapshot.groups);
   if (problem) return problem;
-  if (Buffer.byteLength(JSON.stringify(snapshot)) > LIMITS.bytes) return `快照序列化后超过 ${LIMITS.bytes} 字节`;
+  if (new TextEncoder().encode(JSON.stringify(snapshot)).length > LIMITS.bytes) return `快照序列化后超过 ${LIMITS.bytes} 字节`;
   return null;
 }
 
@@ -103,5 +102,3 @@ export const hasGroup = (snapshot, name) => Boolean(snapshot) && Object.hasOwn(s
 // 配了这个接口的组才对该接口可见。
 export const hasApi = (snapshot, name, api) => hasGroup(snapshot, name) && Object.hasOwn(snapshot.groups[name].apis, api);
 export const groupNames = (snapshot, api) => snapshot ? Object.keys(snapshot.groups).filter(name => hasApi(snapshot, name, api)).sort() : [];
-// 一个接口下可见组名集合的摘要：只在组名集合变化时变。
-export const revisionOf = (snapshot, api) => createHash('sha256').update(groupNames(snapshot, api).join('\n')).digest('hex').slice(0, 16);
