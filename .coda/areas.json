@@ -4,6 +4,7 @@
   "codex 插件": ["plugins/codex/"],
   "composer 插件": ["plugins/composer/"],
   "cursor 插件": ["plugins/cursor/"],
+  "feishu 插件": ["plugins/feishu/"],
   "git 插件": ["plugins/git/"],
   "grok 插件": ["plugins/grok/"],
   "grok-bot 插件": ["plugins/grok-bot/"],

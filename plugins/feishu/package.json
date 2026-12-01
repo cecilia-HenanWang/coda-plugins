@@ -205,6 +205,9 @@
         "name": "feishu-cli",
         "command": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/cli.mjs\""
       }
+    ],
+    "skills": [
+      "skills/feishu"
     ]
   },
   "license": "MIT",
@@ -219,6 +222,8 @@
   "files": [
     "main.mjs",
     "lib",
-    "scripts"
+    "scripts",
+    "skills",
+    "README.md"
   ]
 }
