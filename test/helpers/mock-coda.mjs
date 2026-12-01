@@ -68,8 +68,8 @@ export function createMockCoda({ plugin = {}, settings = {}, records = [], proto
   const kept = new Map(), held = new Map(), watching = new Set();
   const place = (owner, recordId) => JSON.stringify([owner, recordId]);
   const of = kind => { if (!kept.has(kind)) { kept.set(kind, new Map()); held.set(kind, new Map()); } return kept.get(kind); };
-  const entry = ({ owner, location = owner, id, plugin: by, spec, status = {}, labels }) =>
-    ({ owner, location, id, plugin: by, local: owner === TEST_OWNER, spec, status, ...(labels === undefined ? {} : { labels }), version: String(++version) });
+  const entry = ({ owner, location = owner, id, plugin: by, key, spec, status = {}, labels }) =>
+    ({ owner, location, id, plugin: by, local: owner === TEST_OWNER, ...(key === undefined ? {} : { key }), spec, status, ...(labels === undefined ? {} : { labels }), version: String(++version) });
   for (const { kind, owner = 'other', plugin: by = owner === TEST_OWNER ? 'other' : id, ...rest } of records)
     of(kind).set(place(owner, rest.id), entry({ owner, plugin: by, ...rest }));
 
