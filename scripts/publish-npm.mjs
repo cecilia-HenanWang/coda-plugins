@@ -12,12 +12,12 @@ import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
-const REGISTRY = 'https://registry.npmjs.org';
-const REPO = 'coda-console/coda-plugins';
-const WORKFLOW = 'publish.yml';
+export const REGISTRY = 'https://registry.npmjs.org';
+export const REPO = 'coda-console/coda-plugins';
+export const WORKFLOW = 'publish.yml';
 const NAME = /^@coda-console\/[a-z][a-z0-9-]*$/;
 // A user or isolated .npmrc may point the @coda-console scope elsewhere; the scope flag wins over it and keeps the npmrc credentials.
-const REGISTRY_FLAGS = [`--registry=${REGISTRY}`, `--@coda-console:registry=${REGISTRY}`];
+export const REGISTRY_FLAGS = [`--registry=${REGISTRY}`, `--@coda-console:registry=${REGISTRY}`];
 
 export function packages(root = ROOT) {
   return readdirSync(join(root, 'plugins')).sort().map(id => `plugins/${id}`).map(path => {
@@ -133,17 +133,24 @@ const EXACT_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-(0|[1-9]\d*|\d
 const ATTEMPTS = 5;
 
 // npm view --json redacts values that look like secrets, so read the public registry document of the version directly.
-async function registryVersion(name, version, fetch) {
+// A non-200 answer comes back as { status }.
+export async function registryVersion(name, version, fetch) {
   const response = await fetch(`${REGISTRY}/${name.replace('/', '%2F')}/${encodeURIComponent(version)}`);
   return response.status === 200 ? await response.json() : { status: response.status };
 }
 
-// Deprecate exactly one version that exists, then read it back; the registry may take a moment to show it. The package may be retired from plugins/.
-export async function deprecate({ name, version, message }, run = spawnSync, sleep = delay, fetch = globalThis.fetch) {
+// The input rules of --deprecate (also npm-admin.mjs preflight): returns the trimmed message.
+export function deprecateInput({ name, version, message }) {
   if (!NAME.test(name ?? '')) throw new Error(`--deprecate 需要 @coda-console/* 的 --package：${name}`);
   if (!EXACT_VERSION.test(version ?? '')) throw new Error(`--deprecate 需要精确的单个 semver --version（不含 +build），不接受范围、通配符或 dist-tag：${version}`);
   const text = message?.trim();
   if (!text) throw new Error('--deprecate 需要非空的 --message');
+  return text;
+}
+
+// Deprecate exactly one version that exists, then read it back; the registry may take a moment to show it. The package may be retired from plugins/.
+export async function deprecate({ name, version, message }, run = spawnSync, sleep = delay, fetch = globalThis.fetch) {
+  const text = deprecateInput({ name, version, message });
   const existing = await registryVersion(name, version, fetch);
   if (existing.version !== version) throw new Error(`${name}@${version} 在 npm 上不存在（registry 返回 ${existing.status ?? JSON.stringify(existing.version)}）`);
   npm(run, ['deprecate'], undefined, `废弃 ${name}@${version}`, ['--', `${name}@${version}`, text]);
