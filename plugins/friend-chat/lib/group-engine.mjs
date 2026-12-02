@@ -591,18 +591,22 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     }
   }
 
+  // 收到的申请对本机此刻的资格：本机在籍、申请人仍在籍且没换机器、申请人的个人公钥与机器钥匙都没拉黑；合格给 null，否则给原因。approvable 与摘要共用。
+  function requesterProblem(info, one) {
+    if (!isMember(info, root, self())) return '本机不是这个群的成员';
+    const requester = info.members.find(member => member.author === one.requester);
+    if (!requester || requester.machine !== one.requesterMachineKey) return '申请人已不是这个群的成员';
+    return blockedPeer(requester) ? '申请人已被拉黑' : null;
+  }
   // 待审申请此刻仍可同意：在籍、申请人仍在籍且没换机器、没拉黑、还不是直连好友、没过期、内层原件仍有效。
   async function approvable(group, requestId) {
     const one = (await requireStore().incomingRequests())[requestId];
     if (!one || one.group !== group) throw fail('not_found', '没有这条好友申请');
     if (one.status !== 'pending') throw fail('invalid_state', '这条好友申请已处理');
     if (one.expires <= now()) throw fail('invalid_state', '这条好友申请已过期');
-    const info = await store.info(group);
-    if (!isMember(info, root, self())) throw fail('invalid_state', '本机不是这个群的成员');
-    const requester = info.members.find(member => member.author === one.requester);
-    if (!requester || requester.machine !== one.requesterMachineKey) throw fail('invalid_state', '申请人已不是这个群的成员');
-    if (blockedPeer(requester)) throw fail('invalid_state', '申请人已被拉黑');
-    if (directFriend(view, one.requester, requester.machine)) throw fail('invalid_state', '已经是直连好友');
+    const problem = requesterProblem(await store.info(group), one);
+    if (problem) throw fail('invalid_state', problem);
+    if (directFriend(view, one.requester, one.requesterMachineKey)) throw fail('invalid_state', '已经是直连好友');
     validateFriendInviteRequestRecord(one.requestRecord, { now: now() });
     return one;
   }
@@ -1019,23 +1023,24 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     },
 
     /**
-     * 群里加好友的只读摘要：`{ group, members: [{ author, machine, status, requestId?, expires? }], pending: [{ requestId, requester, expires, receivedAt }] }`，
+     * 群里加好友的只读摘要：`{ group, members: [{ author, machine, status, requestId?, expires?, error?（conflict 的原因） }], pending: [{ requestId, requester, expires, receivedAt }] }`，
      * status 为 friend、incoming、outgoing、invited、connecting、expired、conflict、no_inbox_key、none 之一；不含任何私钥与邀请凭据。
      */
     async getFriendAddSummary(group) {
       const info = await requireStore().info(group), at = now();
+      const eligible = one => !requesterProblem(info, one);
       const requests = [
         ...Object.values(await store.outgoingRequests()).map(one => ({ ...one, who: one.targetAuthor, outgoing: true })),
-        ...Object.values(await store.incomingRequests()).map(one => ({ ...one, who: one.requester, outgoing: false })),
+        ...Object.values(await store.incomingRequests()).filter(eligible).map(one => ({ ...one, who: one.requester, outgoing: false })),
       ].filter(one => one.group === group).sort((x, y) => x.updatedAt - y.updatedAt);
       const members = [];
       for (const { author, machine } of info.members) {
-        if (author === root) continue;
+        if (author === root || blockedPeer({ author, machine })) continue;
         if (directFriend(view, author, machine)) { members.push({ author, machine, status: 'friend' }); continue; }
         // 已结案（settled、dismissed、superseded、failed）的不看；在途的优先于历史终态，各取最近的一条。
         const shown = requests.filter(one => one.who === author).map(one => ({ one, status: requestStatus(one, at) })).filter(one => one.status);
         const pick = shown.findLast(one => ACTIVE_STATUSES.has(one.status)) ?? shown.at(-1);
-        if (pick) members.push({ author, machine, status: pick.status, requestId: pick.one.requestId, expires: pick.one.expires });
+        if (pick) members.push({ author, machine, status: pick.status, requestId: pick.one.requestId, expires: pick.one.expires, ...(pick.status === 'conflict' && pick.one.error ? { error: pick.one.error } : {}) });
         else members.push({ author, machine, status: (await store.inboxPublicKey(group, author)) ? 'none' : 'no_inbox_key' });
       }
       const pending = requests.filter(one => !one.outgoing && one.status === 'pending' && one.expires > at)

@@ -1,6 +1,7 @@
 // 群管理页（plugins/friend-chat/view/app.mjs）在假 DOM 里跑：分区与提示、按目标机器打开与切换、各写动作发出的消息、退群二次确认、
 // 证书过期时的停用与提示、外来文字只当文字渲染（假 DOM 的 innerHTML 一律抛错）。
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { deferred, flush, openPage } from '../view-dom.mjs';
 
@@ -17,8 +18,8 @@ const snapshot = (extra = {}) => ({
       members: [{ author: ME, name: '我自己', machine: key('f1'), self: true, link: null, blocked: false },
         { author: BOB, name: 'Bob', machine: key('f2'), self: false, link: 'ready', blocked: false },
         { author: STRANGER, name: '路人', machine: key('f4'), self: false, link: 'none', blocked: false }],
-      neighbors: { [ME]: [{ author: BOB, name: 'Bob' }], [BOB]: [{ author: ME, name: '我自己' }, { author: STRANGER, name: '路人' }] } },
-    { group: LEFT, title: '旧群', active: false, members: [{ author: BOB, name: 'Bob', machine: key('f2'), self: false, link: 'ready', blocked: false }], neighbors: {} },
+      neighbors: { [ME]: [{ author: BOB, name: 'Bob' }], [BOB]: [{ author: ME, name: '我自己' }, { author: STRANGER, name: '路人' }] }, incoming: [] },
+    { group: LEFT, title: '旧群', active: false, members: [{ author: BOB, name: 'Bob', machine: key('f2'), self: false, link: 'ready', blocked: false }], neighbors: {}, incoming: [] },
   ],
   pendingInvites: [{ group: INVITED, title: '新朋友群', inviter: { author: BOB, name: 'Bob', machine: key('f2') } }],
   friends: [{ author: BOB, machine: key('f2'), channel: 'link:bob', scope: 's', name: 'Bob' }, { author: CAROL, machine: key('f3'), channel: 'link:carol', scope: 's', name: 'Carol' }],
@@ -27,13 +28,13 @@ const snapshot = (extra = {}) => ({
 });
 
 // 严格多机的 window.coda：postMessage 必须指明 machine；`answer[type]` 给每台的回复（抛错是明确拒绝，永不返回是没有回应）。
-async function open(t, { machines = [A], machine = machines[0], answer = {}, data = snapshot() } = {}) {
+async function open(t, { machines = [A], machine = machines[0], answer = {}, data = snapshot(), seal } = {}) {
   const log = { sent: [] };
   const holder = {};
-  const handlers = { ...Object.fromEntries(['groupCreate', 'groupInvite', 'groupAcceptInvite', 'groupDeclineInvite', 'groupRename', 'groupLeave', 'groupBlock', 'groupUnblock'].map(name => [name, () => ({})])),
+  const handlers = { ...Object.fromEntries(['groupCreate', 'groupInvite', 'groupAcceptInvite', 'groupDeclineInvite', 'groupRename', 'groupLeave', 'groupBlock', 'groupUnblock', 'friend-request-dismiss'].map(name => [name, () => ({})])),
     groupSnapshot: () => data, ...answer };
   const coda = {
-    machine, machines, header: async () => {},
+    machine, machines, header: async () => {}, ...(seal ? { sealFriendInvite: seal } : {}),
     async postMessage(msg, options) {
       if (!options?.machine) throw new Error('postMessage 须指明 machine');
       log.sent.push({ msg, machine: options.machine });
@@ -73,7 +74,7 @@ test('读取失败或没有回应：写出原因，不画空白页', async t => 
 });
 
 test('从好友页带目标机器打开：自动选中它并只向它读；切换机器后改向另一台，旧数据先清掉', async t => {
-  const { page, log } = await open(t, { machines: [A, B], machine: B, answer: { groupSnapshot: (_, machine) => snapshot({ groups: [{ group: GROUP, title: `群@${machine}`, active: true, members: [], neighbors: {} }] }) } });
+  const { page, log } = await open(t, { machines: [A, B], machine: B, answer: { groupSnapshot: (_, machine) => snapshot({ groups: [{ group: GROUP, title: `群@${machine}`, active: true, members: [], neighbors: {}, incoming: [] }] }) } });
   assert.deepEqual(log.sent.map(one => [one.msg.type, one.machine]), [['groupSnapshot', 'b']]);
   const select = page.all(n => n.tag === 'select')[0];
   assert.deepEqual(page.all(n => n.tag === 'option', select).map(o => [o.attrs.value, 'selected' in o.attrs]), [['a', false], ['b', true]]);
@@ -201,7 +202,7 @@ test('旧快照晚到不覆盖新状态：先发出的读取在写后刷新之�
     groupSnapshot: () => {
       reads++;
       if (reads === 2) return old.promise;
-      return snapshot({ groups: [{ group: GROUP, title: reads === 1 ? '初始群' : '新建后的群', active: true, members: [], neighbors: {} }] });
+      return snapshot({ groups: [{ group: GROUP, title: reads === 1 ? '初始群' : '新建后的群', active: true, members: [], neighbors: {}, incoming: [] }] });
     },
   } });
   assert.ok(page.text().includes('初始群'));
@@ -209,7 +210,7 @@ test('旧快照晚到不覆盖新状态：先发出的读取在写后刷新之�
   inputOf(page, '群名').value = '甲';
   await click(page, '新建群聊');
   assert.ok(page.text().includes('新建后的群'));
-  old.resolve(snapshot({ groups: [{ group: GROUP, title: '过期的群', active: true, members: [], neighbors: {} }] }));
+  old.resolve(snapshot({ groups: [{ group: GROUP, title: '过期的群', active: true, members: [], neighbors: {}, incoming: [] }] }));
   await flush();
   assert.ok(page.text().includes('新建后的群') && !page.text().includes('过期的群'));
 });
@@ -254,11 +255,220 @@ test('慢响应不被自动轮询作废：读取耗时超过 10 秒（未到 30 
   poll();
   await flush();
   assert.equal(reads, 2, '上一次读取还没回来，轮询不再发新的');
-  slow.resolve(snapshot({ groups: [{ group: GROUP, title: '慢回来的群', active: true, members: [], neighbors: {} }] }));
+  slow.resolve(snapshot({ groups: [{ group: GROUP, title: '慢回来的群', active: true, members: [], neighbors: {}, incoming: [] }] }));
   await flush();
   assert.ok(page.text().includes('慢回来的群'));
   assert.equal(sentOf(log, 'groupSnapshot').length, 2);
   poll();
   await flush();
   assert.equal(reads, 3, '回来之后轮询照常');
+});
+
+// ---- 群内免扫码加好友 ----
+const REQ = '11111111-1111-4111-8111-111111111111', REQ2 = '22222222-2222-4222-8222-222222222222';
+const [P_NONE, P_NOKEY, P_OUT, P_CONN, P_INV, P_IN, P_EXP, P_CONF, P_BLOCKED] = ['71', '72', '73', '74', '75', '76', '77', '78', '79'].map(key);
+const member = (author, name, friend, extra = {}) => ({ author, name, machine: key('f9'), self: false, link: 'ready', blocked: false, friend, ...extra });
+function friendData({ certActive = true, incoming = [], states } = {}) {
+  const base = snapshot({ certActive });
+  base.groups[0].members = [
+    member(ME, '我自己', null, { self: true, link: null }),
+    member(BOB, 'Bob', { status: 'friend' }),
+    member(P_NONE, '路人甲', { status: 'none' }),
+    member(P_NOKEY, '路人乙', { status: 'no_inbox_key' }),
+    member(P_OUT, '路人丙', { status: 'outgoing', requestId: REQ2, expires: 1_800_000_000_000 }),
+    member(P_CONN, '路人丁', { status: 'connecting', requestId: REQ2, expires: 1_800_000_000_000 }),
+    member(P_INV, '路人戊', { status: 'invited', requestId: REQ2, expires: 1_800_000_000_000 }),
+    member(P_IN, '路人己', { status: 'incoming', requestId: REQ, expires: 1_800_000_000_000 }),
+    member(P_EXP, '路人庚', { status: 'expired', requestId: REQ2, expires: 1_700_000_000_000 }),
+    member(P_CONF, '路人辛', { status: 'conflict', error: '同名通道没有认证对方' }),
+    member(P_BLOCKED, '路人壬', { status: 'none' }, { blocked: true }),
+  ];
+  base.groups[0].incoming = incoming;
+  base.groups[1].members[0].friend = null;
+  return states ? Object.assign(base, states) : base;
+}
+const incomingOne = { requestId: REQ, requester: P_IN, name: '路人己', expires: 4_000_000_000_000, receivedAt: 1 };
+const envelope = { v: 1, header: { requestId: REQ }, ciphertext: 'sealed' };
+const sealed = { async seal({ machine, request }) { return { machine, request, envelope }; } };
+const writesOf = log => log.sent.filter(one => !['groupSnapshot'].includes(one.msg.type));
+const request = { id: REQ, author: P_IN, body: { recipientPublicKey: 'pk' } };
+
+test('成员的加好友状态：每种状态给明确文案与对应操作，本人、已拉黑成员、已退群不显示', async t => {
+  const { page, log } = await open(t, { data: friendData() });
+  await openGroup(page, '小组');
+  const text = page.text();
+  for (const expected of ['已互为好友', '等待对方同步收件密钥', '已发送申请，等待对方同意', '正在建立直连…', '已同意，等待对方连接', '对方申请加你', '申请已过期', '直连通道冲突，没有建立好友', '同名通道没有认证对方'])
+    assert.ok(text.includes(expected), `页面里要有：${expected}`);
+  assert.deepEqual([buttons(page, '加好友').length, buttons(page, '重新发起').length, buttons(page, '同意加好友').length], [1, 1, 1], '各状态只有各自的入口');
+  assert.ok(!text.includes('none'), '没有申请时只给按钮，不露状态码');
+  assert.deepEqual(writesOf(log), []);
+  // 已被拉黑的成员（路人壬 none）没有「加好友」：全页只有路人甲那一个。
+  assert.ok(text.includes('路人壬') && text.includes('已拉黑'));
+});
+
+test('发起好友申请：加好友 / 重新发起发 friend-request-send，按返回状态提示（已发出、已是好友、对方先申请）', async t => {
+  const results = [{ status: 'requested', requestId: REQ2, expires: 1 }, { status: 'already_friend' }, { status: 'incoming_pending', requestId: REQ, group: GROUP, expires: 1 }, { status: 'outgoing', requestId: REQ2, expires: 1 }];
+  const { page, log } = await open(t, { data: friendData(), answer: { 'friend-request-send': () => ({ result: results.shift(), snapshot: friendData() }) } });
+  await openGroup(page, '小组');
+  await click(page, '加好友');
+  assert.ok(page.text().includes('好友申请已发出，等待对方同意'));
+  await click(page, '加好友');
+  assert.ok(page.text().includes('你们已经是好友'));
+  await click(page, '重新发起');
+  assert.ok(page.text().includes('对方已先申请加你，请在「收到的好友申请」里同意'));
+  await click(page, '加好友');
+  assert.ok(page.text().includes('已有一条申请在等待对方同意'));
+  assert.deepEqual(sentOf(log, 'friend-request-send'), [[{ group: GROUP, targetAuthor: P_NONE }, 'a'], [{ group: GROUP, targetAuthor: P_NONE }, 'a'],
+    [{ group: GROUP, targetAuthor: P_EXP }, 'a'], [{ group: GROUP, targetAuthor: P_NONE }, 'a']]);
+});
+
+test('发起申请被拒：把原因写出来，不静默', async t => {
+  const { page } = await open(t, { data: friendData(), answer: { 'friend-request-send': () => { throw new Error('等待对方同步收件公钥，稍后再试'); } } });
+  await openGroup(page, '小组');
+  await click(page, '加好友');
+  assert.ok(page.text().includes('等待对方同步收件公钥，稍后再试'));
+});
+
+test('收到的好友申请区：申请人、群、有效期与同意 / 忽略；忽略发 friend-request-dismiss，证书失效时同意停用', async t => {
+  const { page, log } = await open(t, { data: friendData({ incoming: [incomingOne] }) });
+  const text = page.text();
+  for (const expected of ['收到的好友申请', '路人己', '来自群「小组」', '有效至']) assert.ok(text.includes(expected), `页面里要有：${expected}`);
+  await click(page, '忽略');
+  assert.deepEqual(sentOf(log, 'friend-request-dismiss'), [[{ group: GROUP, requestId: REQ }, 'a']]);
+  assert.ok(page.text().includes('已忽略该好友申请'));
+  const off = await open(t, { data: friendData({ certActive: false, incoming: [incomingOne] }), seal: sealed.seal });
+  for (const node of buttons(off.page, '同意加好友').concat(buttons(off.page, '加好友'))) assert.ok(disabled(node));
+});
+
+test('同意好友申请：先 prepare 取回核验原件，交 sealFriendInvite({ machine, request })，再把封套提交给同一台，提示已发送并刷新为已同意', async t => {
+  let status = 'incoming';
+  const calls = [];
+  const data = () => { const d = friendData({ incoming: status === 'incoming' ? [incomingOne] : [] }); d.groups[0].members.find(m => m.author === P_IN).friend = { status, requestId: REQ, expires: 4_000_000_000_000 }; return d; };
+  const { page, log } = await open(t, { machines: [A, B], machine: B, data: data(), answer: {
+    groupSnapshot: () => data(),
+    'friend-request-prepare': msg => ({ request, group: msg.group, requestId: msg.requestId, requester: P_IN, expires: 1 }),
+    'friend-request-approve': () => { status = 'invited'; return { result: { requestId: REQ, status: 'invited' }, snapshot: data() }; },
+  }, seal: async input => { calls.push(input); return envelope; } });
+  await click(page, '同意加好友', 0);
+  assert.deepEqual(calls, [{ machine: 'b', request }]);
+  await openGroup(page, '小组');
+  assert.deepEqual(writesOf(log).map(one => [one.msg.type, one.machine]), [['friend-request-prepare', 'b'], ['friend-request-approve', 'b']]);
+  assert.deepEqual(sentOf(log, 'friend-request-prepare'), [[{ group: GROUP, requestId: REQ }, 'b']]);
+  assert.deepEqual(sentOf(log, 'friend-request-approve'), [[{ group: GROUP, requestId: REQ, envelope }, 'b']]);
+  assert.ok(page.text().includes('已发送加密好友邀请，等待对方自动连接'));
+  assert.ok(page.text().includes('已同意，等待对方连接'));
+  assert.ok(!page.text().includes('收到的好友申请'), '已同意的申请不再待审');
+});
+
+test('无凭据设备（not_found）：申请保留在待审列表并显示客户端给的提示，不向后端写入；换到有凭据的客户端对同一申请同意成功', async t => {
+  const data = () => friendData({ incoming: [incomingOne] });
+  const backend = { 'friend-request-prepare': msg => ({ request, group: msg.group, requestId: msg.requestId, requester: P_IN, expires: 1 }),
+    'friend-request-approve': () => ({ result: { requestId: REQ, status: 'invited' }, snapshot: data() }) };
+  const first = await open(t, { data: data(), answer: backend, seal: async () => { throw Object.assign(new Error('这台设备没有该网络的管理凭据，请在 Mac 上操作'), { code: 'not_found' }); } });
+  await click(first.page, '同意加好友', 0);
+  assert.ok(first.page.text().includes('这台设备没有该网络的管理凭据，请在 Mac 上操作'));
+  assert.ok(first.page.text().includes('收到的好友申请') && first.page.text().includes('路人己'), '申请仍待审');
+  assert.deepEqual(sentOf(first.log, 'friend-request-approve'), []);
+  assert.ok(!disabled(buttons(first.page, '同意加好友')[0]), '按钮恢复可点');
+  // 没带提示文字时回退到固定提示。
+  const bare = await open(t, { data: data(), answer: backend, seal: async () => { throw Object.assign(new Error(''), { code: 'not_found' }); } });
+  await click(bare.page, '同意加好友', 0);
+  assert.ok(bare.page.text().includes('请在保存该网络管理凭据的 Mac 或 iPhone 上打开同一申请并同意。'));
+  // 第二台有凭据的客户端接手同一申请。
+  const second = await open(t, { data: data(), answer: backend, seal: async () => envelope });
+  await click(second.page, '同意加好友', 0);
+  assert.deepEqual(sentOf(second.log, 'friend-request-approve'), [[{ group: GROUP, requestId: REQ, envelope }, 'a']]);
+  assert.ok(second.page.text().includes('已发送加密好友邀请，等待对方自动连接'));
+});
+
+test('取消（canceled）：温和提示、申请保留、不向后端提交；其他错误码展示说明并重读快照', async t => {
+  const data = () => friendData({ incoming: [incomingOne] });
+  const answer = { 'friend-request-prepare': msg => ({ request, group: msg.group, requestId: msg.requestId, requester: P_IN, expires: 1 }) };
+  const canceled = await open(t, { data: data(), answer, seal: async () => { throw Object.assign(new Error('用户取消'), { code: 'canceled' }); } });
+  await click(canceled.page, '同意加好友', 0);
+  assert.ok(canceled.page.text().includes('已取消，好友申请仍保留，可稍后再同意。'));
+  assert.ok(canceled.page.text().includes('收到的好友申请'));
+  assert.deepEqual(sentOf(canceled.log, 'friend-request-approve'), []);
+  for (const code of ['forbidden', 'invalid_input', 'service_unavailable', 'unsupported']) {
+    const failed = await open(t, { data: data(), answer, seal: async () => { throw Object.assign(new Error(`失败：${code}`), { code }); } });
+    await click(failed.page, '同意加好友', 0);
+    assert.ok(failed.page.text().includes(`失败：${code}`));
+    assert.deepEqual(sentOf(failed.log, 'friend-request-approve'), []);
+    assert.equal(sentOf(failed.log, 'groupSnapshot').length, 2, '失败后重读快照');
+  }
+});
+
+test('旧客户端缺少 window.coda.sealFriendInvite：提示升级，不发任何写请求（也不 prepare）', async t => {
+  const { page, log } = await open(t, { data: friendData({ incoming: [incomingOne] }) });
+  await click(page, '同意加好友', 0);
+  await openGroup(page, '小组');
+  await click(page, '同意加好友', 1);
+  assert.ok(page.text().includes('当前客户端版本不支持群内免扫码同意好友申请，请升级 Coda 客户端后再试。'));
+  assert.deepEqual(writesOf(log), []);
+  assert.ok(!disabled(buttons(page, '同意加好友')[0]));
+});
+
+test('审批途中切了机器：封套仍只提交给原来那台，别台页面不显示这次的提示', async t => {
+  const wait = deferred();
+  const { page, log } = await open(t, { machines: [A, B], machine: B, data: friendData({ incoming: [incomingOne] }), answer: {
+    'friend-request-prepare': msg => ({ request, group: msg.group, requestId: msg.requestId, requester: P_IN, expires: 1 }),
+    'friend-request-approve': () => ({ result: { requestId: REQ, status: 'invited' }, snapshot: null }),
+  }, seal: () => wait.promise });
+  await click(page, '同意加好友', 0);
+  const select = page.all(n => n.tag === 'select')[0];
+  select.value = 'a';
+  select.fire('change');
+  await flush();
+  wait.resolve(envelope);
+  await flush();
+  assert.deepEqual(sentOf(log, 'friend-request-approve'), [[{ group: GROUP, requestId: REQ, envelope }, 'b']]);
+  assert.ok(!page.text().includes('已发送加密好友邀请'));
+});
+
+test('加好友相关外来文字只当文字，页面源码不用 innerHTML 一类写法', async t => {
+  const data = friendData({ incoming: [{ ...incomingOne, name: BAD }] });
+  data.groups[0].members.find(m => m.author === P_CONF).friend.error = BAD;
+  const { page } = await open(t, { data, answer: { 'friend-request-dismiss': () => { throw new Error(BAD); } } });
+  await openGroup(page, '小组');
+  await click(page, '忽略');
+  assert.ok(page.text().split(BAD).length >= 4);
+  assert.equal(page.all(n => n.tag === 'img').length, 0);
+  const source = await readFile(new URL('../../../plugins/friend-chat/view/app.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
+});
+
+test('切到运行旧版好友对话的机器：旧快照的群没有 incoming、成员没有 friend，页面照常渲染，没有加好友入口', async t => {
+  const old = snapshot();
+  const { page } = await open(t, { machines: [A, B], machine: A, answer: { groupSnapshot: (_, machine) => (machine === 'b' ? old : friendData({ incoming: [incomingOne] })) } });
+  for (const info of old.groups) { delete info.incoming; for (const one of info.members) delete one.friend; }
+  assert.ok(page.text().includes('收到的好友申请'));
+  const select = page.all(n => n.tag === 'select')[0];
+  select.value = 'b';
+  select.fire('change');
+  await flush();
+  assert.ok(page.text().includes('我的群聊') && page.text().includes('小组'), '旧版快照照常渲染');
+  assert.ok(!page.text().includes('收到的好友申请'));
+  await openGroup(page, '小组');
+  assert.equal(buttons(page, '加好友').length + buttons(page, '同意加好友').length, 0);
+});
+
+test('写入已成功但回包的快照读失败（snapshotError）：页面照成功处理，给成功提示并重读快照核对', async t => {
+  const results = { 'friend-request-send': { status: 'requested', requestId: REQ2, expires: 1 }, 'friend-request-approve': { requestId: REQ, status: 'invited' }, 'friend-request-dismiss': { requestId: REQ, status: 'dismissed' } };
+  const answer = Object.fromEntries(Object.entries(results).map(([type, result]) => [type, () => ({ result, snapshotError: '读快照失败' })]));
+  answer['friend-request-prepare'] = msg => ({ request, group: msg.group, requestId: msg.requestId, requester: P_IN, expires: 1 });
+  const { page, log } = await open(t, { data: friendData({ incoming: [incomingOne] }), answer, seal: async () => envelope });
+  await openGroup(page, '小组');
+  const reads = () => sentOf(log, 'groupSnapshot').length;
+  let before = reads();
+  await click(page, '加好友');
+  assert.ok(page.text().includes('好友申请已发出，等待对方同意') && !page.text().includes('读快照失败'));
+  assert.equal(reads(), before + 1);
+  before = reads();
+  await click(page, '同意加好友', 0);
+  assert.ok(page.text().includes('已发送加密好友邀请，等待对方自动连接'));
+  assert.equal(reads(), before + 1);
+  before = reads();
+  await click(page, '忽略');
+  assert.ok(page.text().includes('已忽略该好友申请'));
+  assert.equal(reads(), before + 1);
 });
