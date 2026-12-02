@@ -1,4 +1,4 @@
-// 群内多跳隧道的纯路由（无 I/O）：按各活跃成员当前任期的邻居快照建双向邻接图，确定性 BFS 求最短源路由。
+// 群内多跳隧道的纯路由（无 I/O）：按各活跃成员当前任期的邻居快照建双向邻接图，确定性地求最短简单源路由（可排除断边与已试过的整条路径）。
 // - 节点是钉死的 `{ author, machine }`：同一作者换了机器，旧边不认；
 // - 边只在双方的快照互相列出对方时才有（单边公布不建边）；
 // - 本机出发的第一跳另须是本机 Accord 里实际绑定的直连好友（机器一致、无冲突、未拉黑；对方 24h 证书过期照样算）。
@@ -51,29 +51,45 @@ export function buildGroupGraph({ groupState, selfAuthor, selfMachine, friends =
   return { self, nodes, adjacency };
 }
 
+/** 一条完整路径 `[self, hop1, ..., target]` 的签名：各节点作者按序用 `\0` 连接。 */
+export const routeKey = fullRoute => fullRoute.map(node => node.author).join('\0');
+
 /**
- * 从本机到 `targetAuthor` 的最短路：BFS，每个节点的邻居按作者字典序遍历，结果确定；至多 `maxEdges` 条边，跳过 `excludedEdges`（edgeKey）。
+ * 从本机到 `targetAuthor` 的确定性最短简单路径：边数最少者优先，同长按途经作者逐个字典序比较取最小（与按字典序遍历邻居的 BFS 结果一致）；
+ * 至多 `maxEdges` 条边，不走 `excludedEdges`（edgeKey）里的边，跳过签名在 `excludedRoutes`（routeKey）里的整条路径。
  * 给 `{ route: [hop1, ..., target], fullRoute: [self, hop1, ..., target] }`（节点都是 `{ author, machine }`），不可达给 null。
  */
-export function findShortestGroupRoute({ graph, selfAuthor, targetAuthor, maxEdges = MAX_ROUTE_EDGES, excludedEdges = new Set() }) {
+export function findShortestGroupRoute({ graph, selfAuthor, targetAuthor, maxEdges = MAX_ROUTE_EDGES, excludedEdges = new Set(), excludedRoutes = new Set() }) {
   if (!graph.self || graph.self.author !== selfAuthor || !graph.nodes.has(targetAuthor) || targetAuthor === selfAuthor) return null;
-  const parent = new Map([[selfAuthor, null]]);
-  let frontier = [selfAuthor];
-  for (let depth = 0; depth < maxEdges && frontier.length && !parent.has(targetAuthor); depth++) {
+  const usable = (u, v) => !excludedEdges.has(edgeKey(u, v));
+  // 各节点到目标的边数（只走可用边），用来剪掉凑不够步数到达目标的分支。
+  const distance = new Map([[targetAuthor, 0]]);
+  for (let frontier = [targetAuthor], depth = 1; depth <= maxEdges && frontier.length; depth++) {
     const next = [];
-    for (const u of frontier) {
-      for (const v of graph.adjacency.get(u)) {
-        if (parent.has(v) || excludedEdges.has(edgeKey(u, v))) continue;
-        parent.set(v, u);
-        next.push(v);
-      }
-    }
+    for (const u of frontier) for (const v of graph.adjacency.get(u)) if (!distance.has(v) && usable(u, v)) { distance.set(v, depth); next.push(v); }
     frontier = next;
   }
-  if (!parent.has(targetAuthor)) return null;
-  const fullRoute = [];
-  for (let at = targetAuthor; at !== null; at = parent.get(at)) fullRoute.unshift(graph.nodes.get(at));
-  return { route: fullRoute.slice(1), fullRoute };
+  if (!distance.has(selfAuthor)) return null;
+  // 按边数从小到大逐层加深，邻居按字典序深搜，第一条不在 excludedRoutes 里的就是答案。
+  const path = [selfAuthor];
+  const search = budget => {
+    const u = path.at(-1);
+    if (u === targetAuthor) return !excludedRoutes.has(path.join('\0'));
+    for (const v of graph.adjacency.get(u)) {
+      if (path.includes(v) || !usable(u, v) || !(distance.get(v) <= budget - 1)) continue;
+      path.push(v);
+      if (search(budget - 1)) return true;
+      path.pop();
+    }
+    return false;
+  };
+  for (let edges = distance.get(selfAuthor); edges <= maxEdges; edges++) {
+    if (search(edges)) {
+      const fullRoute = path.map(author => graph.nodes.get(author));
+      return { route: fullRoute.slice(1), fullRoute };
+    }
+  }
+  return null;
 }
 
 /**

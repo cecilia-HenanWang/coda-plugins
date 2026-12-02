@@ -2,13 +2,14 @@
 // 全局拉黑名单直接读本机 Accord 的原始 status.blocked（含不是好友的公钥），只在这里读写，不进 friends/machine@1。
 import { identityTitles, isAuthor } from '@coda-console/protocol/accord';
 import { ACCORD, accordView, invitees } from './group-accord.mjs';
-import { MAX_ATTACHMENT_BYTES } from './group-attachments.mjs';
+import { CHUNK_BYTES } from './group-attachments.mjs';
 import { isGroupId } from './group-events.mjs';
 import { resolveAccordPeers } from './identity.mjs';
 
 const PROVIDE = 'friend-chat.provideSessions';
-// 不用重复分组：十几 MiB 的输入上回溯会爆正则栈；长度另核是 4 的倍数。
-const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/, MAX_BASE64 = Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4;
+// 附件正文按块进出：每块原始至多 48 KiB（base64 至多 64 KiB），请求与返回都远低于 128 KiB 的页面消息与 1 MiB 的 coda.self 返回上限。
+// 不用重复分组，免得长输入上回溯；长度另核是 4 的倍数。
+const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/, MAX_CHUNK_BASE64 = Math.ceil(CHUNK_BYTES / 3) * 4;
 
 /** `coda`：插件宿主；`groups`：群引擎。返回 `{ 动作名: (input) => 结果 }`。 */
 export function createGroupViewBridge(coda, groups) {
@@ -24,6 +25,14 @@ export function createGroupViewBridge(coda, groups) {
   const authorOf = input => {
     if (!isAuthor(input?.author)) throw fail('invalid_input', '须为 ed25519:… 公钥');
     return input.author;
+  };
+  // 一块 base64 正文：标准 base64（长度为 4 的倍数），解码后 1 字节到 48 KiB。
+  const chunkOf = (value, what) => {
+    const problem = () => fail('invalid_input', `${what}须为 base64，解码后 1 字节到 ${CHUNK_BYTES} 字节`);
+    if (typeof value !== 'string' || !value || value.length % 4 !== 0 || value.length > MAX_CHUNK_BASE64 || !BASE64.test(value)) throw problem();
+    const bytes = Buffer.from(value, 'base64');
+    if (bytes.length < 1 || bytes.length > CHUNK_BYTES) throw problem();
+    return bytes;
   };
 
   // 页面只拿到状态、申请 ID、期限与冲突原因。
@@ -109,23 +118,34 @@ export function createGroupViewBridge(coda, groups) {
       const group = groupId(input);
       return committed(await groups.dismissFriendRequest(group, text(input?.requestId, '申请 ID')));
     },
-    // 群内多跳隧道：到群友的最短路、把附件分享给群、经隧道向群友取附件；附件正文按 base64 进出，至多 16 MiB。
+    // 群内多跳隧道：到群友的最短路、把附件分享给群、经隧道向群友取附件。附件正文只按 base64 小块进出（见 CHUNK_BYTES），
+    // 不收页面给的磁盘路径；大附件分块登记，取回的先落本机下载缓存，再分段读回。
     async groupRoutes(input) {
       const group = groupId(input);
       return groups.listGroupRoutes(group, input.targetAuthor === undefined ? undefined : authorOf({ author: input.targetAuthor }));
     },
     async registerGroupAttachment(input) {
-      const group = groupId(input), data = input.data;
-      const problem = () => fail('invalid_input', `附件须为 base64，解码后 1 字节到 ${MAX_ATTACHMENT_BYTES} 字节`);
-      if (typeof data !== 'string' || !data || data.length % 4 !== 0 || data.length > MAX_BASE64 || !BASE64.test(data)) throw problem();
-      const bytes = Buffer.from(data, 'base64');
-      if (bytes.length < 1 || bytes.length > MAX_ATTACHMENT_BYTES) throw problem();
-      return groups.registerGroupAttachment({ group, bytes, name: input.name, mime: input.mime });
+      const group = groupId(input);
+      return groups.registerGroupAttachment({ group, bytes: chunkOf(input.bytesBase64, '附件'), name: input.name, mime: input.mime });
     },
+    async beginGroupAttachment(input) {
+      const group = groupId(input);
+      return groups.beginGroupAttachment({ group, size: input.size, sha256: input.sha256, name: input.name, mime: input.mime });
+    },
+    async appendGroupAttachment(input) {
+      const uploadId = text(input?.uploadId, '上传 ID');
+      return groups.appendGroupAttachment({ uploadId, offset: input.offset, bytes: chunkOf(input.bytesBase64, '这一块') });
+    },
+    commitGroupAttachment: async input => groups.commitGroupAttachment({ uploadId: text(input?.uploadId, '上传 ID') }),
     async fetchGroupAttachment(input) {
       const group = groupId(input), fromAuthor = authorOf({ author: input.fromAuthor });
-      const { sha256, size, bytes } = await groups.fetchGroupAttachment({ group, fromAuthor, sha256: input.sha256 });
-      return { sha256, size, data: bytes.toString('base64') };
+      const { sha256, size } = await groups.cacheGroupAttachment({ group, fromAuthor, sha256: input.sha256 });
+      return { sha256, size, chunkBytes: CHUNK_BYTES };
+    },
+    async readGroupAttachmentChunk(input) {
+      const group = groupId(input);
+      const { offset, size, eof, bytes } = await groups.readGroupAttachmentChunk({ group, sha256: input.sha256, offset: input.offset, length: input.length });
+      return { offset, size, eof, bytesBase64: bytes.toString('base64') };
     },
   };
 }

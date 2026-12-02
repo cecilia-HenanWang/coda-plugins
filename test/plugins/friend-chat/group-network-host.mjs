@@ -14,8 +14,9 @@
 // `extraFriends` 是额外的好友条目（如同一个人另一台机器的通道）。
 // 每端另有本机的 coda/machine@1 记录（ID 即 `machineId`），`sealInvite` 照主仓 SpaceDirectory 把它写进邀请 header 的 issuerMachine，
 // 邀请期限照 SpaceDirectory.friendInvitation 从审批时刻起算 24 小时；`renew(hours)` 给本端换一张从此刻起算的新证书。
-// 群内多跳隧道另模拟 Level 43 的 `serveTunnel` / `openTunnel`（见 openTunnel）：源与终点须持有效 24h 证书，逐跳核对实际的直连好友绑定
-// （中继证书过期照样按绑定放行），每个中间跳问它登记的 `relay`、终点只拿端到端源身份问 `authorize`，放行后给一对半关闭双工流；
+// 群内多跳隧道另模拟 Level 43 的 `serveTunnel` / `openTunnel`（见 openTunnel）：源与终点须持有效 24h 证书，严格逐跳推进：到了一跳先核对
+// 来路的直连好友绑定（中继证书过期照样按绑定放行），中间跳再问它登记的 `relay`，放行了才拨下一跳；终点只拿端到端源身份问 `authorize`，
+// 放行后给一对半关闭双工流；`net.failEdge(a, b)` 让 a—b 这条边（好友绑定与邻居快照都不动）传输拨号失败，回 next_unavailable 与精确的 edge；
 // 中继交回的任期信号、拉黑、断网、解除好友、停机、经过的中继或终点撤回 `serveTunnel` 登记都立即强拆经过的隧道（两端收到 interrupted 错误，
 // 不是正常 EOF）；这些在拨号途中（等中继、等 authorize）发生的，拨号直接失败、不调 handle。
 // `net.wire` 是传输钩子（延迟、篡改、提前结束或截断），`net.tunnels` 记每次拨号与结果，各端 `tunnelSeen` 记 relay / authorize / handle 的调用。
@@ -74,6 +75,8 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
   // events：好友单聊的 friend-chat/event 记录（账本），本端看得到作者是它或在 audience 里的。
   // tunnels：每次隧道拨号 `{ id, from, route（各跳名字）, result（'ok' 或错误码）, edge?, trace }`；active：还开着的隧道。
   const net = { clock, nodes, log, cards, events: [], tunnels: [], active: new Set(), wire: null };
+  // 注入了传输故障的边（两端名字排序后用 `\0` 连接）。
+  const failedEdges = new Set(), pairKey = (a, b) => [a.name, b.name].sort().join('\0');
   const certActive = node => clock.now() >= node.cert.from && clock.now() <= node.cert.until;
   const blocks = (node, other) => node.blocked.has(other.root) || node.blocked.has(other.machine);
   const cutPipes = test => { for (const pipe of [...pipes]) if (test(pipe)) pipe.ctrl.abort(fail('interrupted', '连接断了', 'unknown')); };
@@ -264,8 +267,9 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
 
   /**
    * `from` 拨隧道：`route` 是 `[hop1, …, target]`（各为 `{ author, machine }`），`endpoint` 是 `{ plugin, name }`，多跳须带 `policy`。
-   * 先逐条核对边：不通（见 linked）给 `next_unavailable`（`edge` 从 0 起算）；再依次问中间跳的 `relay(opening, { signal })`，拒绝或没登记给 denied；
-   * 终点证书无效、拉黑了路径上的人或 `authorize(peer)` 不是 true 给 denied，端点没登记给 endpoint_unavailable。以上都是 `effects: 'none'`。
+   * 严格逐跳推进：拨到第 i 跳时，前一跳到它的边不通（见 linked，或被 failEdge 注入了传输故障）给 `next_unavailable`（`edge` 是 i - 1，从 0 起算）；
+   * 到了这一跳，它拉黑了路上已有的人（或被拉黑）给 denied；中间跳再问它的 `relay(opening, { signal })`，拒绝或没登记给 denied，放行了才拨下一跳。
+   * 终点证书无效或 `authorize(peer)` 不是 true 给 denied，端点没登记给 endpoint_unavailable。以上都是 `effects: 'none'`。
    * `skipRelays` 为真时不问中继（测试模拟绕过中继策略直通终点），边照样逐跳核对。
    * 隧道从拨号一开始就登记在 `net.active`（`regs` 是经手的中继与终点的 `serveTunnel` 登记）：取消 `signal`、拉黑、撤销与撤回登记随时强拆它；
    * 每次等完中继、authorize 都复查，已失效就拒绝（取消给 aborted，其余给 denied），不调 handle、不交出流。
@@ -278,7 +282,8 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
       || typeof endpoint?.plugin !== 'string' || typeof endpoint?.name !== 'string') throw refuse('invalid_opening', '隧道请求不合法');
     if (!certActive(from)) throw refuse('no_cert', '本机个人证书无效');
     if (!from.online || !from.engine) throw refuse('service_unavailable', '本机还没连上网络');
-    const source = pinnedOf(from), target = route.at(-1), path = [from], ctrl = new AbortController();
+    const hopOf = hop => ({ author: hop?.author, machine: hop?.machine });
+    const source = pinnedOf(from), target = hopOf(route.at(-1)), path = [from], ctrl = new AbortController();
     const tunnel = { id: record.id, path, ctrl, trace: record.trace, regs: new Set(), sides: null };
     tunnel.cut = error => {
       if (ctrl.signal.aborted) return;
@@ -295,27 +300,26 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
       if (signal?.aborted) throw refuse('aborted', '拨号已取消');
       if (ctrl.signal.aborted || path.some(node => path.some(one => blocks(node, one)))) throw refuse('denied', '拨号途中被撤销');
     };
-    for (let edge = 0; edge < route.length; edge++) {
-      const next = nodeOf(route[edge]);
-      if (!next || path.includes(next) || !linked(path.at(-1), next)) throw refuse('next_unavailable', '这一跳不通', { edge });
-      path.push(next);
-    }
-    // 经过的每一跳（中继与终点）都不放行它拉黑了的人。
-    if (path.some(node => path.some(one => blocks(node, one)))) throw refuse('denied', '对方拒绝');
     net.active.add(tunnel);
-    // 登记之后的开通阶段：拒绝或回调同步抛错、返回 rejected Promise，都先清掉在途隧道，再原样抛出。
+    // 开通阶段：拒绝或回调同步抛错、返回 rejected Promise，都先清掉在途隧道，再原样抛出。
     let peer, served, end;
     try {
       if (signal) revokeOn(signal);
       recheck();
-      for (let hopIndex = 1; hopIndex < path.length - 1 && !skipRelays; hopIndex++) {
-        const next = path[hopIndex];
-        const opening = { tunnelId: record.id, source, target: structuredClone(target), prevHop: pinnedOf(path[hopIndex - 1]), nextHop: pinnedOf(path[hopIndex + 1]),
-          route: path.map(pinnedOf), hopIndex, endpoint: structuredClone(endpoint), ...(policy === undefined ? {} : { policy }), ...(context === undefined ? {} : { context }) };
-        next.tunnelSeen.relay.push(opening);
-        if (!next.tunnel?.relay) throw refuse('denied', '中继不放行');
-        tunnel.regs.add(next.tunnelReg);
-        const decision = await next.tunnel.relay(opening, { signal: ctrl.signal });
+      for (let hop = 1; hop <= route.length; hop++) {
+        // 前一跳拨向这一跳：传输不通（下线、没互为好友或绑定对不上、注入的断边）。
+        const prev = path.at(-1), here = nodeOf(route[hop - 1]);
+        if (!here || path.includes(here) || !linked(prev, here) || failedEdges.has(pairKey(prev, here))) throw refuse('next_unavailable', '这一跳不通', { edge: hop - 1 });
+        path.push(here);
+        // 到了这一跳：它不放行它拉黑了的人，路上已有的人拉黑了它也不行。
+        if (path.some(one => blocks(here, one) || blocks(one, here))) throw refuse('denied', '对方拒绝');
+        if (hop === route.length || skipRelays) continue;
+        const opening = { tunnelId: record.id, source, target: structuredClone(target), prevHop: pinnedOf(prev), nextHop: hopOf(route[hop]),
+          route: [source, ...route.map(hopOf)], hopIndex: hop, endpoint: structuredClone(endpoint), ...(policy === undefined ? {} : { policy }), ...(context === undefined ? {} : { context }) };
+        here.tunnelSeen.relay.push(opening);
+        if (!here.tunnel?.relay) throw refuse('denied', '中继不放行');
+        tunnel.regs.add(here.tunnelReg);
+        const decision = await here.tunnel.relay(opening, { signal: ctrl.signal });
         if (decision?.signal) revokeOn(decision.signal);
         recheck();
         if (decision !== true && decision?.allow !== true) throw refuse('denied', '中继不放行');
@@ -419,8 +423,9 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
       cert.sig = signText(node.keys.root.privateKey, canonicalJson({ key: node.machine, from: cert.from, until: cert.until }));
       notify(node);
     };
-    node.rebind = () => {
-      node.keys.root = keypair();
+    // 给了 `root`（之前的 `keys.root`）就换回那个身份。
+    node.rebind = (root = keypair()) => {
+      node.keys.root = root;
       node.root = node.keys.root.key;
       cert.sig = signText(node.keys.root.privateKey, canonicalJson({ key: node.machine, from: cert.from, until: cert.until }));
     };
@@ -479,6 +484,11 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     cutTunnels(tunnel => tunnel.path.some((one, i) => (one === a && tunnel.path[i + 1] === b) || (one === b && tunnel.path[i + 1] === a)));
     notify(a);
     notify(b);
+  };
+  // a—b 这条边传输拨号失败（好友绑定、邻居快照都不动）：之后经它的拨号回 next_unavailable，已开着的经它的隧道强拆。
+  net.failEdge = (a, b) => {
+    failedEdges.add(pairKey(a, b));
+    cutTunnels(tunnel => tunnel.path.some((one, i) => (one === a && tunnel.path[i + 1] === b) || (one === b && tunnel.path[i + 1] === a)));
   };
   // 这台的 Accord 记录变了（如名片这才发出去）：告诉它的监听。
   net.touch = node => notify(node);

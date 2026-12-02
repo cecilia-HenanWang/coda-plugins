@@ -13,7 +13,7 @@
 // 群内免扫码加好友（异步，经群日志逐跳转交，中继看不到明文）：邻居快照带本机长期收件公钥；C 把签好的 friend-invite-request 原件
 // 封给 A 的收件公钥发成 friend-request 事件，A 审批后把页面封好的 EnvelopeV1 发成 friend-invite 事件，C 用一次性私钥解开后
 // 在后台 accept + handshake 接成直连好友，互认后才销毁私钥。申请状态与私钥只在 0600 的私密状态里（见 group-store.mjs）。
-// 群内多跳隧道（group-tunnel.mjs）：按双向邻居图选路、为在籍群放行中继（任期结束即断）、开放点对点附件端点；退群撤销本群附件授权。
+// 群内多跳隧道（group-tunnel.mjs）：按双向邻居图选路、为在籍群放行中继（任期结束即断）、开放点对点附件端点；退群撤销刚结束那一任期的附件授权。
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { createGroupAttachments } from './group-attachments.mjs';
@@ -89,7 +89,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   // upgrading 按 linkId 记：同一对象的接入互认一次只跑一条。
   const seenFriend = new Set(), upgrading = new Set(), retryAt = new Map();
   // 群内多跳隧道（group-tunnel.mjs）：本机分享给各群的附件存在私有数据目录的 group-attachments 下。
-  const attachments = createGroupAttachments(join(stateDir, 'group-attachments'));
+  const attachments = createGroupAttachments(join(stateDir, 'group-attachments'), { now });
   const tunnels = createGroupTunnels(coda, { snapshot: routingView, attachments });
 
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
@@ -842,13 +842,17 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     await reconciling;
     closeAll();
     await Promise.allSettled([...background]);
+    await attachments.close();
     for (const timer of [retryTimer, announceTimer, expiryTimer]) if (timer !== null) clearTimer(timer);
     retryTimer = announceTimer = expiryTimer = null;
   }
   try {
     ({ id: syncRecordId } = await coda.put({ kind: GROUP_SYNC, key: SYNC_KEY }, { spec: {} }));
-    handles.push(await coda.stream(GROUP_SYNC, 'invite', onInvite), await coda.stream(GROUP_SYNC, 'sync', onSync), await coda.stream(GROUP_SYNC, 'events', onEvents),
-      await tunnels.serve());
+    // 每登记成功一条就记下：后面哪一步失败，stop() 都能撤回已登记的。
+    handles.push(await coda.stream(GROUP_SYNC, 'invite', onInvite));
+    handles.push(await coda.stream(GROUP_SYNC, 'sync', onSync));
+    handles.push(await coda.stream(GROUP_SYNC, 'events', onEvents));
+    handles.push(await tunnels.serve());
     // 首次载入失败要让启动方知道，不吞成一张空的群列表。
     const first = adopt(await coda.get(ACCORD));
     adopting = first.catch(() => {});
@@ -857,6 +861,12 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   } catch (e) { await stop(); throw e; }
 
   const refresh = async () => adoptSoon(await coda.get(ACCORD));
+  // 本机在 `group` 的本人当前任期 termHash；不在籍（或机器不是群里钉死的那台）给 invalid_state。
+  async function memberTerm(group) {
+    const term = await requireStore().term(group, root);
+    if (!term || !isMember(await store.info(group), root, self())) throw fail('invalid_state', '本机不是这个群的成员');
+    return term.hash;
+  }
   /** 群概况：`{ group, title, active, history（本地有过文本消息）, members, neighbors: { [author]: peers }, size }`，邻居只列没被拉黑的。 */
   async function getGroup(group) {
     const info = await requireStore().info(group);
@@ -947,7 +957,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
      * 与在途请求；leave 由后台补投给它们，各自确认入账才划掉。
      */
     async leaveGroup(group) {
-      const record = await lock(group, async () => {
+      const { leave: record, termHash } = await lock(group, async () => {
         const term = await requireStore().term(group, root);
         if (!term) throw fail('invalid_state', '本机不是这个群的成员');
         const info = await store.info(group);
@@ -956,13 +966,13 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
         // leave 已入账：旧任期立即断流（借道本机的中继与本机在服务的端点），不等下面落盘与撤销附件授权。
         tunnels.endGroup(group);
         await store.setMeta(group, { pendingLeavePeers: peers.map(peer => ({ ...peer, leaveHash })) });
-        return leave;
+        return { leave, termHash: term.hash };
       });
       for (const link of [...links.values()]) if (link.group === group) link.end();
       for (const sub of [...subscribers]) if (sub.group === group) sub.close();
       abortSends(one => one.group === group && !one.notice);
-      // 退群已生效：撤销附件授权失败不改变退群结果。
-      await attachments.revokeGroup(group).catch(() => {});
+      // 退群已生效：只撤销刚结束的这一任期的附件授权（同机另一个人身份在同群的不动），撤销失败不改变退群结果。
+      await attachments.revokeGroup(group, termHash).catch(() => {});
       reconcileSoon();
       return { id: record.id, hash: eventHash(record) };
     },
@@ -1154,13 +1164,36 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     },
     /** 把附件分享给本机在籍的群 `group`（授权绑定本人当前任期）：`{ group, bytes, name?, mime? }`，给 `{ sha256, size, name?, mime? }`。 */
     async registerGroupAttachment({ group, bytes, name, mime } = {}) {
-      // 先取任期：没有（已退群）直接报错；之后再看在籍与钉死机器，期间若退群又重入，登记到的旧任期授权本就不生效。
-      const term = await requireStore().term(group, root);
-      if (!term || !isMember(await store.info(group), root, self())) throw fail('invalid_state', '本机不是这个群的成员');
-      return attachments.register({ group, termHash: term.hash, bytes, name, mime });
+      // 先取任期：没有（已退群）直接报错；期间若退群又重入，登记到的旧任期授权本就不生效。
+      return attachments.register({ group, termHash: await memberTerm(group), bytes, name, mime });
     },
+    /**
+     * 分块分享附件（页面桥接用，每块至多 48 KiB）：`beginGroupAttachment({ group, size, sha256?, name?, mime? })` 给 `{ uploadId, chunkBytes }`，
+     * `appendGroupAttachment({ uploadId, offset, bytes })` 按序写块，`commitGroupAttachment({ uploadId })` 收满、摘要对上且本人仍在开始时那一任期
+     * 才登记，给 `{ sha256, size, name?, mime? }`。
+     */
+    async beginGroupAttachment({ group, size, sha256, name, mime } = {}) {
+      return attachments.beginUpload({ group, termHash: await memberTerm(group), size, sha256, name, mime });
+    },
+    appendGroupAttachment: ({ uploadId, offset, bytes } = {}) => attachments.appendUpload({ uploadId, offset, bytes }),
+    commitGroupAttachment: ({ uploadId } = {}) => attachments.commitUpload({ uploadId, termOf: group => memberTerm(group).catch(() => null) }),
     /** 经群内隧道向群友 `fromAuthor` 取附件：`{ group, fromAuthor, sha256, signal? }`，给 `{ sha256, size, bytes }`。 */
     fetchGroupAttachment: options => tunnels.fetchGroupAttachment(options),
+    /**
+     * 经群内隧道向群友 `fromAuthor` 取附件、流式写进本机下载缓存，校验通过才原子放入并授权本人当前任期读回：`{ group, fromAuthor, sha256, signal? }`，
+     * 给 `{ sha256, size }`；之后用 readGroupAttachmentChunk 分段读回。
+     */
+    async cacheGroupAttachment({ group, fromAuthor, sha256, signal } = {}) {
+      const termHash = await memberTerm(group), sink = await attachments.cacheWriter();
+      try {
+        const got = await tunnels.receiveGroupAttachment({ group, fromAuthor, sha256, signal }, chunk => sink.write(chunk));
+        return await sink.commit({ group, termHash, ...got });
+      } catch (e) { await sink.discard(); throw e; }
+    },
+    /** 从下载缓存分段读回本人当前任期在 `group` 取回过的附件：`{ group, sha256, offset, length（1 到 48 KiB） }`，给 `{ offset, size, eof, bytes }`。 */
+    async readGroupAttachmentChunk({ group, sha256, offset, length } = {}) {
+      return attachments.readChunk({ group, termHash: await memberTerm(group), sha256, offset, length });
+    },
     /** 经群内隧道拨群友的端点：`{ group, targetAuthor, endpoint, signal?, maxAttempts? }`，给 `Duplex`。 */
     openGroupTunnel: options => tunnels.openGroupTunnel(options),
 

@@ -1,12 +1,15 @@
-// 群内多跳隧道的多端集成验收：几台真实的 startGroupEngine 经 group-network-host.mjs 模拟的 Level 43 隧道（逐跳绑定核对、中继放行、
-// 终点独立认证、半关闭双工、任期信号与拉黑即断、传输故障注入）互相取附件。
+// 群内多跳隧道的多端集成验收：几台真实的 startGroupEngine 经 group-network-host.mjs 模拟的 Level 43 隧道（严格逐跳的绑定核对与中继放行、
+// 终点独立认证、半关闭双工、任期信号与拉黑即断、传输断边与传输故障注入）互相取附件；页面桥接经强制消息上限的包装通道分块收发。
 // 基本拓扑是菱形 A—B—C、A—D—C（A 与 C 不是直连好友），B 的个人公钥小于 D 的，所以 A 到 C 的首选路是 A-B-C。
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { test } from 'node:test';
+import { createGroupViewBridge } from '../../../plugins/friend-chat/lib/group-view-bridge.mjs';
 import { HOUR, groupNetwork, invite, until } from './group-network-host.mjs';
 
 const ENDPOINT = { plugin: 'friend-chat', name: 'attachment' }, POLICY = 'friend-chat';
+// 真实宿主的上限：页面消息（请求与回复）128 KiB，coda.self 的返回值 1 MiB。
+const PAGE_LIMIT = 128 * 1024, SELF_LIMIT = 1024 * 1024, CHUNK = 48 * 1024;
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const pinned = node => ({ author: node.root, machine: node.machine });
 const sorted = (...nodes) => nodes.map(node => node.root).sort();
@@ -28,6 +31,24 @@ async function diamond(t, { extra = [] } = {}) {
   const { routes } = await a.engine.listGroupRoutes(group, c.root);
   assert.deepEqual(routes, [{ target: pinned(c), route: [pinned(a), pinned(b), pinned(c)] }]);
   return { net, a, b, c, d, others, group };
+}
+
+/**
+ * 群管理页的动作经页面消息 / coda.self 调用的包装通道：请求与回复都按 JSON 过一道，超过 128 KiB 页面消息上限或 1 MiB self 返回上限即判失败。
+ * 给 `call(type, input)`。
+ */
+function channel(node) {
+  const bridge = createGroupViewBridge(node.coda, node.engine);
+  let rid = 0;
+  return async (type, input) => {
+    const request = JSON.stringify({ type, rid: `r${++rid}`, ...input });
+    assert.ok(Buffer.byteLength(request) <= PAGE_LIMIT, `${type} 请求 ${Buffer.byteLength(request)} 字节超过页面消息上限`);
+    const value = await bridge[type](JSON.parse(request));
+    assert.ok(Buffer.byteLength(JSON.stringify(value)) <= SELF_LIMIT, `${type} 返回超过 coda.self 上限`);
+    const reply = JSON.stringify({ type: 'reply', rid: `r${rid}`, ok: true, value });
+    assert.ok(Buffer.byteLength(reply) <= PAGE_LIMIT, `${type} 回复 ${Buffer.byteLength(reply)} 字节超过页面消息上限`);
+    return JSON.parse(reply).value;
+  };
 }
 
 /** 回传方向到 `at` 字节时挂起：`reached` 在挂起时兑现，`release()` 放行。 */
@@ -96,22 +117,31 @@ test('菱形多跳：A 经 B 取 C 的 256 KiB 以上随机附件，请求半关
   assert.equal(b.tunnelSeen.relay.length, 2);
 });
 
-test('断边换路：B—C 好友边断开而 A 还不知道，首选路 A-B-C 回 next_unavailable（edge 1）后排除断边重跑 BFS，经 A-D-C 取到', async t => {
+test('断边换路：B—C 传输断边（好友绑定与邻居快照都在），首选路 A-B-C 逐跳到 B、B 放行后拨 C 回 next_unavailable（edge 1），排除断边经 A-D-C 取到；真解除 B—C 好友绑定后 B 的 relay 拒放行，A 收到 denied、不换路', async t => {
   const { net, a, b, c, d, group } = await diamond(t);
   const bytes = randomBytes(300_000);
   const { sha256 } = await c.engine.registerGroupAttachment({ group, bytes });
-  // B、C 下一次重签邻居快照失败：A 手里还是旧图（B—C 仍是边）。
-  for (const node of [b, c]) node.faults.sign.push(Object.assign(new Error('暂不签'), { code: 'unavailable' }));
-  net.unfriend(b, c);
-  const { routes } = await a.engine.listGroupRoutes(group, c.root);
-  assert.deepEqual(routes[0].route, [pinned(a), pinned(b), pinned(c)]);
-
+  net.failEdge(b, c);
   const fetched = await a.engine.fetchGroupAttachment({ group, fromAuthor: c.root, sha256 });
   assert.ok(fetched.bytes.equals(bytes));
   assert.deepEqual(tunnelsOf(net), [{ route: [b.name, c.name], result: 'next_unavailable', edge: 1 }, { route: [d.name, c.name], result: 'ok' }]);
-  // 断边那次没到终点：C 只认证、处理过一次（经 D 那次）。
+  // 严格逐跳：B 先放行了，才去拨 C；断边那次没到终点，C 只认证、处理过一次（经 D 那次）。
+  assert.equal(b.tunnelSeen.relay.length, 1);
+  assert.equal(d.tunnelSeen.relay.length, 1);
   assert.equal(c.tunnelSeen.authorize.length, 1);
   assert.equal(c.tunnelSeen.handle.length, 1);
+
+  // 真解除 B—C 好友绑定，B、C 下一次重签邻居快照失败：A 手里还是旧图（首选仍是 A-B-C）。
+  for (const node of [b, c]) node.faults.sign.push(Object.assign(new Error('暂不签'), { code: 'unavailable' }));
+  net.unfriend(b, c);
+  await until(() => b.engine.reachability(group, pinned(c)) === 'none', 'B 看到 C 不再是直连好友');
+  assert.deepEqual((await a.engine.listGroupRoutes(group, c.root)).routes[0].route, [pinned(a), pinned(b), pinned(c)]);
+  const from = net.tunnels.length;
+  await assert.rejects(a.engine.fetchGroupAttachment({ group, fromAuthor: c.root, sha256 }), { code: 'denied', effects: 'none' });
+  assert.deepEqual(tunnelsOf(net, from), [{ route: [b.name, c.name], result: 'denied' }]);
+  assert.equal(b.tunnelSeen.relay.length, 2);
+  assert.equal(d.tunnelSeen.relay.length, 1);
+  assert.equal(c.tunnelSeen.authorize.length, 1);
 });
 
 test('不放行：错机器公钥的跳中继拒绝；非成员、已退群成员不被选路、不能当中继，也不能作为源被终点放行', async t => {
@@ -141,6 +171,8 @@ test('不放行：错机器公钥的跳中继拒绝；非成员、已退群成�
   await until(async () => !(await a.engine.getGroup(group)).members.some(member => member.author === d.root), 'A 看到 D 退群');
   assert.deepEqual((await a.engine.listGroupRoutes(group)).routes.map(one => one.target.author).sort(), sorted(b, c));
   await assert.rejects(a.dial({ route: [pinned(d), pinned(c)], endpoint: ENDPOINT, policy: POLICY, context: group }), { code: 'denied', effects: 'none' });
+  // C 本机也已把 D 移出成员，才拨 C（不靠节点间收敛的先后）。
+  await until(async () => !(await c.engine.getGroup(group)).members.some(member => member.author === d.root), 'C 看到 D 退群');
   const authorized = c.tunnelSeen.authorize.length;
   await assert.rejects(d.dial({ route: [pinned(c)], endpoint: ENDPOINT, context: group }), { code: 'denied', effects: 'none' });
   assert.deepEqual(c.tunnelSeen.authorize.slice(authorized).map(peer => peer.author), [d.root]);
@@ -186,6 +218,26 @@ test('中继传输中退群：A 经 B 取 C 的大附件挂在半路，B 退群�
   await assert.rejects(fetching, { code: 'interrupted' });
   assert.deepEqual(tunnelsOf(net), [{ route: [b.name, c.name], result: 'ok' }]);
   // 没有正常结束：回传方向没有 FIN。
+  assert.equal(net.tunnels[0].trace.some(([from, what]) => from === 'target' && what === 'fin'), false);
+});
+
+test('发起端退群：A 经 B 取 C 的大附件正文传到半路，A 退群即中断下载与隧道，取附件以中断错误失败、不返回数据', async t => {
+  const { net, a, c, group } = await diamond(t);
+  const bytes = randomBytes(1024 * 1024);
+  const { sha256 } = await c.engine.registerGroupAttachment({ group, bytes });
+  const hold = holdAt(net, 256 * 1024);
+  let result;
+  const fetching = a.engine.fetchGroupAttachment({ group, fromAuthor: c.root, sha256 }).then(value => { result = value; });
+  fetching.catch(() => {});
+  await hold.reached;
+  assert.equal(net.active.size, 1);
+
+  // 退群一返回，隧道就已强拆；不等回传放行，下载就已失败。
+  await a.engine.leaveGroup(group);
+  assert.equal(net.active.size, 0);
+  await assert.rejects(fetching, { code: 'interrupted' });
+  hold.release();
+  assert.equal(result, undefined);
   assert.equal(net.tunnels[0].trace.some(([from, what]) => from === 'target' && what === 'fin'), false);
 });
 
@@ -365,4 +417,77 @@ test('开通回调出错：中继 relay 同步抛错、终点 authorize 返回 r
   assert.equal(net.active.size, 0);
   c.tunnel.endpoints.attachment.authorize = authorize;
   assert.equal(c.tunnelSeen.handle.length, 0);
+});
+
+test('同机双身份：X 上先后绑定的个人身份 A、B 同在群 G，A 登记附件后切到 B 退群，切回 A 仍能把附件提供给群友', async t => {
+  const net = groupNetwork(t);
+  const [x, y] = await Promise.all(['X', 'Y'].map(name => net.node(name)));
+  net.befriend(x, y);
+  const { group } = await y.engine.createGroup({ title: '双身份' });
+  await invite(y, x, group);
+  const rootA = x.keys.root, a = x.root, bytes = randomBytes(64 * 1024);
+  const { sha256 } = await x.engine.registerGroupAttachment({ group, bytes });
+  const switchTo = async root => {
+    x.rebind(root);
+    net.touch(x);
+    net.touch(y);
+    await until(() => x.engine.selfRoot() === x.root, `X 换到 ${x.root}`);
+  };
+
+  // 切到 B：Y 邀 B（同一台机器）入群，B 再退群。
+  await switchTo();
+  const b = x.root;
+  await invite(y, x, group);
+  await x.engine.leaveGroup(group);
+  await until(async () => !(await y.engine.getGroup(group)).members.some(member => member.author === b), 'Y 看到 B 退群');
+
+  // 切回 A：A 仍在群里，Y 经直连隧道照样取到 A 登记的附件。
+  await switchTo(rootA);
+  assert.equal(x.root, a);
+  await until(async () => (await y.engine.listGroupRoutes(group, a)).routes[0]?.route, 'Y 重新有到 A 的路');
+  assert.ok((await y.engine.fetchGroupAttachment({ group, fromAuthor: a, sha256 })).bytes.equals(bytes));
+});
+
+test('页面桥接：经强制 128 KiB 页面消息与 1 MiB self 返回上限的通道，C 分块登记 256 KiB 以上与恰好 16 MiB 的附件，A 多跳取回进下载缓存、分段读回逐字节一致', async t => {
+  const { net, a, b, c, group } = await diamond(t);
+  const callA = channel(a), callC = channel(c);
+  async function upload(bytes, extra = {}) {
+    const { uploadId, chunkBytes } = await callC('beginGroupAttachment', { group, size: bytes.length, sha256: sha(bytes), ...extra });
+    assert.equal(chunkBytes, CHUNK);
+    for (let offset = 0; offset < bytes.length; offset += chunkBytes) {
+      const part = bytes.subarray(offset, offset + chunkBytes);
+      assert.deepEqual(await callC('appendGroupAttachment', { uploadId, offset, bytesBase64: part.toString('base64') }), { received: offset + part.length });
+    }
+    return callC('commitGroupAttachment', { uploadId });
+  }
+  async function download(sha256, size) {
+    const head = await callA('fetchGroupAttachment', { group, fromAuthor: c.root, sha256 });
+    assert.deepEqual(head, { sha256, size, chunkBytes: CHUNK });
+    const parts = [];
+    for (let offset = 0, eof = false; !eof;) {
+      const chunk = await callA('readGroupAttachmentChunk', { group, sha256, offset, length: head.chunkBytes });
+      assert.deepEqual([chunk.offset, chunk.size], [offset, size]);
+      const part = Buffer.from(chunk.bytesBase64, 'base64');
+      parts.push(part);
+      offset += part.length;
+      ({ eof } = chunk);
+    }
+    return Buffer.concat(parts);
+  }
+
+  const bytes = randomBytes(256 * 1024 + 4099);
+  assert.deepEqual(await upload(bytes, { name: 'blob.bin', mime: 'application/octet-stream' }), { sha256: sha(bytes), size: bytes.length, name: 'blob.bin', mime: 'application/octet-stream' });
+  assert.ok((await download(sha(bytes), bytes.length)).equals(bytes));
+  assert.deepEqual(tunnelsOf(net), [{ route: [b.name, c.name], result: 'ok' }]);
+
+  // 边界：恰好 16 MiB 照常分块登记、多跳取回、分段读回；超过 16 MiB 或为空的拒收；一步直传至多 48 KiB。
+  const max = randomBytes(16 * 1024 * 1024);
+  assert.equal((await upload(max)).size, max.length);
+  assert.ok((await download(sha(max), max.length)).equals(max));
+  for (const size of [16 * 1024 * 1024 + 1, 0]) await assert.rejects(callC('beginGroupAttachment', { group, size }), { code: 'invalid_input' });
+  const small = randomBytes(CHUNK);
+  assert.deepEqual(await callC('registerGroupAttachment', { group, bytesBase64: small.toString('base64') }), { sha256: sha(small), size: small.length });
+  await assert.rejects(callC('registerGroupAttachment', { group, bytesBase64: randomBytes(CHUNK + 1).toString('base64') }), { code: 'invalid_input' });
+  // 本机没为这个群取回过的读不到。
+  await assert.rejects(callA('readGroupAttachmentChunk', { group, sha256: sha(small), offset: 0, length: 1 }), { code: 'not_found' });
 });

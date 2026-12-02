@@ -66,11 +66,12 @@
 
 经 Level 43 的 `coda.openTunnel` / `coda.serveTunnel`，同群成员即使不是直连好友，也能经群里的直连好友逐跳转运一条端到端的双工流。
 
-- **选路**：图的节点是群里活跃、未拉黑成员钉死的（个人公钥, 机器）；边只在双方当前任期的邻居快照**互相**列出对方时才有（单边公布不建边）；本机出发的第一跳另须是本机 Accord 里实际绑定的直连好友（机器一致、无冲突、未拉黑；对方 24h 证书过期照样算）。BFS 按作者字典序遍历邻居，确定性地取最短路，至多 6 条边。
-- **换路**：建链前失败且宿主明确标了 `effects: 'none'`、错误码是 `next_unavailable`、`opening_timeout`、`hop_error` 或 `busy` 的，排除坏边（宿主给的 `edge`，从 0 起算）后重跑 BFS，至多试 3 条路；其余失败（`denied`、`no_cert`、`endpoint_unavailable` 等）或 `effects` 不是 `none` 的立即停止，不重放、不盲目绕路，免得重复触发终点。
+- **选路**：图的节点是群里活跃、未拉黑成员钉死的（个人公钥, 机器）；边只在双方当前任期的邻居快照**互相**列出对方时才有（单边公布不建边）；本机出发的第一跳另须是本机 Accord 里实际绑定的直连好友（机器一致、无冲突、未拉黑；对方 24h 证书过期照样算）。确定性地取最短简单路径：边数最少者优先，同长按途经作者逐个字典序取最小（即按作者字典序遍历邻居的 BFS 结果），至多 6 条边。
+- **换路**：建链前失败且宿主明确标了 `effects: 'none'`、错误码是 `next_unavailable`、`opening_timeout`、`hop_error` 或 `busy` 的，带了合法 `edge`（从 0 起算）就排除那条断边，没带就只排除试过的整条路径（不误伤路上的健康边），再按同样规则选下一条不同的路；`maxAttempts` 须为 1 到 3 的整数（默认 3，否则 `invalid_input`）；其余失败（`denied`、`no_cert`、`endpoint_unavailable` 等）或 `effects` 不是 `none` 的立即停止，不重放、不盲目绕路，免得重复触发终点。
+- **发起端随任期中止**：拨号前取本机在该群的当前任期信号，与调用方的 `signal` 合并，管住整个换路循环、`coda.openTunnel` 与交出的流：退群、任期变化、换身份、停机或调用方取消，立即停止换路、取消开通，已交出的流以 `interrupted` 销毁，取附件丢弃已收部分。
 - **中继放行**：票据的 `policy` 是本插件、`context` 是群 ID，本机在籍，路由上的源、目标、前后跳都是该群钉死机器的活跃未拉黑成员，前后两条边都在双向图里，才放行，并交出本人当前任期的信号 `{ allow: true, signal }`。退群、任期变化、换身份或引擎停止即撤销这个信号，宿主立即强拆借道本机的该群隧道，本机作为终点在服务的端点流也一并销毁。中继只经手开通票据和密文流，不碰附件内容。
-- **附件端点 `attachment`**：终点只认宿主端到端认证的源 `peer`（不看中继身份），源须是该群钉死机器的活跃未拉黑成员。请求是一行 `{ "v": 1, "sha256": "…" }` 后结束写半边（半关闭），终点回一行响应头 `{ ok: true, sha256, size }` 再流式写正文，或 `{ ok: false, code, message }`（如 `not_found`）。
-- **授权与跨群隔离**：附件存在私有数据目录的 `group-attachments/`（目录 0700、文件 0600），每个摘要记授权给哪些（群, 本人登记时的任期）。只有授权给该群本人当前任期的摘要才能经该群取：持有摘要本身不授下载权，登记在别的群的取不到（`not_found`）；退群即撤销本群授权，重入（新任期）后旧授权也不生效。单个附件 1 字节到 16 MiB。
+- **附件端点 `attachment`**：终点只认宿主端到端认证的源 `peer`（不看中继身份），源须是该群钉死机器的活跃未拉黑成员。请求是一行 `{ "v": 1, "sha256": "…" }` 后结束写半边（半关闭），终点回一行响应头 `{ ok: true, sha256, size }` 再流式写正文，或 `{ ok: false, code, message }`（如 `not_found`）。请求至多留 1 KiB：超过的或带多余内容的，等源端正常结束写半边后回 `{ ok: false, code: 'invalid_request', message }` 并结束；超过 8 KiB 视为滥用直接强拆。
+- **授权与跨群隔离**：附件存在私有数据目录的 `group-attachments/`（目录 0700、文件 0600）：`blobs/` 是本机分享给群的正文，`cache/` 是经隧道取回、校验过的下载缓存，`incoming/` 是分块上传与下载中的临时文件（引擎停止即清空）；`index.json` 给每个摘要分别记分享授权与读回授权各给了哪些（群, 本人当时的任期）。只有授权给该群本人当前任期的摘要才能经该群取或读回：持有摘要本身不授权，登记在别的群的取不到（`not_found`）；退群只撤销刚结束的那一个（群, 任期）的授权，同机另一个人身份在同群的授权不动，没有任何授权引用的正文才删；重入（新任期）后旧授权也不生效。单个附件 1 字节到 16 MiB。
 - **完整性**：合法的失败响应头 `{ ok: false, code, message }`（如 `not_found`）按其错误码原样透传（`code` 不是 1 到 64 位小写字母或下划线的记为 `not_found`）。成功响应头 `{ ok: true, sha256, size }` 须 `sha256` 与请求的一致、`size` 是 1 字节到 16 MiB 的整数，否则 `integrity_error`（响应头不是这两种形状的也是）；其后正文边收边核对：累计字节数一超过 `size` 即中止，收完后实际字节数须恰为 `size`、SHA-256 须与请求的一致，才交出。被篡改、提前结束、中途断流（`interrupted`）都抛错并丢弃已收部分。
 
 ## 群聊会话（`coda/session@1`）
@@ -95,7 +96,7 @@
 - **加好友**：成员行按状态显示「加好友」「重新发起」「同意加好友」或说明文字；「收到的好友申请」区列出各群待审申请（申请人、来自哪个群、有效期），可「同意加好友」「忽略」。同意走客户端 `window.coda.sealFriendInvite`，流程见上文「群内免扫码加好友」；个人证书失效时这些入口停用。
 - **拉黑名单**：列出本机 Accord 原始 `status.blocked` 里的全部公钥（含不是好友的），可「解除拉黑」，也可输入 `ed25519:…` 按公钥拉黑。拉黑拦截该公钥的全部好友入口、隐藏其发言并不再转发，不代替移除好友。这份名单只在本插件读写，不进 `friends/machine@1`。
 
-后端动作在 `lib/group-view-bridge.mjs`，同时登记为 `coda.self.handle` 与 `groups` 视图的页面消息（`{ type, rid, … }` → `{ type: 'reply', rid, ok, value | error, effects, code }`）：
+后端动作在 `lib/group-view-bridge.mjs`，同时登记为 `coda.self.handle` 与 `groups` 视图的页面消息（`{ type, rid, … }` → `{ type: 'reply', rid, ok, value | error, effects, code }`）。附件正文只按 base64 小块进出（每块原始至多 48 KiB、base64 至多 64 KiB），每条请求与回复都远低于宿主 128 KiB 的页面消息上限与 1 MiB 的 `coda.self` 返回上限；不接受页面给的磁盘路径：
 
 | 动作 | 入参 | 说明 |
 | --- | --- | --- |
@@ -110,8 +111,12 @@
 | `friend-request-prepare` | `{ group, requestId }` | 只读，回已复验的 `{ request, group, requestId, requester, expires }`，`request` 交 `window.coda.sealFriendInvite` |
 | `friend-request-approve` | `{ group, requestId, envelope }` | 提交客户端封好的 EnvelopeV1，签发 `friend-invite`，回 `{ result: { requestId, status: 'invited', hash }, snapshot }`；写入成功后读快照失败时保留 `result`，改回 `snapshotError` 而不带 `snapshot`，页面照成功处理并重读核对 |
 | `groupRoutes` | `{ group, targetAuthor? }` | 到群里其他活跃成员的确定性最短路：`{ group, routes: [{ target: { author, machine }, route }] }`，`route` 是含本机的 `[self, hop1, …, target]`，不可达为 `null`；给了 `targetAuthor` 只列它 |
-| `registerGroupAttachment` | `{ group, data, name?, mime? }` | 把附件分享给本机在籍的群（授权绑定本人当前任期）；`data` 是标准 base64（长度为 4 的倍数），解码后 1 字节到 16 MiB，否则 `invalid_input`；回 `{ sha256, size, name?, mime? }` |
-| `fetchGroupAttachment` | `{ group, fromAuthor, sha256 }` | 经群内隧道向群友取授权给本群的附件，完整性校验通过才回 `{ sha256, size, data }`（`data` 为 base64）；无路 `no_route`，对方没有或没授权给本群 `not_found`，校验失败 `integrity_error` |
+| `registerGroupAttachment` | `{ group, bytesBase64, name?, mime? }` | 一步分享小附件给本机在籍的群（授权绑定本人当前任期）；`bytesBase64` 是标准 base64（长度为 4 的倍数），解码后 1 字节到 48 KiB，否则 `invalid_input`（更大的走下面的分块）；回 `{ sha256, size, name?, mime? }` |
+| `beginGroupAttachment` | `{ group, size, sha256?, name?, mime? }` | 开始分块分享（授权绑定本人当前任期）：`size` 为 1 字节到 16 MiB 的整数；同时在传的至多 4 个（闲置 10 分钟以上的让位），满了 `busy`；回 `{ uploadId, chunkBytes }`（`chunkBytes` 为 49152） |
+| `appendGroupAttachment` | `{ uploadId, offset, bytesBase64 }` | 按序写一块：`offset` 须正好等于已收字节数，块解码后 1 字节到 48 KiB 且不超出 `size`；回 `{ received }`；上传不存在或已作废 `not_found` |
+| `commitGroupAttachment` | `{ uploadId }` | 收满 `size` 才可提交：摘要与声明的不符 `integrity_error`，本人已不在开始时那一任期 `invalid_state`（这两种上传都作废）；成功回 `{ sha256, size, name?, mime? }` |
+| `fetchGroupAttachment` | `{ group, fromAuthor, sha256 }` | 经群内隧道向群友流式取授权给本群的附件，大小与 SHA-256 校验通过才原子存进本机下载缓存（授权本人当前任期读回），只回 `{ sha256, size, chunkBytes }`，正文用下一个动作分段读；无路 `no_route`，对方没有或没授权给本群 `not_found`，校验失败 `integrity_error`，退群或中断 `interrupted` |
+| `readGroupAttachmentChunk` | `{ group, sha256, offset, length }` | 从下载缓存分段读回：`offset` 在 `[0, size)`，`length` 为 1 到 49152；本人当前任期没在这个群取回过 `not_found`；回 `{ offset, size, eof, bytesBase64 }` |
 | `friend-request-dismiss` | `{ group, requestId }` | 忽略一条收到的申请，回 `{ result, snapshot }`（`result` 为 `{ requestId, status, dismissed }`：只有待审的改为 `dismissed`，已同意或已结案的不改、给实际状态与 `dismissed: false`）；写入成功后读快照失败时保留 `result`，改回 `snapshotError` 而不带 `snapshot` |
 
 页面每次读快照都领递增代次，旧的读取晚到会被丢弃，10 秒自动轮询遇到还没回来的读取就跳过（写后刷新与切换机器仍作废旧读取）；写操作等不到回复时写明「请求已发出但响应超时，结果待确认，请刷新核对」，并立即重读核对。入参不合法一律 `invalid_input`（`effects: none`）；签发类动作在个人证书过期时由宿主回 `invalid_state`。

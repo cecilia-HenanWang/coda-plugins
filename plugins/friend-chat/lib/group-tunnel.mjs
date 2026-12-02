@@ -3,17 +3,19 @@
 //   宿主随之断开借道本机的该群中继，本机作为终点在服务的该群端点流也一并销毁；
 // - 中继：票据的 policy 是本插件、context 是群 ID，本机与路由上的源、目标、前后跳都是该群钉死机器的活跃成员且没拉黑，
 //   前后两条边在群的双向邻接图里（前后跳因此都是本机实际绑定的直连好友），才放行并交出任期信号；
-// - 拨号：按双向图取确定性最短路，建链前可换路且 effects 明确为 none 的失败排除坏边重选，至多 maxAttempts 次；建链后不重放；
-// - 附件端点：只认宿主端到端认证的 peer（不看中继身份），请求是一行 `{ v: 1, sha256 }` 加写半边结束，回一行响应头再流式写正文。
+// - 拨号：按双向图取确定性最短路，建链前可换路且 effects 明确为 none 的失败排除坏边（宿主没指明哪条边就排除试过的整条路）重选，
+//   至多 maxAttempts（1 到 3）次；建链后不重放。本机在该群的任期信号与调用方的 signal 一并管住换路、开通与交出的流，任一触发即销毁流；
+// - 附件端点：只认宿主端到端认证的 peer（不看中继身份），请求是一行 `{ v: 1, sha256 }` 加写半边结束，回一行响应头再流式写正文；
+//   请求超过 1 KiB 或带多余内容的，读到写半边结束后回 invalid_request（超过 8 KiB 直接强拆）。
 import { createHash } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { isAuthor } from '@coda-console/protocol/accord';
 import { MAX_ATTACHMENT_BYTES, isSha256 } from './group-attachments.mjs';
 import { isGroupId } from './group-events.mjs';
-import { buildGroupGraph, edgeKey, findShortestGroupRoute, isReroutableTunnelError } from './group-routing.mjs';
+import { buildGroupGraph, edgeKey, findShortestGroupRoute, isReroutableTunnelError, routeKey } from './group-routing.mjs';
 
 export const PLUGIN = 'friend-chat', ATTACHMENT = 'attachment';
-const MAX_REQUEST = 1024, MAX_HEAD = 4096, ERROR_CODE = /^[a-z_]{1,64}$/;
+const MAX_REQUEST = 1024, MAX_REQUEST_DRAIN = 8 * 1024, MAX_HEAD = 4096, MAX_ATTEMPTS = 3, ERROR_CODE = /^[a-z_]{1,64}$/;
 
 /**
  * `coda`：插件宿主；`snapshot(group)`：本机此刻对这个群的路由视图 `{ selfAuthor, selfMachine, friends, blocked, groupState }`
@@ -58,14 +60,15 @@ export function createGroupTunnels(coda, { snapshot, attachments }) {
     cut.addEventListener('abort', destroy, { once: true });
     if (cut.aborted) destroy();
     try {
+      // 至多留 1 KiB：超了只数字节、丢弃内容，等源端结束写半边再回 invalid_request；超过 8 KiB 视为滥用直接强拆。
       const chunks = [];
       let size = 0;
       for await (const chunk of stream) {
         size += chunk.length;
-        if (size > MAX_REQUEST) throw new Error('请求太长');
-        chunks.push(chunk);
+        if (size > MAX_REQUEST_DRAIN) throw new Error('请求太长');
+        if (size <= MAX_REQUEST) chunks.push(chunk);
       }
-      const text = Buffer.concat(chunks).toString('utf8');
+      const text = size <= MAX_REQUEST ? Buffer.concat(chunks).toString('utf8') : '';
       let request = null;
       if (text.endsWith('\n') && text.indexOf('\n') === text.length - 1) try { request = JSON.parse(text); } catch {}
       if (request?.v !== 1 || !isSha256(request.sha256)) {
@@ -83,39 +86,56 @@ export function createGroupTunnels(coda, { snapshot, attachments }) {
   }
 
   /**
-   * 拨群友 `targetAuthor` 的端点 `endpoint`：取双向图上的最短路，建链前可换路的失败排除坏边（`err.edge` 指的那条，没有就排除整条路的
-   * 非直连边，直连则排除那条边）后重选，至多 `maxAttempts` 次；不可换路的失败原样抛出，无路可达抛 no_route。给已建好的 `Duplex`。
+   * 拨群友 `targetAuthor` 的端点 `endpoint`：取双向图上的最短路，建链前可换路的失败排除坏边（`err.edge` 指的那条；没指明就排除试过的
+   * 整条路，不误伤路上的健康边）后重选，至多 `maxAttempts`（1 到 3，默认 3）次；不可换路的失败原样抛出，无路可达抛 no_route。
+   * 本机在该群的任期结束（退群、换身份、停机）或 `signal` 中止，都立即停止换路、取消开通，并销毁已交出的流。给已建好的 `Duplex`。
    */
-  async function openGroupTunnel({ group, targetAuthor, endpoint, signal, maxAttempts = 3 }) {
+  async function openGroupTunnel({ group, targetAuthor, endpoint, signal, maxAttempts = MAX_ATTEMPTS }) {
     if (!isGroupId(group)) throw fail('invalid_input', '群 ID 不合法');
     if (!isAuthor(targetAuthor)) throw fail('invalid_input', '对方须为 ed25519:… 公钥');
-    const view = await snapshot(group), graph = view && buildGroupGraph(view);
-    if (!graph?.self) throw fail('invalid_state', '本机不是这个群的成员');
+    if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > MAX_ATTEMPTS) throw fail('invalid_input', `maxAttempts 须为 1 到 ${MAX_ATTEMPTS} 的整数`);
+    const found = await graphOf(group);
+    if (!found) throw fail('invalid_state', '本机不是这个群的成员');
+    const { graph, term } = found;
     if (targetAuthor === graph.self.author) throw fail('invalid_input', '不能拨自己');
     if (!graph.nodes.has(targetAuthor)) throw fail('invalid_state', '对方不是这个群的成员或已被拉黑');
-    const excludedEdges = new Set();
+    const cut = signal ? AbortSignal.any([term.ctrl.signal, signal]) : term.ctrl.signal;
+    const excludedEdges = new Set(), excludedRoutes = new Set();
     let last = null;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      const found = findShortestGroupRoute({ graph, selfAuthor: graph.self.author, targetAuthor, excludedEdges });
-      if (!found) throw fail('no_route', `群里没有到对方的可用路径${last ? `（最后一次失败：${last.message}）` : ''}`);
-      const { route, fullRoute } = found;
+      if (cut.aborted) throw fail('aborted', '已取消，或本机在这个群的任期已结束');
+      const picked = findShortestGroupRoute({ graph, selfAuthor: graph.self.author, targetAuthor, excludedEdges, excludedRoutes });
+      if (!picked) throw fail('no_route', `群里没有到对方的可用路径${last ? `（最后一次失败：${last.message}）` : ''}`);
+      const { route, fullRoute } = picked;
+      let stream;
       try {
-        return await coda.openTunnel({ route, endpoint, ...(route.length >= 2 ? { policy: PLUGIN } : {}), context: group, ...(signal ? { signal } : {}) });
+        stream = await coda.openTunnel({ route, endpoint, ...(route.length >= 2 ? { policy: PLUGIN } : {}), context: group, signal: cut });
       } catch (e) {
         if (!isReroutableTunnelError(e)) throw e;
         last = e;
-        const broken = Number.isInteger(e.edge) && e.edge >= 0 && e.edge < route.length ? [e.edge] : route.length === 1 ? [0] : route.slice(1).map((_, index) => index + 1);
-        for (const edge of broken) excludedEdges.add(edgeKey(fullRoute[edge].author, fullRoute[edge + 1].author));
+        if (Number.isInteger(e.edge) && e.edge >= 0 && e.edge < route.length) excludedEdges.add(edgeKey(fullRoute[e.edge].author, fullRoute[e.edge + 1].author));
+        else excludedRoutes.add(routeKey(fullRoute));
+        continue;
       }
+      const destroy = () => stream.destroy(fail('interrupted', '隧道已中断：已取消，或本机在这个群的任期已结束'));
+      if (cut.aborted) destroy();
+      else {
+        cut.addEventListener('abort', destroy, { once: true });
+        stream.once('close', () => cut.removeEventListener('abort', destroy));
+      }
+      return stream;
     }
     throw last ?? fail('no_route', '群里没有到对方的可用路径');
   }
 
-  /** 经群内隧道向群友 `fromAuthor` 取授权给本群的附件，长度与 sha256 都对上才给 `{ sha256, size, bytes }`。 */
-  async function fetchGroupAttachment({ group, fromAuthor, sha256, signal }) {
+  /**
+   * 经群内隧道向群友 `fromAuthor` 取授权给本群的附件，正文按到达顺序逐段交 `onData(chunk)`（可返回 Promise，等它再读下一段）；
+   * 长度与 sha256 都对上才给 `{ sha256, size }`，否则抛错（已交出的段须由调用方丢弃）。
+   */
+  async function receiveGroupAttachment({ group, fromAuthor, sha256, signal }, onData) {
     if (!isSha256(sha256)) throw fail('invalid_input', 'sha256 须为 64 位小写十六进制');
     const stream = await openGroupTunnel({ group, targetAuthor: fromAuthor, endpoint: { plugin: PLUGIN, name: ATTACHMENT }, signal });
-    const hash = createHash('sha256'), chunks = [];
+    const hash = createHash('sha256');
     let head = null, buffered = Buffer.alloc(0), received = 0;
     try {
       stream.end(`${JSON.stringify({ v: 1, sha256 })}\n`);
@@ -129,15 +149,23 @@ export function createGroupTunnels(coda, { snapshot, attachments }) {
           head = responseHead(buffered.subarray(0, at), sha256);
           data = buffered.subarray(at + 1);
         }
+        if (!data.length) continue;
         received += data.length;
         if (received > head.size) throw fail('integrity_error', '附件比声明的长');
         hash.update(data);
-        chunks.push(data);
+        await onData(data);
       }
     } catch (e) { stream.destroy(); throw e; }
     if (!head) throw fail('integrity_error', '没收到附件响应头');
     if (received !== head.size || hash.digest('hex') !== sha256) throw fail('integrity_error', '附件不完整或摘要不符');
-    return { sha256, size: head.size, bytes: Buffer.concat(chunks) };
+    return { sha256, size: head.size };
+  }
+
+  /** 经群内隧道向群友 `fromAuthor` 取授权给本群的附件，长度与 sha256 都对上才给 `{ sha256, size, bytes }`。 */
+  async function fetchGroupAttachment(options) {
+    const chunks = [];
+    const { sha256, size } = await receiveGroupAttachment(options, chunk => { chunks.push(chunk); });
+    return { sha256, size, bytes: Buffer.concat(chunks) };
   }
   function responseHead(line, sha256) {
     let head = null;
@@ -160,6 +188,7 @@ export function createGroupTunnels(coda, { snapshot, attachments }) {
     endGroup(group) { terms.get(group)?.ctrl.abort(); terms.delete(group); },
     endAll() { for (const term of terms.values()) term.ctrl.abort(); terms.clear(); },
     openGroupTunnel,
+    receiveGroupAttachment,
     fetchGroupAttachment,
   };
 }
