@@ -1,4 +1,4 @@
-// 空间管家浮窗的纯规则：脚底锚点的几何、选屏、拖到边缘的半藏、命中区域、轻点与草稿参数、待签数的显示、角色帧路径与帧图的加载、串行的几何提交与页面摆位。
+// 空间管家浮窗的纯规则：脚底锚点的几何、选屏、拖到边缘的半藏、命中区域、轻点与草稿参数、待签数的显示、角色帧路径与帧图的加载、串行的几何提交与页面摆位、启动期间的屏幕列表与手势。
 // 零 DOM、零真实时钟：view/butler.js 画它、把用户的操作交给它。屏幕坐标 y 向下；`visible` 是当前屏幕的可见区 `{ x, y, width, height }`。
 
 export const SIZE = 128, PAD = 8, REVEAL = 32, TUCK_AT = 40, SAFE = 48;
@@ -146,7 +146,7 @@ const distance = (v, x, y) => Math.hypot(Math.max(v.x - x, 0, x - v.x - v.width)
 
 /**
  * 角色所在的屏（二维）：角色框中心落在哪块屏的可见区就选哪块；不在任何屏上则选重叠面积最大的；一块也不重叠就选离得最近的。
- * 还没有角色（刚启动）时选主屏；没有屏幕列表用 FALLBACK_VISIBLE（只用于没有屏幕列表时的排版宽度，角色要等拿到非空屏幕列表才创建，不按它提交窗口）。返回那块屏的可见区。
+ * 还没有角色（刚启动）时选主屏；没有屏幕列表用 FALLBACK_VISIBLE（只用于没有屏幕列表时的排版宽度，角色要等拿到非空屏幕列表才创建（见 startup），不按它提交窗口）。返回那块屏的可见区。
  */
 export function pickVisible(screens, butler) {
   if (!screens.length) return FALLBACK_VISIBLE;
@@ -427,4 +427,33 @@ export function configArrived(sprites, before, after) {
 export function firstPaint({ sprites, character, view }) {
   sprites.draw(character, character && spriteFrame(character, 'idle', 0));
   return { x: view.width >= SIZE && view.height >= SIZE ? 0 : 0 - stripOf(sprites.src).right, y: 0 };
+}
+
+// MARK: 启动
+
+/**
+ * 页面启动与屏幕列表：角色、帧循环（也就是几何提交）与手势都等第一次拿到非空屏幕列表才有；在那之前宿主的窗口原样不动，不按 FALLBACK_VISIBLE 提交任何几何，页面里只有首帧那一张。
+ * `read(list)` 是一次 screens() 回包：`list` 为屏幕列表（可能为空），失败为 null。空列表或失败沿用上一份有效的，返回 'keep'；
+ * 第一次拿到非空列表就按主屏创建角色（iPhone 一开始半藏在右边），返回 'start'（页面这时开帧循环）；之后的把角色夹回当前屏的可见区，返回 'fit'。
+ * screens() 迟迟不回就一直停在启动期间，不设超时，等轮询或唤醒重读。
+ * `booting` 为还在启动期间（首帧那一张随配置、预载重画）；`screens`、`butler`、`desk` 是此刻沿用的屏幕列表、角色（启动前为 null）与角色所在屏的可见区。
+ * `gestures(handlers)` 包好交给 listenGestures 的手势处理（可嵌套，如 drag 的 start/move/end）：启动之前来的手势没有角色可动，一律忽略。
+ */
+export function startup({ phone = false } = {}) {
+  let screens = [], butler = null;
+  const gate = handlers => Object.fromEntries(Object.entries(handlers).map(([key, value]) => [key, typeof value === 'function' ? (...args) => { if (butler) value(...args); } : gate(value)]));
+  return {
+    get booting() { return !butler; },
+    get screens() { return screens; },
+    get butler() { return butler; },
+    get desk() { return pickVisible(screens, butler); },
+    read(list) {
+      if (!list?.length) return 'keep';
+      screens = list;
+      if (butler) { fit(butler, pickVisible(screens, butler)); return 'fit'; }
+      butler = createButler(pickVisible(screens, null), { phone });
+      return 'start';
+    },
+    gestures: gate,
+  };
 }

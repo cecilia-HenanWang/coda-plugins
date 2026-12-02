@@ -9,7 +9,7 @@ import { alphaOf } from '../../../scripts/space-butler-strips.mjs';
 import { SIZE, PAD, REVEAL, TUCK_AT, SAFE, BUBBLE_W, CARET, CHAR_H, MAX_SURFACES, SETTINGS_HINT, CHARACTERS, STATES, FRAMES, PERIOD, PLACEHOLDER, MIN_REVEAL_FILL, STRIPS,
   RETRY_FIRST, RETRY_MAX, paint, firstPaint, configArrived, spriteFrame, spriteState, spriteLoader, placeholder, isPlaceholder, retryAfter, stripOf, createButler, settle, fit, carry, tuck, untuck,
   windowFor, panelWidth, prepareFlow, surfaces, hitSurfaces, tapAction, inputFocus, draftTarget, isSubmit, canRestore, isRestore, preparedOutcome, badgeOf, menuModel, geometryQueue,
-  pickVisible, rereadsScreens, landing, hitOf, present, FALLBACK_VISIBLE } from '../../../plugins/space-butler/view/rules.js';
+  pickVisible, rereadsScreens, landing, hitOf, present, startup, FALLBACK_VISIBLE } from '../../../plugins/space-butler/view/rules.js';
 
 const visible = { x: 0, y: 25, width: 1440, height: 800 };
 const at = (x, foot, tucked = null) => ({ x, foot, tucked });
@@ -250,6 +250,64 @@ test('哪些时刻立刻重读屏幕：获得焦点、pageshow、回到可见；
   assert.equal(rereadsScreens('visibilitychange', 'visible'), true);
   assert.equal(rereadsScreens('visibilitychange', 'hidden'), false);
   assert.equal(rereadsScreens('blur'), false);
+});
+
+test('启动：screens() 没回、失败或返回 [] 都不创建角色、忽略手势；第一次非空才启动，iPhone 半藏在真实屏幕里；之后重读 [] 或失败沿用上一份', () => {
+  const phoneVisible = { x: 0, y: 47, width: 390, height: 763 }, phoneScreens = [{ main: true, frame: { x: 0, y: 0, width: 390, height: 844 }, visible: phoneVisible }];
+  const boot = startup({ phone: true }), calls = [];
+  const hands = boot.gestures({ tap: () => calls.push(`tap ${boot.butler.tucked}`), drag: { start: () => calls.push(`drag ${boot.butler.x}`) } });
+  assert.equal(boot.booting, true);
+  assert.equal(boot.butler, null);
+  assert.doesNotThrow(() => { hands.tap(); hands.drag.start({ x: 380, y: 560 }); }, 'screens() 还没回时来的手势不碰还没有的角色');
+  for (const reply of [null, []]) {
+    assert.equal(boot.read(reply), 'keep', `screens() ${reply ? '返回 []' : '失败'}：停在启动期间`);
+    assert.equal(boot.butler, null, '没有屏幕列表不创建角色，也就没有帧循环、不提交几何');
+  }
+  hands.tap();
+  assert.deepEqual(calls, [], '启动之前的手势一律忽略');
+
+  assert.equal(boot.read(phoneScreens), 'start', '重读拿到非空列表：恢复、启动');
+  assert.equal(boot.booting, false);
+  assert.equal(boot.butler.tucked, 'right', 'iPhone 一开始半藏在右边');
+  const { rect } = windowFor(boot.butler, boot.desk);
+  assert.ok(rect.x >= phoneVisible.x && rect.y >= phoneVisible.y && rect.x + rect.width <= phoneVisible.x + phoneVisible.width && rect.y + rect.height <= phoneVisible.y + phoneVisible.height,
+    `半藏的窗口 ${JSON.stringify(rect)} 在 iPhone 屏幕的可见区 ${JSON.stringify(phoneVisible)} 里`);
+  for (const reply of [[], null]) {
+    assert.equal(boot.read(reply), 'keep');
+    assert.equal(boot.screens, phoneScreens, `重读${reply ? '返回 []' : '失败'}：沿用上一份屏幕列表`);
+    assert.equal(boot.desk, phoneVisible);
+  }
+  hands.tap();
+  assert.deepEqual(calls, ['tap right'], '启动之后手势照常处理');
+
+  const landscape = { x: 0, y: 0, width: 844, height: 340 };
+  assert.equal(boot.read([{ main: true, frame: { x: 0, y: 0, width: 844, height: 390 }, visible: landscape }]), 'fit', '之后的非空列表：把角色夹回当前屏');
+  assert.ok(boot.butler.x <= landscape.width - SIZE / 2 && boot.butler.foot <= landscape.height - PAD, '横过来后脚底夹回新的可见区');
+});
+
+test('iPhone（宿主照单应用坐标）：screens() 先失败、再返回 []、最后回来，启动 → 半藏放置 → 轻点展开，提交的每个窗口都在真实屏幕的可见区内', async () => {
+  const phoneVisible = { x: 0, y: 47, width: 390, height: 763 }, phoneScreens = [{ main: true, frame: { x: 0, y: 0, width: 390, height: 844 }, visible: phoneVisible }];
+  let window = { x: 358, y: 500, width: REVEAL, height: SIZE };              // 宿主保留着上次半藏在右边的窄窗口，视口就是它
+  const places = [];
+  const queue = geometryQueue({ place: async rect => { places.push(rect); window = { ...rect }; return { ...rect }; }, layout: async () => {}, view: () => ({ width: window.width, height: window.height }) });
+  const boot = startup({ phone: true }), project = { status: 'ready' };
+  let started = false;
+  const read = list => { if (boot.read(list) === 'start') started = true; };      // butler.js 的 readScreens：返回 start 才有帧循环
+  const frames = async n => { for (let i = 0; started && i < n; i++) { const { at } = present(queue, boot.butler, boot.desk, 0); queue.applied(at); await queue.idle; } };
+  const tap = boot.gestures({ tap: () => {                                     // butler.js 的 tap：按 tapAction 的结果做（iPhone 没有气泡）
+    if (tapAction({ phone: true, tucked: boot.butler.tucked, panel: null, project }) === 'untuck') untuck(boot.butler, boot.desk);
+  } }).tap;
+  const isOnVisible = rect => rect.x >= phoneVisible.x && rect.y >= phoneVisible.y && rect.x + rect.width <= phoneVisible.x + phoneVisible.width && rect.y + rect.height <= phoneVisible.y + phoneVisible.height;
+
+  for (const reply of [null, []]) { read(reply); await frames(3); }
+  assert.deepEqual(places, [], 'screens() 失败或返回 []：不按后备屏幕提交窗口');
+  read(phoneScreens); await frames(3);
+  assert.equal(places.length, 1, '启动：提交半藏的窗口');
+  assert.equal(places[0].width, REVEAL, '启动时半藏在右边');
+  tap(); await frames(3);
+  assert.equal(places.length, 2, `轻点之后提交了第二个窗口（提交了 ${places.length} 次）`);
+  assert.equal(places[1].width, SIZE + 2 * PAD, '第二个窗口是展开后的');
+  for (const rect of places) assert.ok(isOnVisible(rect), `窗口 ${JSON.stringify(rect)} 出了 iPhone 屏幕的可见区 ${JSON.stringify(phoneVisible)}`);
 });
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -680,8 +738,8 @@ test('半藏时窗口只露出 32 点：sprite 按 STRIPS 偏移，贴左贴右�
 
 // MARK: 随机事件序列
 // 固定种子的随机序列：外部世界（宿主窗口、视口、屏幕、睡眠）与页面（rAF 帧、拖动、气泡、重载）的事件分开送达、顺序随机，
-// 页面一侧直接用生产的 pickVisible / fit / settle / present（windowFor + hitSurfaces + geometryQueue），世界一侧是下面这个很小的假宿主，没有 DOM。
-// 宿主有五种（HOSTS）：把窗口夹回屏幕（Mac）或照单应用请求的坐标（iOS 直接设 window.frame）；place 由世界的事件异步应用，或在调用的当下同步应用、回包仍由事件延迟送达
+// 页面一侧直接用生产的 startup（屏幕列表、角色与启动期间的手势）/ settle / present（windowFor + hitSurfaces + geometryQueue），世界一侧是下面这个很小的假宿主，没有 DOM。
+// 宿主有六种（HOSTS）：把窗口夹回屏幕（Mac）或照单应用请求的坐标（iOS 直接设 window.frame）；ios 是 iPhone：一块手机屏，角色一开始半藏在右边，宿主保留着上次半藏的窄窗口；place 由世界的事件异步应用，或在调用的当下同步应用、回包仍由事件延迟送达
 // （同步时当场判 R1、R3）；exact+sync+view 连视口尺寸也在调用的当下生效。命中区域（layout）在发出的当下生效：页面写 DOM 与发 layout 在同一个任务里，宿主按消息顺序处理。
 // 失败时打印种子、宿主、出错的步与到那一步为止的事件（即最短失败前缀：前面每一步都过了）。重放：BUTLER_SEED=2349 BUTLER_HOST=exact node --test test/plugins/space-butler/rules.test.mjs
 // 依据与待证实（待真机证实的顺序两种都跑）：
@@ -692,12 +750,13 @@ test('半藏时窗口只露出 32 点：sprite 按 STRIPS 偏移，贴左贴右�
 //  - 不判：重载后到启动完成之间页面里的默认摆位（那一段只有首帧的静态图，由 R2 判）。
 // 规则：R1 页面里小人和头顶那块在视口内、半藏露出的那一条里角色像素达标；R2 每一步显示的都是有效图，加载就绪后在有限步内从占位切回角色；
 // R3 每一步宿主手上实际生效的命中区域都严格等于页面已应用（写进 DOM）的那份呈现算出来的（hitOf(page.at)）；静止后窗口在屏上、命中区域对得上；
-// R4 重读屏幕不把角色挪出它本来所在的屏；R7 拿到屏幕列表之前不提交窗口（不按后备屏幕摆），每次提交的窗口都在页面读到的某块屏的可见区内。
+// R4 重读屏幕不把角色挪出它本来所在的屏；R7 拿到屏幕列表之前不提交窗口（不按后备屏幕摆），每次提交的窗口都在页面读到的某块屏的可见区内；
+// R8 启动之前来的手势被忽略、不抛错（screens() 迟迟不回、失败、返回 [] 时手势照样随机送达）。
 const STEPS = 80, SETTLE = 200, SEEDS = process.env.BUTLER_SEED ? [Number(process.env.BUTLER_SEED)] : [2349, ...Array.from({ length: 99 }, (_, i) => 101 + i * 37)];
 const ALL_HOSTS = [{ name: 'clamp', clamp: true, sync: false }, { name: 'exact', clamp: false, sync: false }, { name: 'clamp+sync', clamp: true, sync: true }, { name: 'exact+sync', clamp: false, sync: true },
-  { name: 'exact+sync+view', clamp: false, sync: true, view: true }];
+  { name: 'exact+sync+view', clamp: false, sync: true, view: true }, { name: 'ios', clamp: false, sync: true, phone: true }];
 const HOSTS = process.env.BUTLER_HOST ? ALL_HOSTS.filter(h => h.name === process.env.BUTLER_HOST) : ALL_HOSTS;
-const MODES = [[1440, 900], [1920, 1080], [2560, 1440], [1280, 720], [1024, 768]];
+const MODES = [[1440, 900], [1920, 1080], [2560, 1440], [1280, 720], [1024, 768]], PHONES = [[390, 844], [844, 390], [430, 932], [932, 430]];
 const PANELS = [0, 44, 80, 132, 300, 700];
 const viewDir = fileURLToPath(new URL('../../../plugins/space-butler/view/', import.meta.url));
 const ALL_PATHS = CHARACTERS.flatMap(character => STATES.flatMap(state => Array.from({ length: FRAMES[state] }, (_, frame) => spriteFrame(character, state, frame * PERIOD))));
@@ -731,7 +790,11 @@ const crossing = (a, b) => {
 };
 const sameRect = (a, b) => a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 
-function randomScreens(rand) {
+function randomScreens(rand, phone = false) {
+  if (phone) {                                                                   // iPhone：一块屏，可见区去掉刘海与底部横条
+    const [width, height] = PHONES[Math.floor(rand() * PHONES.length)];
+    return [{ main: true, frame: { x: 0, y: 0, width, height }, visible: { x: 0, y: 47, width, height: height - 47 - 34 } }];
+  }
   const pick = list => list[Math.floor(rand() * list.length)], count = 1 + Math.floor(rand() * 3), stacked = rand() < 0.4, main = Math.floor(rand() * count);
   const frames = [];
   for (let i = 0; i < count; i++) {
@@ -756,7 +819,7 @@ function clampToScreens(rect, screens) {
 function createWorld(seed, host) {
   let a = seed >>> 0;
   const rand = () => { a = (a + 0x6D2B79F5) >>> 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
-  const world = { screens: randomScreens(rand), host: null, view: null, hit: null, ops: [], viewports: 0, sleeping: false, staleSince: false, woke: false, page: null, trace: [],
+  const world = { screens: randomScreens(rand, host.phone), host: null, view: null, hit: null, ops: [], viewports: 0, sleeping: false, staleSince: false, woke: false, page: null, trace: [],
     clock: 0, broken: new Set(), images: [], reads: [], flags: { waiting: false, working: false }, violation: null };
   const pick = list => list[Math.floor(rand() * list.length)];
   world.flaky = pick([0.1, 0.25, 0.5, 1]);                                    // 这条序列里宿主不理 place 的概率（收尾时置 0）
@@ -764,7 +827,7 @@ function createWorld(seed, host) {
 
   // 页面一侧：butler.js 的状态与生产函数的接线（没有 DOM）。
   const bootPage = () => {
-    const page = { screens: [], butler: null, panel: 0, at: null, g: null, dirty: true, live: true, placed: null, started: false,
+    const page = { boot: startup({ phone: host.phone }), panel: 0, at: null, g: null, dirty: true, live: true, placed: null, started: false,
       character: null, known: new Set(), requested: [], firstConfig: null, first: null, flags: { waiting: false, working: false }, tick: 0, waveUntil: 0, loaded: new Set(), displayed: null, displayOk: false };
     page.paintFirst = () => { page.first = firstPaint({ sprites: page.sprites, character: page.character, view: { ...world.view } }); };   // butler.js 的 paintFirst
     // 队列的回调里抛错会被当成 place / layout 失败吞掉：违规先记下，check() 再报。
@@ -791,7 +854,16 @@ function createWorld(seed, host) {
         if (!isPlaceholder(src) && world.broken.has(src)) { page.displayOk = false; page.sprites.error(src); } else { page.displayOk = true; page.sprites.shown(src); }
       },
       now: () => world.clock,
-      settled: () => { if (!page.started) page.paintFirst(); },
+      settled: () => { if (page.boot.booting) page.paintFirst(); },
+    });
+    // butler.js 交给 listenGestures 的手势（经 boot.gestures）：启动之前来的不能碰还没有的角色。
+    page.hands = page.boot.gestures({
+      tap: () => { untuck(page.boot.butler, desk()); page.waveUntil = page.tick + 90; page.dirty = true; },
+      long: () => { tuck(page.boot.butler, desk()); page.dirty = true; },             // 菜单：收起到边缘
+      drag: {
+        move: point => { const b = page.boot.butler; if (b.tucked) { b.x = point.x; b.tucked = null; } carry(b, { dx: 0, dy: 0 }, point, desk()); page.dirty = true; },
+        end: () => { settle(page.boot.butler, desk()); page.dirty = true; },
+      },
     });
     if (world.page) world.page.live = false;
     world.page = page;
@@ -800,17 +872,16 @@ function createWorld(seed, host) {
     world.reads.push({ page, fate: pick(['reply', 'reply', 'fail', 'stuck']) }); // screens() 回来、失败、或一直不回（一直不回就等轮询或唤醒重读）
     return page;
   };
-  const desk = () => pickVisible(world.page.screens, world.page.butler);
+  const desk = () => world.page.boot.desk;
   const center = b => ({ x: b.x, y: b.foot - SIZE / 2 });
-  const readScreens = (list = world.screens) => {                              // butler.js 的 readScreens：空列表沿用上一份有效的
-    if (!list.length) return;
-    const page = world.page, before = page.butler && center(page.butler), was = before && world.screens.map(s => s.visible).find(v => before.x >= v.x && before.x < v.x + v.width && before.y >= v.y && before.y < v.y + v.height);
-    page.screens = structuredClone(list);
-    if (page.butler) fit(page.butler, desk());
-    else { page.butler = createButler(pickVisible(page.screens, null)); page.started = true; }   // 第一次拿到非空屏幕列表才创建角色
+  const readScreens = (list = world.screens) => {                              // butler.js 的 readScreens：list 为 null 是 screens() 失败
+    const page = world.page, before = page.boot.butler && center(page.boot.butler), was = before && world.screens.map(s => s.visible).find(v => before.x >= v.x && before.x < v.x + v.width && before.y >= v.y && before.y < v.y + v.height);
+    const outcome = page.boot.read(list && structuredClone(list));
+    if (outcome === 'start') page.started = true;                              // butler.js 在这时开帧循环
+    if (outcome === 'keep') return;
     world.staleSince = false;
     page.dirty = true;
-    const after = page.butler && center(page.butler);
+    const after = page.boot.butler && center(page.boot.butler);
     if (was && !(after.x >= was.x && after.x < was.x + was.width && after.y >= was.y && after.y < was.y + was.height)) {
       throw new Error(`R4 选屏：角色本来就在屏幕 ${JSON.stringify(was)} 上，重读屏幕后被挪到 ${JSON.stringify(after)}`);
     }
@@ -818,10 +889,10 @@ function createWorld(seed, host) {
   const stateOf = page => spriteState({ waving: page.tick < page.waveUntil, ...page.flags });
   const wanted = page => page.character && spriteFrame(page.character, stateOf(page), page.tick);
   const frame = () => {                                                        // butler.js 的 draw
-    const page = world.page, panel = page.panel && !page.butler.tucked ? page.panel : 0;
+    const page = world.page, panel = page.panel && !page.boot.butler.tucked ? page.panel : 0;
     page.tick++; world.clock += 16;
-    ({ g: page.g, at: page.at } = paint({ sprites: page.sprites, queue: page.queue, butler: page.butler, visible: desk(), panelHeight: panel, character: page.character, state: stateOf(page), tick: page.tick }));
-    page.drawnOn = page.screens; page.dirty = false;
+    ({ g: page.g, at: page.at } = paint({ sprites: page.sprites, queue: page.queue, butler: page.boot.butler, visible: desk(), panelHeight: panel, character: page.character, state: stateOf(page), tick: page.tick }));
+    page.drawnOn = page.boot.screens; page.dirty = false;
     page.queue.applied(page.at);
   };
   // 重载：旧页面还没生效的 place 随页面作废、已生效的留下；旧页面的图片、屏幕与计时随页面消失；新页面一创建视口就等于窗口，只有首帧的静态图，等启动完成才有角色（待真机证实：宿主是否真会丢掉旧页面未生效的 place，若不丢，
@@ -880,33 +951,32 @@ function createWorld(seed, host) {
         });
       }
       for (const op of world.reads) {
-        if (op.fate === 'stuck') continue;                                      // screens() 一直不回：页面只能靠超时往下走
-        add(3, op.fate === 'fail' ? 'screens() 失败' : 'screens() 回复', () => { world.reads.splice(world.reads.indexOf(op), 1); if (op.fate === 'reply') readScreens(); });
+        if (op.fate === 'stuck') continue;                                      // screens() 一直不回：时间照样过去，页面只能等轮询或唤醒重读
+        add(3, op.fate === 'fail' ? 'screens() 失败' : 'screens() 回复', () => { world.reads.splice(world.reads.indexOf(op), 1); readScreens(op.fate === 'reply' ? world.screens : null); });
       }
       add(2, '时间过去', () => { world.clock += pick([500, 2000, 10000, 40000]); world.page.dirty = true; });
       add(1, '3 秒轮询 screens', () => readScreens());
       add(1, '3 秒轮询 screens（返回 []）', () => readScreens([]));
       if (page.started) {
         add(8, 'rAF 帧', frame);
-        add(2, '拖动', () => {
-          const all = world.screens.map(s => s.frame), left = Math.min(...all.map(f => f.x)) - 100, right = Math.max(...all.map(f => f.x + f.width)) + 100;
-          const top = Math.min(...all.map(f => f.y)) - 100, bottom = Math.max(...all.map(f => f.y + f.height)) + 100;
-          const point = { x: Math.round(left + rand() * (right - left)), y: Math.round(top + rand() * (bottom - top)) }, b = page.butler;
-          if (b.tucked) { b.x = point.x; b.tucked = null; }
-          carry(b, { dx: 0, dy: 0 }, point, desk());
-          if (rand() < 0.7) settle(b, desk());
-          page.dirty = true;
-        }, true);
         add(2, '展开或收起头顶那块', () => { page.panel = pick(PANELS.filter(p => p !== page.panel)); page.dirty = true; }, true);
-        add(2, '轻点（半藏的探出）', () => { untuck(page.butler, desk()); page.waveUntil = page.tick + 90; page.dirty = true; }, true);
-        add(3, '菜单：收起到边缘', () => { tuck(page.butler, desk()); page.dirty = true; }, true);
       }
+      // 手势不等启动：screens() 还没回、失败或返回 [] 时来的也照样送达（R8）。
+      const gesture = name => `${name}${page.started ? '' : '（启动之前）'}`;
+      add(2, gesture('拖动'), () => {
+        const all = world.screens.map(s => s.frame), left = Math.min(...all.map(f => f.x)) - 100, right = Math.max(...all.map(f => f.x + f.width)) + 100;
+        const top = Math.min(...all.map(f => f.y)) - 100, bottom = Math.max(...all.map(f => f.y + f.height)) + 100;
+        page.hands.drag.move({ x: Math.round(left + rand() * (right - left)), y: Math.round(top + rand() * (bottom - top)) });
+        if (rand() < 0.7) page.hands.drag.end();
+      }, true);
+      add(2, gesture('轻点（半藏的探出）'), page.hands.tap, true);
+      add(3, gesture('长按菜单：收起到边缘'), page.hands.long, true);
       if (stateStale(page)) {                                                  // hello 一启动就发，配置随时可能到（屏幕列表之前也一样）
         add(3, 'state 消息到达', () => {
           const before = page.character;                                       // butler.js 的 state 处理：hello 回包与 screens() 回包谁先到都随机
           page.character = world.character; page.known.add(page.character); page.flags = { ...world.flags }; page.dirty = true;
           if (configArrived(page.sprites, before, page.character)) page.firstConfig = page.character;
-          if (!page.started) page.paintFirst();
+          if (page.boot.booting) page.paintFirst();
         });
       }
       add(2, '换角色（设置）', () => { world.character = pick(CHARACTERS.filter(c => c !== world.character)); }, true);
@@ -924,7 +994,7 @@ function createWorld(seed, host) {
         world.trace.push(`  （唤醒触发 ${trigger}）`);
       });
     }
-    add(1, '屏幕变化', () => { world.screens = randomScreens(rand); world.staleSince = true; world.woke = false; }, true);
+    add(1, '屏幕变化', () => { world.screens = randomScreens(rand, host.phone); world.staleSince = true; world.woke = false; }, true);
     return list;
   };
 
@@ -991,7 +1061,7 @@ function createWorld(seed, host) {
       assert.ok(!seen || world.hit.some(h => h.id === 'butler' && isOn(seen, h)), `R3 命中区域 ${JSON.stringify(world.hit)} 没有盖住小人的可点部分 ${JSON.stringify(seen)}`);
       assert.deepEqual(world.hit.find(h => h.id === 'panel') ?? null, page.at.bubble && { id: 'panel', ...page.at.bubble }, 'R3 头顶那块的命中区域与页面画出的不是同一份');
       if (!waiting() && sameRect(world.host, page.g.rect)) {
-        assert.equal(page.at.tucked, page.butler.tucked, 'R3 静止后呈现的半藏与目标不一致');
+        assert.equal(page.at.tucked, page.boot.butler.tucked, 'R3 静止后呈现的半藏与目标不一致');
         assert.deepEqual(page.at.sprite, { x: page.g.sprite, y: page.g.foot.y - SIZE }, 'R3 静止后小人没有摆到最终位置');
         assert.deepEqual(page.at.bubble, page.g.bubble, 'R3 静止后头顶那块没有摆出来');
       }
@@ -999,7 +1069,8 @@ function createWorld(seed, host) {
   };
 
   return { world, rand, events, check, quiet, realFrame, wanted, boot: () => {
-    world.host = { x: 0, y: 0, width: SIZE + 2 * PAD, height: CHAR_H };
+    const v = world.screens[0].visible;                                        // iPhone 的宿主保留着上次半藏在右边的窄窗口
+    world.host = host.phone ? { x: v.x + v.width - REVEAL, y: v.y + Math.round((v.height - SIZE) / 2), width: REVEAL, height: SIZE } : { x: 0, y: 0, width: SIZE + 2 * PAD, height: CHAR_H };
     world.view = { width: world.host.width, height: world.host.height };
     reload();
   } };
