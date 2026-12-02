@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -14,7 +14,7 @@ import { manifest, pluginEnv } from '../command.mjs';
 import { pluginDir } from '../plugin.mjs';
 import { activate, deactivate } from '../../../plugins/feishu/main.mjs';
 import { recordKey } from '../../../plugins/feishu/lib/config.mjs';
-import { classify, parseArgs, resolveAccount } from '../../../plugins/feishu/lib/cli-runner.mjs';
+import { classify, parseArgs, resolveAccount, run } from '../../../plugins/feishu/lib/cli-runner.mjs';
 import { ADDRESS, AccountIpcServer, ipcRequest } from '../../../plugins/feishu/lib/ipc.mjs';
 import { KIND, MAX_LINE, said } from '../../../plugins/feishu/lib/wire.mjs';
 import { writeToken } from '../../../plugins/feishu/lib/store.mjs';
@@ -115,9 +115,9 @@ test('the account is CODA_FEISHU_ACCOUNT, else feishu.account of the settings Co
 // A machine where feishu-cli runs: its state with a stand-in native CLI, a socket answering as `target` does, and `run(argv)`, the
 // wrapper as a session runs it. `target.asked` records what it was asked.
 async function machine(t, { target = {}, binary = true } = {}) {
-  const dir = await root(t), state = join(dir, 'state'), out = join(dir, 'seen.txt'), cwd = join(dir, 'work dir');
-  await mkdir(join(state, 'bin'), { recursive: true }); await mkdir(cwd);
-  // A config.yaml of the caller's directory, which the native CLI would read without --config.
+  const dir = await root(t), state = join(dir, 'state'), out = join(dir, 'seen.txt'), cwd = join(dir, 'work dir'), tmp = join(dir, 'tmp');
+  await mkdir(join(state, 'bin'), { recursive: true }); await mkdir(cwd); await mkdir(tmp);
+  // A config.yaml of the caller's directory, which the native CLI would read if the HOME it is given held no config of its own.
   await writeFile(join(cwd, 'config.yaml'), 'app_id: cli_from_cwd\napp_secret: cwd-secret\n');
   if (binary) {
     await writeFile(join(state, 'bin', 'feishu-cli'), `#!/bin/sh
@@ -138,7 +138,7 @@ exit \${FAKE_EXIT:-0}
   await server.start();
   t.after(() => server.stop());
   const run = (argv, extra = {}) => new Promise((resolve, reject) => {
-    const env = pluginEnv('feishu', { CODA_PLUGIN_STATE: state, CODA_PLUGIN_SETTINGS: '{}', FAKE_OUT: out,
+    const env = pluginEnv('feishu', { CODA_PLUGIN_STATE: state, CODA_PLUGIN_SETTINGS: '{}', FAKE_OUT: out, TMPDIR: tmp,
       FEISHU_APP_ID: 'caller-app', FEISHU_APP_SECRET: 'caller-secret', FEISHU_PROFILE: 'caller', FEISHU_CONFIG: '/caller', FEISHU_USER_ACCESS_TOKEN: 'caller-token', ...extra });
     const child = spawn(process.execPath, [join(pluginDir('feishu'), 'scripts/cli.mjs'), ...argv], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
     const stdout = [], stderr = [];
@@ -150,24 +150,23 @@ exit \${FAKE_EXIT:-0}
         seen: seen && Object.fromEntries(Object.entries(seen).map(([name, list]) => [name, name === 'ARG' || name === 'HOME_ENTRY' ? list.map(([, v]) => v) : list[0][1]])) }));
     });
   });
-  return { state, cwd, run, asked };
+  return { state, cwd, tmp, run, asked };
 }
 
-test('a business command runs the native CLI in the caller\'s directory with an empty HOME and config, its own config directory and the lease\'s credentials only', async t => {
+test('a business command runs the native CLI in the caller\'s directory with an empty HOME and config of its own, a config directory and the lease\'s credentials only', async t => {
   const m = await machine(t);
   const ran = await m.run(['-o', 'json', 'doc', 'get', 'doc id', '--flag=x'], { CODA_PLUGIN_SETTINGS: JSON.stringify({ 'feishu.account': 'tagged' }), FAKE_EXIT: '7' });
   assert.equal(ran.code, 7, ran.stderr);
   assert.deepEqual(m.asked, [['lease', 'tagged']]);
-  const home = join(m.state, 'isolated-home');
-  assert.equal(ran.seen.HOME, home); assert.equal(mode(home), 0o700);
-  assert.deepEqual(ran.seen.HOME_ENTRY, ['config.yaml'], 'HOME holds only the empty config: no .feishu-cli/token.json');
-  const config = join(home, 'config.yaml');
-  assert.equal(readFileSync(config, 'utf8'), ''); assert.equal(mode(config), 0o600);
-  assert.equal(ran.seen.CONFIG_DIR, join(m.state, 'cli-cache'));
+  assert.equal(dirname(ran.seen.HOME).startsWith(m.tmp), true, 'HOME is in a directory made under TMPDIR for the run');
+  assert.equal(dirname(ran.seen.CONFIG_DIR), dirname(ran.seen.HOME));
+  assert.deepEqual(ran.seen.HOME_ENTRY, ['.feishu-cli'], 'HOME holds only the empty config: no .feishu-cli/token.json');
+  assert.deepEqual(readdirSync(m.tmp), [], 'the directory of the run is gone with it');
+  assert.deepEqual(readdirSync(m.state).sort(), ['bin', 'ipc.json'], 'nothing is written to the state but the socket\'s address');
   assert.equal(realpathSync(ran.seen.PWD), realpathSync(m.cwd));
   assert.deepEqual([ran.seen.FEISHU_USER_ACCESS_TOKEN, ran.seen.FEISHU_APP_ID, ran.seen.FEISHU_APP_SECRET, ran.seen.FEISHU_BASE_URL], [ACCESS, 'cli_a', SECRET, 'https://open.larksuite.com']);
   assert.deepEqual([ran.seen.FEISHU_PROFILE, ran.seen.FEISHU_CONFIG], ['unset', 'unset']);
-  assert.deepEqual(ran.seen.ARG, ['--config', config, '-o', 'json', 'doc', 'get', 'doc id', '--flag=x'], 'pointed at the empty config, not the directory\'s');
+  assert.deepEqual(ran.seen.ARG, ['-o', 'json', 'doc', 'get', 'doc id', '--flag=x'], 'the caller\'s arguments, as they are');
   assert.ok(existsSync(join(m.cwd, 'config.yaml')), 'the caller\'s directory is left as it is');
   assert.ok(!ran.stdout.includes(ACCESS) && !ran.stderr.includes(ACCESS) && !ran.stderr.includes(SECRET));
   // CODA_FEISHU_ACCOUNT comes first; settings that name none, the module is told so; with no settings, the module chooses.
@@ -187,13 +186,92 @@ test('a business command runs the native CLI in the caller\'s directory with an 
   assert.deepEqual([killed.code, killed.signal], [null, 'SIGTERM']);
 });
 
+// The native CLI run by `run()` itself (not as a subprocess) with a state directory the process cannot write to (a sandboxed session's),
+// a stand-in that writes down what it was given to `out`, and a TMPDIR of its own: what is left of a run in either is what it left.
+async function sandboxed(t, { binary } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'coda-feishu-cli-')), state = join(dir, 'state'), tmp = join(dir, 'tmp'), out = join(dir, 'seen.json');
+  t.after(() => chmod(state, 0o700).catch(() => {})); // first: the state is read-only until then
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(state, 'bin'), { recursive: true }); await mkdir(tmp);
+  await writeFile(join(state, 'bin', 'feishu-cli'), binary ?? `#!${process.execPath}
+const { readdirSync, statSync, readFileSync, writeFileSync } = require('node:fs'), { join } = require('node:path');
+const mode = path => statSync(path).mode & 0o777, config = join(process.env.HOME, '.feishu-cli', 'config.yaml');
+writeFileSync(process.env.FAKE_OUT, JSON.stringify({ argv: process.argv.slice(2), home: process.env.HOME, cache: process.env.FEISHU_CLI_CONFIG_DIR,
+  token: process.env.FEISHU_USER_ACCESS_TOKEN ?? null, profile: process.env.FEISHU_PROFILE ?? null, configFile: process.env.FEISHU_CONFIG ?? null,
+  homeEntries: readdirSync(process.env.HOME), cliEntries: readdirSync(join(process.env.HOME, '.feishu-cli')), cacheEntries: readdirSync(process.env.FEISHU_CLI_CONFIG_DIR),
+  modes: [mode(process.env.HOME), mode(join(process.env.HOME, '.feishu-cli')), mode(config), mode(process.env.FEISHU_CLI_CONFIG_DIR), mode(join(process.env.HOME, '..'))], config: readFileSync(config, 'utf8') }));
+process.exit(Number(process.env.FAKE_EXIT ?? 0));
+`);
+  await chmod(join(state, 'bin', 'feishu-cli'), 0o755);
+  const before = readdirSync(state, { recursive: true }).sort(), asked = [];
+  await chmod(state, 0o500);
+  const go = async (argv, extra = {}) => {
+    const env = { CODA_PLUGIN_STATE: state, CODA_PLUGIN_SETTINGS: '{}', TMPDIR: tmp, FAKE_OUT: out, FEISHU_PROFILE: 'caller', FEISHU_CONFIG: '/caller', ...extra };
+    const err = [], result = await run(argv, { env, request: async (_state, message) => { asked.push(message.op); return message.op === 'lease' ? LEASE : STATUS; },
+      stdout: { write() {} }, stderr: { write: chunk => err.push(chunk) } });
+    const seen = existsSync(out) ? JSON.parse(readFileSync(out, 'utf8')) : null;
+    rmSync(out, { force: true });
+    return { ...result, seen, stderr: err.join('') };
+  };
+  return { state, tmp, go, asked, untouched: () => assert.deepEqual(readdirSync(state, { recursive: true }).sort(), before, 'nothing written under the state') };
+}
+
+test('a state directory that cannot be written is enough: a local and a lease command run the native CLI from a directory made for the run, which is gone with it', async t => {
+  const m = await sandboxed(t);
+  for (const [argv, token] of [[['--version'], null], [['api', 'GET', '/open-apis/x'], ACCESS]]) {
+    const ran = await m.go(argv, { FAKE_EXIT: '3' });
+    assert.equal(ran.code, 3, ran.stderr); assert.equal(ran.stderr, '');
+    assert.deepEqual(ran.seen.argv, argv, 'no --config in front of what the caller wrote');
+    assert.equal(ran.seen.token, token); assert.equal(ran.seen.profile, null); assert.equal(ran.seen.configFile, null);
+    assert.ok(ran.seen.home.startsWith(`${m.tmp}/`) && ran.seen.cache.startsWith(`${m.tmp}/`), 'both under TMPDIR');
+    assert.equal(dirname(ran.seen.home), dirname(ran.seen.cache), 'of the one directory of the run');
+    assert.deepEqual([ran.seen.homeEntries, ran.seen.cliEntries, ran.seen.cacheEntries, ran.seen.config], [['.feishu-cli'], ['config.yaml'], [], ''], 'an empty config of its own, no token.json');
+    assert.deepEqual(ran.seen.modes, [0o700, 0o700, 0o600, 0o700, 0o700]);
+    assert.deepEqual(readdirSync(m.tmp), [], 'the run\'s directory is removed');
+    m.untouched();
+  }
+  assert.deepEqual(m.asked, ['lease']);
+});
+
+test('what ended the native CLI does not leave its directory behind: a spawn that fails, a TMPDIR that cannot hold one, and the commands that run nothing never make one', async t => {
+  const m = await sandboxed(t, { binary: '#!/nonexistent/interpreter\n' });
+  for (const argv of [['--version'], ['api', 'GET', '/x']]) {
+    const ran = await m.go(argv);
+    assert.equal(ran.code, 1);
+    assert.deepEqual(readdirSync(m.tmp), []);
+  }
+  const bare = await sandboxed(t);
+  const lost = await bare.go(['--version'], { TMPDIR: join(bare.tmp, 'missing') });
+  assert.equal(lost.code, 1); assert.match(lost.stderr, /^feishu-cli：.*临时目录/); assert.equal(lost.seen, null);
+  const nothing = [['auth', 'status'], ['-o', 'json', 'auth', 'status'], ['auth', 'login'], ['--config', '/c.yaml', 'doc', 'get'], ['--profile', 'x', 'doc']];
+  for (const argv of nothing) {
+    const ran = await bare.go(argv, { TMPDIR: bare.tmp });
+    assert.equal(ran.seen, null, argv.join(' ')); assert.deepEqual(readdirSync(bare.tmp), [], argv.join(' '));
+  }
+  assert.equal((await bare.go(['--config', '/c.yaml', 'doc'])).code, 1);
+  assert.match((await bare.go(['--config=/c.yaml', 'doc'])).stderr, /不能用 --config/);
+  bare.untouched();
+});
+
+test('a directory of the run that cannot be removed does not change how the native CLI ended', async t => {
+  if (process.getuid?.() === 0) return t.skip('root removes a read-only directory all the same');
+  const m = await sandboxed(t, { binary: `#!/bin/sh
+mkdir -p "$FEISHU_CLI_CONFIG_DIR/locked" && touch "$FEISHU_CLI_CONFIG_DIR/locked/x" && chmod 500 "$FEISHU_CLI_CONFIG_DIR/locked"
+exit 5
+` });
+  const ran = await m.go(['--version']), [left] = readdirSync(m.tmp), locked = left && join(m.tmp, left, 'cache', 'locked');
+  if (left) await chmod(locked, 0o700); // so that the cleanup of the test can remove it, whatever the assertions say
+  assert.deepEqual([ran.code, ran.signal, ran.stderr], [5, null, '']);
+  assert.ok(left, 'what could not be removed is left in TMPDIR');
+});
+
 test('help, versions, skills, schemas and completions run with no lease and none of the caller\'s credentials', async t => {
   const m = await machine(t, { target: { lease: () => { throw said('不该领租约', 'x'); } } });
   for (const argv of [[], ['--help'], ['-v'], ['skills', 'list'], ['skills', 'read', 'feishu-cli-docs'], ['schema'], ['completion', 'zsh'], ['doc', '--help'], ['doc', 'get', '--help']]) {
     const ran = await m.run(argv);
     assert.equal(ran.code, 0, `${argv.join(' ')}: ${ran.stderr}`);
-    assert.deepEqual(ran.seen.ARG, ['--config', join(m.state, 'isolated-home', 'config.yaml'), ...argv]);
-    assert.equal(ran.seen.HOME, join(m.state, 'isolated-home'));
+    assert.deepEqual(ran.seen.ARG ?? [], argv);
+    assert.ok(ran.seen.HOME.startsWith(`${m.tmp}/`));
     for (const name of ['FEISHU_USER_ACCESS_TOKEN', 'FEISHU_APP_ID', 'FEISHU_APP_SECRET', 'FEISHU_BASE_URL', 'FEISHU_PROFILE', 'FEISHU_CONFIG']) assert.equal(ran.seen[name], 'unset', name);
   }
   assert.deepEqual(m.asked, []);
