@@ -156,14 +156,11 @@ test('two directories route to two accounts: each gets its own account\'s token 
     ['u-personal-0', 'cli_personal', 'secret-personal', LARK]);
   assert.deepEqual(s.opened.sort(), ['company', 'personal'], 'each account was leased from the host over its stream');
   assert.equal(s.feishu.calls.length, 0, 'tokens with time left are not renewed');
-  const home = join(s.workerState, 'isolated-home');
   for (const ran of [company, personal]) {
-    assert.equal(ran.seen.HOME, home); assert.deepEqual(ran.seen.HOME_ENTRY, ['config.yaml'], 'an empty HOME holding only the empty config');
-    assert.deepEqual(ran.seen.ARG.slice(0, 2), ['--config', join(home, 'config.yaml')]);
+    assert.ok(!ran.seen.HOME.startsWith(s.workerState), 'a HOME made for the run, not under the state'); assert.deepEqual(ran.seen.HOME_ENTRY, ['.feishu-cli'], 'an empty HOME holding only the empty config');
     assert.equal(realpathSync(ran.seen.PWD), realpathSync(ran.cwd), 'the directory is the caller\'s');
   }
-  assert.equal(readFileSync(join(home, 'config.yaml'), 'utf8'), '');
-  assert.deepEqual(company.seen.ARG.slice(2), ['doc', 'get', 'doc-1']);
+  assert.deepEqual(company.seen.ARG, ['doc', 'get', 'doc-1']);
   // Nothing of any login is on the worker's disk: no tokens directory, and no file with a token, a refresh_token or a secret.
   assert.equal(existsSync(join(s.workerState, 'tokens')), false);
   for (const file of files(s.workerState)) assert.deepEqual(leaks(readFileSync(file, 'utf8')), [], file);

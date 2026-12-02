@@ -1,6 +1,6 @@
 // `feishu-cli` on a session's PATH (`contributes.commands`): the native feishu-cli (lib/install.mjs), run with a HOME of its own
-// holding only an empty `config.yaml` it is pointed at (`--config`, so that none in the caller's directory is read) and none of
-// the caller's Feishu credentials, given those of a lease of the Coda-hosted account this directory routes to
+// holding only an empty `.feishu-cli/config.yaml` (which it reads rather than any in the caller's directory) in a directory made
+// for the one run under TMPDIR, so that nothing is written to the plugin's state, and none of the caller's Feishu credentials, given those of a lease of the Coda-hosted account this directory routes to
 // (`CODA_FEISHU_ACCOUNT`, else `feishu.account` as Coda resolved it for the directory, its Tag or the machine; resolved to none,
 // the only one of the space: lib/remote.mjs), asked of this machine's plugin module over its socket (lib/ipc.mjs). What would
 // keep, change or show credentials (logging in, profiles, its config, which `config get` would show the injected ones of,
@@ -8,7 +8,8 @@
 // of an account (help, versions, skills, schemas, completions) runs with no lease. The caller's directory, standard streams and
 // exit (a signal too) are passed through. Nothing here prints a token or a secret.
 import { spawn } from 'node:child_process';
-import { accessSync, chmodSync, constants, mkdirSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, constants, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { binaryPath } from './install.mjs';
 import { ipcRequest } from './ipc.mjs';
@@ -97,15 +98,14 @@ export function resolveAccount(env = process.env) {
   return typeof value === 'string' ? value.trim() : '';
 }
 
-// The empty config file the native CLI is pointed at, in its HOME.
-export const configPath = stateDir => join(stateDir, 'isolated-home', 'config.yaml');
-// The native CLI's environment: a HOME (0700) with only an empty `config.yaml` (0600, emptied each time) and a config directory
-// of its own under the state, none of the caller's Feishu credentials, and the lease's, if any.
-export function isolatedEnv(env, stateDir, lease = null) {
-  const home = join(stateDir, 'isolated-home'), cache = join(stateDir, 'cli-cache');
-  for (const dir of [home, cache]) { mkdirSync(dir, { recursive: true, mode: 0o700 }); chmodSync(dir, 0o700); }
-  writeFileSync(configPath(stateDir), '', { mode: 0o600 });
-  chmodSync(configPath(stateDir), 0o600);
+// The native CLI's environment: a HOME (0700) with only an empty `.feishu-cli/config.yaml` (0600) and a config directory of its
+// own (0700), both in `root`, none of the caller's Feishu credentials, and the lease's, if any.
+export function isolatedEnv(env, root, lease = null) {
+  const home = join(root, 'home'), cache = join(root, 'cache'), config = join(home, '.feishu-cli', 'config.yaml');
+  // The modes are set after making, as the umask only narrows what `mkdir` and `writeFile` are given.
+  for (const dir of [root, home, join(home, '.feishu-cli'), cache]) { if (dir !== root) mkdirSync(dir, { mode: 0o700 }); chmodSync(dir, 0o700); }
+  writeFileSync(config, '', { mode: 0o600 });
+  chmodSync(config, 0o600);
   const out = { ...env, HOME: home, FEISHU_CLI_CONFIG_DIR: cache };
   for (const name of CREDENTIAL_ENV) delete out[name];
   if (lease) Object.assign(out, { FEISHU_USER_ACCESS_TOKEN: lease.accessToken, FEISHU_APP_ID: lease.appId, FEISHU_APP_SECRET: lease.appSecret, FEISHU_BASE_URL: lease.baseUrl });
@@ -139,7 +139,14 @@ export async function run(argv, { env = process.env, request = ipcRequest, stdou
   try { accessSync(binary, constants.X_OK); } catch { return fail('本机还没装好原生 feishu-cli：请在 Coda 插件页为飞书插件重新运行准备环境，或重新安装插件'); }
   let lease = null;
   if (verdict.kind === 'lease') try { lease = await ask('lease'); } catch (error) { return fail(error.message); }
-  return runNative(binary, ['--config', configPath(stateDir), ...argv], isolatedEnv(env, stateDir, lease));
+  let root;
+  try {
+    root = mkdtempSync(join(env.TMPDIR?.trim() || tmpdir(), 'feishu-cli-'));
+    return await runNative(binary, argv, isolatedEnv(env, root, lease));
+  } catch (error) { return fail(`没法为本次运行建临时目录：${error.message}`); } finally {
+    // What cannot be removed (a read-only directory the native CLI left) stays in TMPDIR, and does not change how the run ended.
+    if (root) try { rmSync(root, { recursive: true, force: true }); } catch {}
+  }
 }
 
 // The native CLI in the caller's directory with its standard streams; the signals this process is sent are passed on.
