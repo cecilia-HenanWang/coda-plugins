@@ -16,6 +16,7 @@
   "opencode 插件": ["plugins/opencode/"],
   "review 插件": ["plugins/review/"],
   "scheduler 插件": ["plugins/scheduler/"],
+  "space-butler 插件": ["plugins/space-butler/"],
   "testbed 插件": ["plugins/testbed/"],
   "测试": ["test/"],
   "文档": ["docs/", "README.md"],
