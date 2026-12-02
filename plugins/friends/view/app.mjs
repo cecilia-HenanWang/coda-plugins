@@ -6,11 +6,13 @@
 // 网络节点（friendNodes / removeFriendNode，试用）：分节标题行的入口打开抽屉，列出入了网却没完成互认的残留节点，删除由客户端弹确认框；
 // 移除好友后留在网络里的节点（status.networkRemovals）显示在分节里，用户点「重试」才读、才删，页面不会自己调用。
 // 昵称、头像都由 Accord 公钥推出（WebView 标准库 coda-view://lib/v1/accord.js、avatar.mjs），没有可编辑的名片；
+// 昵称的统一样式（曜金、铂银、寒霜尾号）由 accord-name.mjs 异步接入，旧版客户端没有时照旧显示普通文字。
 // 节点名等外来数据一律用 textContent / DOM API 渲染，从不拼 HTML 字符串。
 import { identityTitles, isAuthor, shortAuthor } from 'coda-view://lib/v1/accord.js';
 import { accordStatusSummary, resolveAvatar } from '../lib/avatar.mjs';
 import { encodeInvite, parseInvite } from '../lib/friends.mjs';
 import { applyEntry, applyOffline, friendSections, identities, listMembers, memberOf, memberTitles } from '../lib/view-members.mjs';
+import { accordName, loadAccordName } from './accord-name.mjs';
 import { fill, h, identiconSvg, svg } from './dom.mjs';
 import qrcode from './vendor/qrcode.mjs';
 
@@ -170,7 +172,7 @@ function drawHero(id, sections, titles) {
     h('div', { class: 'hero-body' },
       h('div', { class: 'hero-id' },
         h('span', { class: 'av-ring' }, avatar(resolveAvatar({ author, name }), 'lg')),
-        h('div', { class: 'hero-names' }, h('div', { class: 'name-line' }, h('h2', { class: 'hero-name selectable' }, name), h('span', { class: 'tag' }, '我的身份')),
+        h('div', { class: 'hero-names' }, h('div', { class: 'name-line' }, h('h2', { class: 'hero-name selectable' }, accordName({ author, title: name })), h('span', { class: 'tag' }, '我的身份')),
           h('button', { class: 'fp mono', type: 'button', disabled: !author, title: author ? '复制完整公钥' : '', onclick: () => copyKey(author),
           }, author ? `ed25519:${summary.short}… · 复制` : !ready ? '读不到公钥' : summary.cert === 'no_identity' ? '未建身份' : '未取得公钥'))),
       !author && ready ? h('p', { class: 'hint' }, '这台电脑还没有 Accord 身份：前往客户端「设置 › 身份」创建后，好友才能认出你。') : null,
@@ -216,7 +218,7 @@ function openInvite(m) {
 }
 const inviterTitle = author => memberTitles(members).get(author) ?? identityTitles([author]).get(author);
 // 头像加名字（几何纹头像由公钥推出；没有公钥的旧邀请写「对方」）。
-const personView = (author, name, ...more) => h('div', { class: 'person' }, avatar(resolveAvatar({ author, name }), 'lg'), h('div', { class: 'person-info' }, h('div', { class: 'nm' }, name), ...more));
+const personView = (author, name, ...more) => h('div', { class: 'person' }, avatar(resolveAvatar({ author, name }), 'lg'), h('div', { class: 'person-info' }, h('div', { class: 'nm' }, accordName({ author, title: name })), ...more));
 
 // 「邀请对方」：生成 coda.inviteFriend 的邀请，编成一行邀请码，配二维码。
 const generated = { state: 'idle', code: '', author: null, error: '', copied: false, copyError: '', token: 0, timer: 0 };
@@ -311,7 +313,7 @@ function drawAccept() {
   accept.again.textContent = state === 'done' ? '再加一位' : '换一个邀请码';
   accept.cardBox.hidden = !card;
   if (!card) return;
-  const line = card.kind ? h('div', { class: card.kind }, card.text)
+  const line = card.kind ? h('div', { class: card.kind }, Array.isArray(card.text) ? card.text.map(part => (typeof part === 'string' ? part : accordName(part))) : card.text)
     : h('div', { class: 'secondary' }, `邀请你成为好友${card.expires ? ` · 还有 ${left(card.expires - Date.now())}过期` : ''}`);
   fill(accept.cardBox, personView(card.inviter, card.inviter ? inviterTitle(card.inviter) : '对方', line));
 }
@@ -373,7 +375,7 @@ async function submitInvite() {
     if (isAuthor(author)) card.inviter = author;
     if (isAuthor(author) && coded && coded !== author) {
       const titles = identityTitles([coded, author]);
-      Object.assign(card, { kind: 'error', text: `互认出的身份是 ${titles.get(author)}，和邀请码里写的 ${titles.get(coded)} 不一样` });
+      Object.assign(card, { kind: 'error', text: ['互认出的身份是 ', { author, title: titles.get(author) }, '，和邀请码里写的 ', { author: coded, title: titles.get(coded) }, ' 不一样'] });
     } else Object.assign(card, { kind: 'ok', text: '已成为好友' });
     show('', 'hint');
   } catch (e) {
@@ -497,10 +499,10 @@ function drawDetail() {
   if (!row) return;
   const many = row.channels.length > 1, [ch] = row.channels, key = rowKey(m, ch.node);
   const busy = state.busy.has(key), notice = state.notice.get(key), copied = row.author ? state.notice.get(copiedKey(m, row)) : null;
-  detail.dialog.heading.textContent = multi ? `${row.title} · ${m.name}` : row.title;
+  fill(detail.dialog.heading, accordName({ author: row.author, title: row.title }), multi ? ` · ${m.name}` : null);
   detail.card.replaceChildren(h('div', { class: 'mini-card' }, h('div', { class: 'banner small' }),
     h('div', { class: 'mini-body row' }, h('span', { class: 'av-ring lg' }, avatar(rowAvatar(row), 'lg')),
-      h('div', { class: 'mini-names' }, h('div', { class: 'mini-name truncate selectable' }, row.title)),
+      h('div', { class: 'mini-names' }, h('div', { class: 'mini-name truncate selectable' }, accordName({ author: row.author, title: row.title }))),
       h('span', { class: `badge ${row.status}` }, STATUS_TEXT[row.status]))));
   detail.info.replaceChildren(
     ...fact('公钥', row.author ? h('span', { class: 'mono key-full' }, row.author) : h('span', { class: 'secondary' }, '密钥未互认'),
@@ -690,6 +692,8 @@ function shareRow({ key, name, sub, subKind, scope, badge, busy, menu }) {
     open && menu ? h('div', { class: 'menu', role: 'menu' }, menu.map(item => h('button', { type: 'button', role: 'menuitem', class: item.danger ? 'danger' : '',
       onclick: e => { e.stopPropagation?.(); item.run(); } }, item.label, item.note ? h('span', { class: 'menu-note' }, item.note) : null))) : null);
 }
+// 收到的代理机器名 `<机器名>@<好友昵称>`：拆分字段齐全时只给好友身份片段上统一样式，缺字段（重启后读回的）照旧显示 name。
+const proxyName = ({ name, machineName, ownerAuthor, ownerTitle }) => machineName && ownerAuthor && ownerTitle ? [machineName, '@', accordName({ author: ownerAuthor, title: ownerTitle })] : name;
 function drawShare(m, row) {
   const sh = shareOf(m), scope = scopeNote(row.certified);
   const mine = [
@@ -706,7 +710,7 @@ function drawShare(m, row) {
       menu: [{ label: '移除', run: () => { sh.pending = sh.pending.filter(one => one !== p); state.menu = null; draw(); } }] })),
   ];
   const their = sh.theirs.get(row.author);
-  const theirRows = (their?.rows ?? []).map(proxy => shareRow({ key: `t:${proxy.key}`, name: proxy.name, scope: scopeView(sh, `t:${proxy.key}`, proxy.restrict), badge: PROXY_STATUS[proxy.status] ?? ['不可用', 'pending'] }));
+  const theirRows = (their?.rows ?? []).map(proxy => shareRow({ key: `t:${proxy.key}`, name: proxyName(proxy), scope: scopeView(sh, `t:${proxy.key}`, proxy.restrict), badge: PROXY_STATUS[proxy.status] ?? ['不可用', 'pending'] }));
   const ops = sh.ops.get(row.author);
   const canGrant = row.channels.some(c => c.status === 'bound') && Boolean(row.author) && sh.grants !== null && !sh.corrupt;
   fill(detail.share,
@@ -1066,7 +1070,7 @@ function friendTile(m, row) {
   const meta = row.short ? `@${row.short}` : '密钥未互认';
   return h('li', {}, h('button', { class: 'f-tile', type: 'button', 'aria-label': `${row.title}，${STATUS_TEXT[row.status]}${count > 1 ? `，${count} 条连接` : ''}`, onclick: () => openDetail(m, row) },
     avatar(rowAvatar(row), 'sm'),
-    h('span', { class: 'f-info' }, h('span', { class: 'f-name truncate' }, row.title),
+    h('span', { class: 'f-info' }, h('span', { class: 'f-name truncate' }, accordName({ author: row.author, title: row.title })),
       h('span', { class: 'f-meta truncate' }, count > 1 ? `${meta} · ${count} 条连接${row.status === 'bound' && pending ? `（${pending} 待互认）` : ''}` : meta)),
     h('span', { class: `badge ${row.status}` }, STATUS_TEXT[row.status])));
 }
@@ -1105,6 +1109,7 @@ function draw() {
 picker.dialog.scrim.hidden = true;
 root.replaceChildren(page, detail.dialog.scrim, invite.dialog.scrim, picker.dialog.scrim, net.dialog.scrim);
 
+loadAccordName(() => { draw(); drawGenerated(); drawAccept(); });
 coda.header({ text: '好友' }).catch(() => {});
 requestAdd(coda.args);
 coda.on('context', ({ args }) => requestAdd(args));

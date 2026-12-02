@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { identiconPattern } from '@coda-console/protocol/accord';
+import { identiconPattern, identityTitles } from '@coda-console/protocol/accord';
 import { XS_A, XS_B, titleOf as identityTitle } from '../../helpers/accord-keys.mjs';
 import { encodeInvite, parseInvite } from '../../../plugins/friends/lib/friends.mjs';
 import qrcode from '../../../plugins/friends/view/vendor/qrcode.mjs';
@@ -2587,4 +2587,73 @@ test('when the groups view cannot be opened (friend-chat not installed, no open 
   groupButtons(bare.page)[0].fire('click');
   await flush();
   assert.ok(bare.page.text().includes('打不开群聊页'));
+});
+
+// ---- 幸运尾号的统一昵称样式（coda-view://lib/v1/accord-name.js，由 test/coda-view-loader.mjs 映射到契约实现） ----
+// 昵称都是 sakura，尾号末 4 位依次 8888（曜金）、6666（铂银）、0000（寒霜）；GOLD_2 与 GOLD 撞号，撞号后各扩到 5 位（#38888、#48888），后缀保留。
+const key28 = tail => `ed25519:24005142202c7fffffffffffffffffffffffffffffffffffffffffff${tail}`;
+const GOLD = key28('00000ae8'), GOLD_2 = key28('000031f8'), SILVER = key28('0000023a'), FROST = key28('00000f40');
+const styled = (page, node) => page.all(n => n.attrs['data-accord-style'] !== undefined, node).map(n => [n.textContent, n.attrs['data-accord-style']]);
+const NAMES = identityTitles([GOLD, GOLD_2, SILVER, FROST, FRIEND]);
+
+test('with accord-name.js the hero, the friend list and the friend detail style lucky tails: 8888 gold, 6666 silver, 0000 frost, others standard, a widened tail keeps its suffix, and the spoken labels stay plain text', async t => {
+  const { page, log } = await open(t);
+  await flush();
+  feed(log, 'a', { friends: [{ node: 'n1', author: SILVER, bound: true }, { node: 'n2', author: FROST, bound: true }, { node: 'n3', author: FRIEND, bound: true }, { node: 'n4', author: GOLD_2, bound: true }] }, GOLD);
+  await flush();
+  assert.match(NAMES.get(GOLD), /#38888$/);
+  assert.match(NAMES.get(GOLD_2), /#48888$/);
+  assert.deepEqual(styled(page, heroes(page)[0]), [[NAMES.get(GOLD), 'gold']]);
+  assert.ok(cls(page.all(n => cls(n).startsWith('hero-name '))[0].children[0]).includes('coda-accord-name--gold'));
+  const rows = new Map(tiles(page).map(tile => [styled(page, tile)[0][0], [styled(page, tile)[0][1], tile.attrs['aria-label']]]));
+  const expected = [[SILVER, 'silver'], [FROST, 'frost'], [FRIEND, 'standard'], [GOLD_2, 'gold']];
+  assert.deepEqual([...rows.keys()].sort(), expected.map(([author]) => NAMES.get(author)).sort());
+  for (const [author, style] of expected) assert.deepEqual(rows.get(NAMES.get(author)), [style, `${NAMES.get(author)}，已互认`]);
+  assert.ok(page.all(n => cls(n).startsWith('f-name truncate')).length === 4, 'the single-line ellipsis container stays');
+  tiles(page).find(tile => styled(page, tile)[0][1] === 'frost').fire('click');
+  await flush();
+  const detail = scrims(page)[0];
+  const head = page.all(n => n.tag === 'h3', detail)[0];
+  assert.deepEqual([head.textContent, styled(page, head)], [NAMES.get(FROST), [[NAMES.get(FROST), 'frost']]]);
+  assert.deepEqual(styled(page, page.all(n => cls(n).startsWith('mini-name'), detail)[0]), [[NAMES.get(FROST), 'frost']]);
+});
+
+test('on several machines the detail heading styles only the name and appends the machine name as plain text', async t => {
+  const { page, log } = await open(t, { machines: [A, B] });
+  feed(log, 'a', { friends: [{ node: 'n1', author: SILVER, bound: true }] }, GOLD);
+  await flush();
+  tiles(page)[0].fire('click');
+  await flush();
+  const head = page.all(n => n.tag === 'h3', scrims(page)[0])[0];
+  assert.equal(head.textContent, `${NAMES.get(SILVER)} · A`);
+  assert.deepEqual(styled(page, head), [[identityTitles([GOLD, SILVER]).get(SILVER), 'silver']]);
+});
+
+test('the generated invite card styles the inviter, and the mismatch notice styles both names it spells out', async t => {
+  const { page, log } = await open(t, { inviteFriend: () => ({ text: INVITE, expires: EXPIRES, machine: 'a', space: 's' }), call: input => (input.control ? { node: 'n9' } : { author: FROST }) });
+  feed(log, 'a', { friends: [] }, GOLD);
+  await flush();
+  page.button('添加好友').fire('click');
+  const invite = scrims(page)[1];
+  page.button('生成邀请码').fire('click');
+  await flush();
+  assert.deepEqual(styled(page, invite), [[identityTitle(GOLD), 'gold']]);
+  buttonIn(page, invite, '接受邀请').fire('click');
+  const form = acceptForm(page, invite);
+  pasteInvite(form, inviteCode({ author: SILVER }));
+  assert.deepEqual(styled(page, form.card), [[identityTitle(SILVER), 'silver']]);
+  form.submit.fire('click');
+  await flush();
+  assert.ok(form.card.textContent.includes(`互认出的身份是 ${identityTitle(FROST)}，和邀请码里写的 ${identityTitle(SILVER)} 不一样`));
+  assert.deepEqual(styled(page, form.card).slice(-2), [[identityTitle(FROST), 'frost'], [identityTitle(SILVER), 'silver']]);
+});
+
+test('a received proxy row with its split fields styles only the friend part of machine@friend; without them it stays the plain name', async t => {
+  const row = (key, extra) => ({ key, grant: key, holder: SILVER, name: 'box@sakura #6666', os: 'linux', user: 'u', status: 'available', ...extra });
+  const { page, detail } = await openShare(t, { share: { 'proxies.list': () => [
+    row('k1', { machineName: 'box', ownerAuthor: SILVER, ownerTitle: 'sakura #6666' }), row('k2', { name: 'mac@sakura #8888', machineName: 'mac', ownerAuthor: GOLD, ownerTitle: 'sakura #8888' }),
+    row('k3', { name: 'old@sakura #0000' }), row('k4', { name: 'plain@xs #1234', machineName: 'plain', ownerAuthor: FRIEND, ownerTitle: 'xs #1234' })] } });
+  const theirs = listRows(page, detail).slice(-4);
+  assert.deepEqual(theirs.map(one => page.all(n => cls(n).startsWith('g-name'), one)[0].textContent), ['box@sakura #6666', 'mac@sakura #8888', 'old@sakura #0000', 'plain@xs #1234']);
+  assert.deepEqual(theirs.map(one => styled(page, one)), [[['sakura #6666', 'silver']], [['sakura #8888', 'gold']], [], [['xs #1234', 'standard']]]);
 });
