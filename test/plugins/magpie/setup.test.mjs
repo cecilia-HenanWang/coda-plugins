@@ -130,7 +130,10 @@ const put = (file, value) => { writeFileSync(`${file}.tmp`, JSON.stringify(value
 // A magpie whose program on disk is `disk`: it writes down in `log` what it is asked (with, asked its version, whether the sign-ins
 // stay unread and whether its standard input ends at once; given `daemon`, the PATH), and `daemon restart` ends with `restart`,
 // making the gateway of `state` say `restarted` 300 ms later (null: it stops answering; 'same': the version it had; default: `disk`),
-// each answer `late` ms late. `stubborn`: the command it is (`--version` or `daemon`) ignores TERM and never ends.
+// each answer `late` ms late. `stubborn`: the command it is (`--version` or `daemon`) ignores TERM, writes `ready` to `<log>.ready` once it does,
+// and ends by itself after STUBBORN_ENDS ms, writing `ended by itself` there: only being killed first keeps that line away.
+// Longer than the limit the test gives, so a program that is not killed at it ends the call later and visibly.
+const STUBBORN_ENDS = 4_000;
 function aligned(home, log, state, { disk = '0.1.5300', restart = 0, restarted, late = 0, stubborn = null } = {}) {
   mkdirSync(join(home, 'tools'), { recursive: true });
   const path = join(home, 'tools/magpie');
@@ -143,7 +146,11 @@ const note = { args };
 if (args[0] === '--version') Object.assign(note, { accounts: process.env.MAGPIE_NO_ACCOUNTS, stdin });
 if (args[0] === 'daemon') Object.assign(note, { stdin, path: process.env.PATH });
 appendFileSync(${JSON.stringify(log)}, JSON.stringify(note) + '\\n');
-if (args[0] === ${JSON.stringify(stubborn)}) { process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); }
+if (args[0] === ${JSON.stringify(stubborn)}) {
+  process.on('SIGTERM', () => {});
+  appendFileSync(${JSON.stringify(`${log}.ready`)}, 'ready\\n');
+  setTimeout(() => { appendFileSync(${JSON.stringify(`${log}.ready`)}, 'ended by itself\\n'); process.exit(0); }, ${STUBBORN_ENDS});
+}
 else {
 if (args[0] === '--version') { console.log('magpie ${disk}'); process.exit(0); }
 if (args.join(' ') === 'daemon restart') {
@@ -207,14 +214,15 @@ test('a restart that fails does not fail the setup: one line says why, that the 
 });
 
 test('a magpie that ignores TERM is killed at its time: asked its version, it says none and nothing is restarted; restarting, it is said not to have ended', async t => {
-  const limits = { ...ALIGN, version: 300, restart: 300 };
+  // The limit leaves a slow machine the time to start the program (its `ready`) before it is killed.
+  const limits = { ...ALIGN, version: 1_500, restart: 1_500 };
   for (const [stubborn, check] of [['--version', result => assert.equal(result, 'left')],
-    ['daemon', async promise => assert.rejects(promise, { message: 'magpie daemon restart 0.3 秒内没有结束' })]]) {
+    ['daemon', async promise => assert.rejects(promise, { message: 'magpie daemon restart 1.5 秒内没有结束' })]]) {
     const home = machine(t), log = join(home, 'magpie.log'), state = join(home, 'state.json'), address = await running(t, state);
     put(state, { version: '0.1.1330', serves: 'serve' });
-    const started = Date.now(), aligning = align({ magpie: aligned(home, log, state, { stubborn }).path, gateway: address, env: PATHS, limits });
+    const aligning = align({ magpie: aligned(home, log, state, { stubborn }).path, gateway: address, env: PATHS, limits });
     if (stubborn === 'daemon') await check(aligning); else check(await aligning);
-    assert.ok(Date.now() - started < 2_000, stubborn);
+    assert.equal(said(`${log}.ready`), 'ready\n', 'it started, and was killed before it could end by itself');
     assert.deepEqual(notes(log).map(note => note.args[0]), stubborn === 'daemon' ? ['--version', 'daemon'] : ['--version']);
   }
 });
