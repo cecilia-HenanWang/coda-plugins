@@ -4,7 +4,8 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { CHARACTERS, STATES, FRAMES, PERIOD, spriteFrame } from '../../../plugins/space-butler/view/rules.js';
+import { fillOf, framesOf, stripsOf } from '../../../scripts/space-butler-strips.mjs';
+import { CHARACTERS, STATES, FRAMES, PERIOD, REVEAL, SIZE, MIN_REVEAL_FILL, STRIPS, spriteFrame } from '../../../plugins/space-butler/view/rules.js';
 
 const root = fileURLToPath(new URL('../../../plugins/space-butler/', import.meta.url));
 const read = path => readFileSync(join(root, path), 'utf8');
@@ -35,6 +36,29 @@ test('同一状态的各帧路径互不相同，且没有多余的帧图', () =>
   assert.deepEqual(found.sort(), [...expected].sort());
 });
 
+test('STRIPS 与实际素材一致：重新按素材算出来的就是 rules.js 里写的（不一致时跑 node scripts/space-butler-strips.mjs 重贴）', async () => {
+  assert.deepEqual(await stripsOf(), STRIPS);
+});
+
+test('半藏露出的那一条：4 个角色、每种姿态的每一帧，贴左贴右两边露出的 32 点里不透明像素都不少于 MIN_REVEAL_FILL', async () => {
+  let checked = 0;
+  for (const character of CHARACTERS) {
+    const frames = new Map((await framesOf(character)).map(frame => [`sprites/${character}/${frame.file}`, frame]));
+    for (const state of STATES) for (let index = 0; index < FRAMES[state]; index++) {
+      const path = spriteFrame(character, state, index * PERIOD), frame = frames.get(path);
+      assert.ok(frame, `${path} 能解出透明通道`);
+      for (const side of ['left', 'right']) {
+        const from = STRIPS[character][side];
+        assert.ok(from >= 0 && from + REVEAL <= SIZE, `${character} 贴${side === 'left' ? '左' : '右'}露出的那一条在素材里`);
+        const fill = fillOf(frame, from);
+        assert.ok(fill >= MIN_REVEAL_FILL, `${path} 贴${side === 'left' ? '左' : '右'}（第 ${from} 列起）露出的那一条里角色像素只占 ${(fill * 100).toFixed(1)}%，低于 ${MIN_REVEAL_FILL * 100}%`);
+      }
+      checked++;
+    }
+  }
+  assert.equal(checked, CHARACTERS.length * STATES.reduce((sum, state) => sum + FRAMES[state], 0));
+});
+
 test('插件内素材总大小在 2 MiB 以内', () => {
   assert.ok(sizeOf('view/sprites') < 2 * 1024 * 1024);
 });
@@ -62,5 +86,5 @@ test('署名、说明与许可文件都在，含原作者与 CC BY 4.0，且全�
   assert.ok(read('THIRD_PARTY_NOTICES.md').includes('https://creativecommons.org/licenses/by/4.0/'));
   assert.ok(read('THIRD_PARTY_NOTICES.md').includes('https://github.com/springtiger07/codex-chibi-girl-pets'));
   for (const file of ['main.mjs', 'view', 'skills']) assert.ok(manifest.files.includes(file), `${file} 在 files 里`);
-  assert.equal(manifest.version, '0.1.0');
+  assert.equal(manifest.version, '0.1.1');
 });
