@@ -1,0 +1,188 @@
+// 把本机的 Agent 借给好友（coda#3130）的出借端：授权、定向目录、好友桥、撤权。借用端网关（coda/agent-gateway@1）与界面不在这里。
+//
+// - 授权：授权表（rpc-store 的 grants.json）里的 Agent 类行，把本机一条 coda/agent@1 记录借给一台好友机器（受授的是那台的机器钥匙，不是好友的作者）。
+//   首发只借 Claude（spec.agent 为 claude-sdk），别的拒绝。用 `coda self agents.list|agents.grant|agents.revoke` 读写。
+// - 定向目录：每台受授机器一条 friends/rpc-agents，本机机器钥匙签，受众恰是那台的机器钥匙；列出授给它的 Agent（授权号与那条 Agent 记录的 spec），
+//   并写明本机好友桥记录的 ID。授出、撤销与 Agent 记录变化时重发或撤回；发不出去的记下来，Accord 变化与定时兜底时再补。
+// - 好友桥：本插件持有一条 friends/agent-bridge@1（key local），对好友开放四条流 acp-out、acp-in、project-in、project-out。来访者只认宿主给的
+//   `ctx.caller.friend.machine`；请求带的授权号须是授给这台机器、没撤、由本机此刻的机器钥匙授出的那份。通过后以本插件身份开那份授权指向的
+//   coda/agent@1 记录的同名流（lend 权限组），查询串里 `grant` 填这份授权号，其余参数照转；请求体与响应体原样双向转，任一方走了另一方随之放手。
+// - 撤权：先把授权持久标为已撤（之后的新连接读到就拒），再中止这份授权正在转的流，然后调 coda/agent@1 的 `forget({ grant })`（寻址这份授权指向的那条
+//   Agent 记录，记录不在的 not_found 照收），最后重发或撤回定向目录。启动时对每份已撤的授权重放一次 forget。
+import { isDeepStrictEqual } from 'node:util';
+import { statusOf } from './friends.mjs';
+import { MAX_BODY_BYTES } from './outbox.mjs';
+import { KIND_AGENTS, agentsId, agentsRecord, isAuthor, machineOf } from './rpc-format.mjs';
+import { POLL_MS } from './rpc-holder.mjs';
+
+const ACCORD = { kind: 'coda/accord@1', id: 'local' };
+export const AGENT = 'coda/agent@1', BRIDGE = 'friends/agent-bridge@1', BRIDGE_KEY = 'local';
+// 首发能借出的 Agent（coda/agent@1 的 spec.agent）。
+export const LENDABLE = Object.freeze(['claude-sdk']);
+// 桥的四条流；请求方带请求体的两条（write 形状）。
+export const BRIDGE_STREAMS = Object.freeze(['acp-out', 'acp-in', 'project-in', 'project-out']);
+const WRITES = new Set(['acp-in', 'project-in']);
+
+const message = e => String(e?.message ?? e);
+
+/**
+ * `store`：rpc-store；`signRpc`、`retractRpc`、`onAccord`：网关的内部签名、撤回入口与 Accord 变化通知。
+ * 定向目录或 forget 没做成用 `onError` 报出（默认写到 stderr），目录留待下次补；授予、撤销时没做成的也写进它们的返回。
+ */
+export function createLending(coda, { store, signRpc, retractRpc, onAccord, now = Date.now, timers = globalThis, pollMs = POLL_MS, onError = e => console.error(e.message) } = {}) {
+  let stopped = false, bridgeId = null, timer = null, chain = Promise.resolve();
+  const handles = [];
+  const active = new Map(); // 请求带的授权号 → 正在转的流各自的 AbortController
+  const dirty = new Set(); // 定向目录还没跟上的受授机器
+
+  const fail = (code, text) => coda.error(code, text, { effects: 'none' });
+
+  async function identity() {
+    let accord = null;
+    try { accord = await coda.get(ACCORD); } catch { /* 没有 Accord：没有身份 */ }
+    const friends = Array.isArray(accord?.status?.friends) ? accord.status.friends : [];
+    return { machine: machineOf(accord), bound: new Set(friends.filter(friend => statusOf(friend) === 'bound' && isAuthor(friend.machine)).map(friend => friend.machine)) };
+  }
+  // 本机自己的那条 Agent 记录；没有（或不是本机的）给 null。
+  async function agentRecord(id) {
+    let record;
+    try { record = await coda.get({ kind: AGENT, id }); } catch (e) { if (e?.code === 'not_found') return null; throw e; }
+    return record?.local === true ? record : null;
+  }
+
+  // ---- 定向目录 ----
+
+  // 同一时刻只同步一台；没做成的记进 `dirty`，之后再补。给 null 是跟上了，否则给没做成的那个错误。
+  function syncCatalog(grantee) {
+    const run = chain.then(() => syncCatalogNow(grantee));
+    chain = run.catch(() => {});
+    return run.then(() => { dirty.delete(grantee); return null; }, e => { dirty.add(grantee); onError(e); return e; });
+  }
+  // 这台受授机器此刻该看到的：本机此刻的机器钥匙授出、没撤、Agent 记录还在的授权。一份也没有就撤回；有就与 Accord 里本机签出的那条比，不一样才签。
+  async function syncCatalogNow(grantee) {
+    const { machine } = await identity();
+    if (!isAuthor(machine)) throw fail('invalid_state', '读不出本机的机器钥匙，借出 Agent 的目录没有发出');
+    if (stopped) return;
+    const rows = (await store.listAgentGrants()).filter(row => row.revokedAt === undefined && row.grantee === grantee && row.holder.machine === machine)
+      .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
+    const agents = [];
+    for (const row of rows) {
+      const record = await agentRecord(row.agent);
+      if (record) agents.push({ grant: row.id, spec: record.spec });
+    }
+    const id = agentsId(grantee);
+    if (!agents.length) { await retractRpc({ kind: KIND_AGENTS, id, author: machine }); return; }
+    const record = agentsRecord({ holder: machine, grantee, bridge: bridgeId, agents });
+    const [mine] = (await coda.query(ACCORD, 'records', { kind: KIND_AGENTS, author: machine, id, limit: 1 }))?.records ?? [];
+    // 读完之后才撤的，撤权排在这之后的那次同步会撤掉它。
+    if (mine?.local === true && isDeepStrictEqual(mine.body, record.body)) return;
+    try { await signRpc(record); } catch (e) {
+      // 正文超过网关或 Accord 的上限：重试也发不出去，原因里写明。
+      const bytes = Buffer.byteLength(JSON.stringify(record.body));
+      if (e?.code === 'too_large' || bytes > MAX_BODY_BYTES) throw fail('too_large', `定向目录的正文 ${bytes} 字节，超过上限（${MAX_BODY_BYTES} 字节），重试也发不出去：${message(e)}`);
+      throw e;
+    }
+  }
+  const retry = () => { for (const grantee of dirty) syncCatalog(grantee); };
+
+  // ---- 授予、撤销与列出 ----
+
+  const describe = row => ({ grant: row.id, machine: row.grantee, agent: row.agent, createdAt: row.createdAt,
+    ...(row.revokedAt === undefined ? {} : { revokedAt: row.revokedAt }), status: row.revokedAt === undefined ? 'available' : 'revoked' });
+
+  async function grant({ machine, agent } = {}) {
+    if (stopped) throw fail('interrupted', '好友网关已停止');
+    if (!isAuthor(machine)) throw fail('invalid_input', 'machine 须是好友那台的机器钥匙（ed25519:…）');
+    if (typeof agent !== 'string' || !agent) throw fail('invalid_input', `agent 须是本机一条 ${AGENT} 记录的 ID`);
+    const record = await agentRecord(agent);
+    if (!record) throw fail('not_found', `本机没有 Agent 记录 ${agent}`);
+    if (!LENDABLE.includes(record.spec?.agent)) throw fail('invalid_input', `现在只能借出 ${LENDABLE.join('、')}，这条是 ${record.spec?.agent ?? '未知 Agent'}`);
+    const me = await identity();
+    if (!isAuthor(me.machine)) throw fail('invalid_state', '读不出本机的机器钥匙，不能授权');
+    if (!me.bound.has(machine)) throw fail('invalid_input', '这不是已互认的好友机器');
+    const { entry } = await store.addAgentGrant({ holder: { machine: me.machine }, grantee: machine, agent, createdAt: now() });
+    // 目录这次没发出去：授权已落盘、照常补发，返回如实说目录待同步。
+    const failed = await syncCatalog(machine);
+    return failed ? { ...describe(entry), status: 'catalog_pending', catalogError: message(failed) } : describe(entry);
+  }
+
+  async function revoke({ grant: id } = {}) {
+    if (typeof id !== 'string' || !id) throw fail('invalid_input', 'grant 须是授权号');
+    // 先落盘：之后来的连接读到已撤就拒。
+    const row = await store.revokeAgentGrant(id);
+    if (!row) throw fail('not_found', `没有 Agent 授权 ${id}`);
+    for (const controller of active.get(id) ?? []) controller.abort(fail('revoked', '授权已撤销'));
+    const unfinished = await forget(row);
+    await syncCatalog(row.grantee);
+    return unfinished ? { ...describe(row), cleanup: 'incomplete', cleanupError: unfinished.message } : describe(row);
+  }
+
+  // 清这份授权在本机的借出状态；Agent 记录不在的 not_found 照收。没做成的报出并给回那个错误（撤销把它写进返回），下次启动重放。
+  async function forget(row) {
+    try { await coda.call({ kind: AGENT, id: row.agent }, 'forget', { grant: row.id }); } catch (e) {
+      if (e?.code === 'not_found') return null;
+      const error = Object.assign(new Error(`Agent 授权 ${row.id} 的借出状态清理没完成（${message(e)}），下次启动会重放 forget`), { code: 'forget_failed', cause: e });
+      onError(error);
+      return error;
+    }
+    return null;
+  }
+
+  const list = async () => ({ grants: (await store.listAgentGrants()).map(describe) });
+
+  // ---- 好友桥 ----
+
+  const refused = () => fail('forbidden', '没有这份 Agent 授权，或它不是给这台机器的');
+  const contentType = headers => { const type = headers?.get('content-type'); return type ? { 'content-type': type } : {}; };
+
+  // 一次来访：先登记中止的手柄、再读授权，撤权落盘之后来的读得到已撤，落盘之前登记的会被撤权中止。
+  async function bridge(name, request, { input, caller, signal }) {
+    const friend = caller?.friend?.machine, controller = new AbortController(), held = active.get(input.grant) ?? new Set();
+    active.set(input.grant, held.add(controller));
+    const release = () => { held.delete(controller); if (!held.size && active.get(input.grant) === held) active.delete(input.grant); };
+    try {
+      const row = isAuthor(friend) ? await store.getAgentGrant(input.grant) : null;
+      const ok = row && row.revokedAt === undefined && row.grantee === friend && row.holder.machine === (await identity()).machine;
+      if (!ok || stopped || controller.signal.aborted) throw refused();
+      const { grant, ...rest } = input, both = AbortSignal.any([signal, controller.signal]);
+      const upstream = await coda.openStream({ kind: AGENT, id: row.agent }, name, { search: `?${new URLSearchParams({ ...rest, grant: row.id })}`, signal: both,
+        ...(WRITES.has(name) ? { body: request.body, headers: contentType(request.headers) } : {}) });
+      const init = { status: upstream.status, headers: contentType(upstream.headers) };
+      if (!upstream.body) { release(); return new Response(null, init); }
+      // 原样转：读的一方走了（取消）、上游断了、来访者走了或撤权，管道两头一起放手。
+      const { readable, writable } = new TransformStream();
+      upstream.body.pipeTo(writable, { signal: both }).catch(() => {}).finally(release);
+      return new Response(readable, init);
+    } catch (e) { release(); throw e; }
+  }
+
+  return {
+    // `coda self` 的处理函数。
+    self: { 'agents.list': list, 'agents.grant': grant, 'agents.revoke': revoke },
+    // 测试与诊断用：此刻正在转的流有几条。
+    streams: () => [...active.values()].reduce((sum, one) => sum + one.size, 0),
+    async start() {
+      ({ id: bridgeId } = await coda.put({ kind: BRIDGE, key: BRIDGE_KEY }, { spec: {} }));
+      for (const name of BRIDGE_STREAMS) handles.push(await coda.stream(BRIDGE, name, (request, ctx) => bridge(name, request, ctx)));
+      if (stopped) return;
+      const rows = await store.listAgentGrants();
+      for (const row of rows) if (row.revokedAt !== undefined) await forget(row);
+      for (const grantee of new Set(rows.map(row => row.grantee))) await syncCatalog(grantee);
+      if (onAccord) handles.push(onAccord(retry));
+      // Agent 记录变了（模型、名字）或没了：指向它的授权所在的目录重发。
+      try {
+        handles.push(await coda.watch(AGENT, ({ id }) => {
+          store.listAgentGrants().then(all => { for (const grantee of new Set(all.filter(row => row.agent === id).map(row => row.grantee))) syncCatalog(grantee); }, onError);
+        }));
+      } catch { /* 读不了 Agent 记录：目录只在授出、撤销时跟上 */ }
+      timer = timers.setInterval(retry, pollMs);
+      timer?.unref?.();
+    },
+    stop() {
+      stopped = true;
+      if (timer) timers.clearInterval(timer);
+      timer = null;
+      for (const one of handles.splice(0)) one?.dispose?.();
+    },
+  };
+}

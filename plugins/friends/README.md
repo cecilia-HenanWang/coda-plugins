@@ -187,6 +187,23 @@ coda self grants.restrict '{"grant":"<授权号>","restrict":{"dirs":[…]}}'   
 - **请求被拒时**：授权在、请求方就是被授权人且仍是已绑定的好友时，持有方签回失败的结局，写明原因（如 `revoked`、`target_unreachable`、`target_offline`），效果 none，好友当场知道命令没有执行；这样的回答照常占每分钟的名额。别的请求（没有这条授权、不是好友、超了名额）持有方只记账、不回答，调用方 75 秒内收不到回执，按 `peer_offline`、效果未知失败。
 - 配额：每个好友至多 8 个在途、4 个同时执行、每分钟 30 个新请求；全机 32、8、120。
 
+## 把本机的 Agent 借给好友（出借端）
+
+出借端这一半（coda#3130）：授权、定向目录、好友桥、撤权。借用端（`coda/agent-gateway@1` 的实现）与好友详情里的界面还没有做，现在只能经 `coda self` 操作。要 Coda API Level 42（`coda/agent@1` 的 `lend` 权限组）。
+
+- **授权**：`coda self agents.grant '{"machine":"ed25519:…","agent":"<本机 coda/agent@1 记录 ID>"}'` 把本机一条 Agent 记录借给一台已互认的好友机器（受授的是好友那台的机器钥匙，好友表每项的 `machine`；不是好友的作者）。
+  首发只借 Claude（记录的 `spec.agent` 是 `claude-sdk`），别的 Agent、别台的记录、没互认的机器都拒绝。同一台机器、同一条记录已有没撤的授权就原样给回那一份。
+  返回的 `status` 是 `available`；定向目录这次没发出去时是 `catalog_pending`，`catalogError` 写明原因（正文超过网关或 Accord 上限、重试也发不出去的会写明），授权照样已落盘，目录照常补发。
+  授权存在 `rpc/grants.json` 里，是 Agent 类的一行（`type: "agent"`）：除了授权号、授予时本机的机器钥匙、授予与撤销时刻，只有受授机器钥匙（`grantee`）与 Agent 记录 ID（`agent`）。`coda self agents.list` 列出全部（撤了的也在）。
+- **定向目录**：每台受授机器一条 `friends/rpc-agents`，本机机器钥匙签，受众恰是那台的机器钥匙：`{ v: 1, holder, grantee, bridge, agents: [{ grant, spec }] }`，`spec` 是那条 `coda/agent@1` 记录的 spec（与协议包 `coda/agent-gateway@1` 的 `Target.spec` 同形），`bridge` 是本机好友桥记录的 ID。
+  授出、撤销、Agent 记录变了（模型、名字）或没了时重发或撤回；发不出去（读不出机器钥匙等）的记下来，Accord 变化与每 15 秒兜底时再补。
+- **好友桥**：本机一条 `friends/agent-bridge@1`（key `local`），只对好友开放四条流 `acp-out`、`acp-in`、`project-in`、`project-out`（`friendStreams`），参数同 `coda/agent@1` 的同名流、另加必填的 `grant`。
+  只认宿主给的 `ctx.caller.friend.machine`（请求里自报的身份不算）：`grant` 须是授给这台机器、没撤、由本机此刻的机器钥匙授出的那份，否则 `forbidden`、`effects: none`，什么也不开。
+  通过后以本插件身份（`lend`）开那份授权指向的 `coda/agent@1` 记录的同名流，查询串的 `grant` 填这份授权号，`participant`、`connection`、`turn` 照转；请求体与响应体原样双向转，读的一方取消、来访者走了、上游断了，另一头随之放手。整台机器同时只借给一个好友、工作目录按授权分开，由 Coda 判。
+- **撤权**：`coda self agents.revoke '{"grant":"…"}'`。先把授权落盘为已撤（之后的新连接读到就拒），再中止这份授权正在转的流，然后调 `coda/agent@1` 的 `forget({ grant })`（寻址那条 Agent 记录；记录已不在的 `not_found` 当作清过了），最后撤回或重发定向目录。
+  `forget` 别的失败时撤销与目录撤回照旧，返回里多 `cleanup: "incomplete"` 与 `cleanupError`（原因，并说明下次启动会重放）；每次启动对所有已撤的 Agent 授权重放一次 `forget`。
+- **新旧版本**：表里有 Agent 类的行时 `grants.json` 的 `v` 是 3，旧版把它当损坏、停止准入（同 v1→v2）；已有的 v1、v2 表照读。远程执行一侧的授权列表、准入与撤销都看不见 Agent 类的行。
+
 ## 社交网关
 
 签名写入与记录查询全部透传 `coda/accord@1`，网关自己没有第二份目录库。本机网关记录（`friends/social@1`，key `local`）的 `status` 给出作者、证书状态（`no_identity` / `needs_cert` / `active`）、好友数、待发数与暂停的 kind。
@@ -211,8 +228,8 @@ coda self grants.restrict '{"grant":"<授权号>","restrict":{"dirs":[…]}}'   
 ## 权限与数据边界
 
 - `friends/social@1` 的权限组：`read` 管 `friends`、`records`；`publish` 管 `publish`、`retract`、`outbox`。
-- `uses`：`coda/accord@1` 的 `read`（读好友表）、`publish`（网关代别的插件发布）、`manage`（接受邀请、互认、移除）；`coda/machine@1` 的 `read`（别台的目标读不到时，看那台还在不在空间里；好友页据此标出离线的电脑）；`friends/machine@1` 的 `read`（好友页读各台的身份与好友摘要）。`optionalUses`：`remote-exec/machine@1` 的 `use`（转给本机的远程执行，没装就没有这部分）。
-- 保留种类 `friends/rpc-grant`、`friends/rpc-call`、`friends/rpc-answer`：只有本插件的内部入口能签发与读取，通用网关的发布、撤回、`records`、`outbox` 都不给出。
+- `uses`：`coda/accord@1` 的 `read`（读好友表）、`publish`（网关代别的插件发布）、`manage`（接受邀请、互认、移除）；`coda/machine@1` 的 `read`（别台的目标读不到时，看那台还在不在空间里；好友页据此标出离线的电脑）；`friends/machine@1` 的 `read`（好友页读各台的身份与好友摘要）；`coda/agent@1` 的 `read`（读本机 Agent 记录的 spec 写进定向目录、核对是不是 Claude）与 `lend`（好友桥开四条流、撤权时 `forget`）。`optionalUses`：`remote-exec/machine@1` 的 `use`（转给本机的远程执行，没装就没有这部分）。
+- 保留种类 `friends/rpc-grant`、`friends/rpc-call`、`friends/rpc-answer`、`friends/rpc-agents`：只有本插件的内部入口能签发与读取，通用网关的发布、撤回、`records`、`outbox` 都不给出。
 - 入网码（`authKey`）与邀请码是凭据：只在提交时用一次，提交后立即清空输入框，不写入任何文件、日志或页面状态。
 - 节点名等外来数据只当文本渲染（`textContent`），不当指令或 HTML。
 - 好友页读目录里的 `friends/machine@1`，Accord 的写（接受、互认、移除）在页面交互时发起；模块在 `activate` 时监听本机 Accord 记录（证书、好友表），用来刷新网关记录、写 `friends/machine@1`、证书恢复后冲洗待发队列。
