@@ -5,31 +5,36 @@ import { frameLoop } from 'coda-view://lib/v1/loop.js';
 import { listenGestures } from 'coda-view://lib/v1/gestures.js';
 import { Bridge } from 'coda-view://lib/v1/bridge.js';
 import { listNodes } from './list.js';
-import { CHARACTERS, spriteFrame, spriteState, createButler, settle, fit, carry, tuck, untuck, panelWidth, prepareFlow, pickVisible, rereadsScreens,
-  tapAction, draftTarget, isSubmit, canRestore, isRestore, badgeOf, geometryQueue, present } from './rules.js';
+import { SIZE, spriteState, spriteLoader, startup, firstPaint, configArrived, createButler, settle, fit, carry, tuck, untuck, panelWidth, prepareFlow, pickVisible, rereadsScreens,
+  tapAction, draftTarget, isSubmit, canRestore, isRestore, badgeOf, geometryQueue, paint } from './rules.js';
 
 const coda = window.coda, phone = coda.platform === 'ios';
 const $ = id => document.getElementById(id);
 const WAVE = 90, MAX_TEXT = 132;                  // 轻点后挥手的帧数；输入框自己滚动前的最大高度
 const bridge = new Bridge();
 
-// 帧图（view/sprites/<角色>/…）加载失败时，用干净的占位图形顶上。
-const loaded = new Set(), tried = new Set();
-const placeholder = character => {
-  const hue = 200 + CHARACTERS.indexOf(character) * 50;
-  return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><ellipse cx="64" cy="118" rx="30" ry="6" fill="#000" opacity=".12"/><rect x="26" y="30" width="76" height="86" rx="34" fill="hsl(${hue} 70% 72%)"/><circle cx="50" cy="70" r="5" fill="#1d1d1f"/><circle cx="78" cy="70" r="5" fill="#1d1d1f"/><path d="M54 88q10 8 20 0" stroke="#1d1d1f" stroke-width="3" fill="none" stroke-linecap="round"/></svg>`)}`;
-};
-const srcOf = (character, path) => {
-  if (!tried.has(path)) { tried.add(path); const img = new Image(); img.onload = () => loaded.add(path); img.src = path; }
-  return loaded.has(path) ? path : placeholder(character);
-};
+// 帧图（view/sprites/<角色>/…）：显示什么、加载失败怎么退、何时重试都在 rules.js 的 spriteLoader；这里只接图片元素与时钟。
+const sprite = $('sprite');
+const sprites = spriteLoader({
+  load: path => new Promise((resolve, reject) => { const img = new Image(); img.onload = resolve; img.onerror = () => reject(new Error(path)); img.src = path; }),
+  show: src => sprite.setAttribute('src', src),
+  now: () => performance.now(),
+  settled: () => { if (!butler) paintFirst(); },                                  // 启动期间没有帧循环：预载一落定就把图换上去
+});
+sprite.addEventListener('load', () => sprites.shown(sprite.getAttribute('src')));
+sprite.addEventListener('error', () => sprites.error(sprite.getAttribute('src')));
 
-let world = { agent: null, character: 'pina', project: null, pendingCount: null, threads: [], working: false };
+let world = { agent: null, character: null, project: null, pendingCount: null, threads: [], working: false };
 let screens = [], butler = null, tick = 0, waveUntil = 0;
 const ui = { panel: null, text: '', busy: false, error: null, force: false, reused: false, settingsOpen: false };
 let natural = 0, measure = true, listKey = '', lastSubmitted = '';
 
 const desk = () => pickVisible(screens, butler);
+// 启动期间的那一张（配置到之前是占位）；按实际视口摆，宿主保留着半藏的窄窗口也露出角色的一截。
+function paintFirst() {
+  const at = firstPaint({ sprites, character: world.character, view: { width: innerWidth, height: innerHeight } });
+  $('butler').style.left = `${at.x}px`; $('butler').style.top = `${at.y}px`;
+}
 async function readScreens() {
   try { screens = await coda.screens(); } catch { return; }
   if (butler) fit(butler, desk());                  // 可见区变了（横竖屏、换屏、唤醒）：脚底与半藏的位置夹回当前屏的可见区
@@ -83,12 +88,13 @@ function draw() {
     if (ui.panel === 'input') fitText();
     natural = $('panel').offsetHeight; measure = false;
   }
-  const { at } = present(queue, butler, d, panel ? natural : 0);
   const character = world.character, state = spriteState({ waving: tick < waveUntil, waiting: world.threads.some(t => t.needsAction), working: world.working });
-  const src = srcOf(character, spriteFrame(character, state, tick));
-  if ($('sprite').getAttribute('src') !== src) $('sprite').setAttribute('src', src);
+  const { at } = paint({ sprites, queue, butler, visible: d, panelHeight: panel ? natural : 0, character, state, tick });
   const me = $('butler');
   me.style.left = `${at.sprite.x}px`; me.style.top = `${at.sprite.y}px`; me.dataset.tucked = at.tucked ?? '';
+  const badgeStyle = $('badge').style;                                                     // 红点贴在露出的那一条里
+  badgeStyle.left = at.tucked === 'right' ? `${2 - at.sprite.x}px` : at.tucked ? 'auto' : '';
+  badgeStyle.right = at.tucked === 'left' ? `${2 + at.sprite.x + SIZE - at.size.width}px` : at.tucked ? 'auto' : '';
   const badge = badgeOf(world.pendingCount);
   $('badge').hidden = !badge.show; $('badge').textContent = badge.text; $('badge').classList.toggle('unknown', badge.unknown);
   const style = $('panel').style;                                          // 头顶那块与尖角只按呈现的那份画（at），与命中区域同源
@@ -195,20 +201,24 @@ $('list').addEventListener('click', event => {
 // MARK: start
 
 bridge.on('state', message => {
+  const before = world.character;
   world = { agent: message.agent ?? null, character: message.character ?? 'pina', project: message.project ?? null, pendingCount: message.pendingCount ?? null,
     threads: message.threads ?? [], working: Boolean(message.working) };
+  configArrived(sprites, before, world.character);                           // 首次配置到了：马上预载这个角色 idle 的第一帧，屏幕列表回没回都一样
+  if (!butler) paintFirst();
   if (ui.panel === 'prepare' && world.project?.status === 'ready') close();
   else if (ui.panel === 'candidates' && world.project?.status !== 'ambiguous') close();
   else renderPanel();
 });
 bridge.on('prepared', message => preparing.reply(message));
 bridge.on('close', () => coda.close());
-await readScreens();
 // 宿主还没有屏幕变化的事件：这里先靠 3 秒轮询加 focus、pageshow、visibilitychange 兜底，有了事件再接进来。
 setInterval(readScreens, 3000);
 for (const name of ['focus', 'pageshow', 'visibilitychange']) {
   addEventListener(name, () => { if (rereadsScreens(name, document.visibilityState)) readScreens(); });
 }
-butler = createButler(desk(), { phone });
+// hello 先发，不等屏幕列表；首帧也不等屏幕列表与第一轮 rAF，先摆一张有效的静态图；屏幕列表失败或迟迟不回就按 FALLBACK_VISIBLE 往下走。
 bridge.send({ type: 'hello' });
+await startup({ first: paintFirst, read: readScreens, timers: { setTimer: setTimeout, clearTimer: clearTimeout } });
+butler = createButler(desk(), { phone });
 frameLoop(() => { tick += 1; draw(); });

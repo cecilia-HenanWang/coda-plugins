@@ -1,4 +1,4 @@
-// 空间管家浮窗的纯规则：脚底锚点的几何、选屏、拖到边缘的半藏、命中区域、轻点与草稿参数、待签数的显示、角色帧路径、串行的几何提交与页面摆位。
+// 空间管家浮窗的纯规则：脚底锚点的几何、选屏、拖到边缘的半藏、命中区域、轻点与草稿参数、待签数的显示、角色帧路径与帧图的加载、串行的几何提交与页面摆位。
 // 零 DOM、零真实时钟：view/butler.js 画它、把用户的操作交给它。屏幕坐标 y 向下；`visible` 是当前屏幕的可见区 `{ x, y, width, height }`。
 
 export const SIZE = 128, PAD = 8, REVEAL = 32, TUCK_AT = 40, SAFE = 48;
@@ -24,9 +24,70 @@ export function spriteFrame(character, state, tick = 0) {
 /** 此刻的动作：挥手（刚轻点过）最先，等你比在跑优先。 */
 export const spriteState = ({ waving = false, waiting = false, working = false }) => waving ? 'wave' : waiting ? 'waiting' : working ? 'working' : 'idle';
 
+// MARK: 帧图的加载
+
+/** 占位图形（128×128 的圆角身体）：帧图没加载好、加载失败或显示出错时顶上，它在 viewBox 里的位置也决定半藏露出哪一截。 */
+export const PLACEHOLDER = { x: 26, y: 30, width: 76, height: 86, radius: 34 };
+export const placeholder = character => {
+  const { x, y, width, height, radius } = PLACEHOLDER, hue = 200 + CHARACTERS.indexOf(character) * 50;
+  return `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><ellipse cx="64" cy="118" rx="30" ry="6" fill="#000" opacity=".12"/><rect x="${x}" y="${y}" width="${width}" height="${height}" rx="${radius}" fill="hsl(${hue} 70% 72%)"/><circle cx="50" cy="70" r="5" fill="#1d1d1f"/><circle cx="78" cy="70" r="5" fill="#1d1d1f"/><path d="M54 88q10 8 20 0" stroke="#1d1d1f" stroke-width="3" fill="none" stroke-linecap="round"/></svg>`)}`;
+};
+export const isPlaceholder = src => src.startsWith('data:');
+
+export const RETRY_FIRST = 1000, RETRY_MAX = 30000;
+/** 同一张帧图第 `failures` 次失败后要隔多久才重试：1 秒起、翻倍、至多 30 秒。 */
+export const retryAfter = failures => Math.min(RETRY_MAX, RETRY_FIRST * 2 ** (failures - 1));
+
+/**
+ * 页面上那张 `<img>` 显示什么：只显示有效图。`load(path)` 预载一张帧图（返回 Promise，失败就拒绝），`show(src)` 把 `<img>` 的 src 换掉，`now()` 是毫秒时钟。
+ * 每帧 `draw(character, path)`：路径已预载好就显示它；没好就继续显示上一张显示成功的帧，一张也没有就是占位；没在加载、也没到退避时间的才发起预载，
+ * 角色还不知道（配置没到）时 `path` 是 null：只显示占位，什么都不预载；每次预载落定（成功或失败）调 `settled()`，还没有帧循环的启动期间靠它把刚就绪的图换上去，
+ * 失败的隔 `retryAfter` 再试（重试成功后下一帧自然切回真实角色）。`<img>` 自己的 load 事件报 `shown(src)`（记住这张成功的帧），
+ * error 事件报 `error(src)`（这条路径当作失败，退回上一张成功的帧或占位）。`src` 是此刻 `<img>` 显示的那张。
+ */
+export function spriteLoader({ load, show, now, settled = () => {} }) {
+  const ready = new Set(), loading = new Set(), failures = new Map();
+  let good = null, current = null, character = CHARACTERS[0];
+  const set = src => { if (src !== current) { current = src; show(src); } };
+  const fail = path => { loading.delete(path); ready.delete(path); failures.set(path, { count: (failures.get(path)?.count ?? 0) + 1, at: now() }); };
+  return {
+    get src() { return current; },
+    draw(who, path) {
+      character = who;
+      const failed = failures.get(path);
+      if (path && !ready.has(path) && !loading.has(path) && (!failed || now() >= failed.at + retryAfter(failed.count))) {
+        loading.add(path);
+        load(path).then(() => { loading.delete(path); failures.delete(path); ready.add(path); settled(); }, () => { fail(path); settled(); });
+      }
+      set(path && ready.has(path) ? path : good ?? placeholder(who));
+    },
+    shown(src) { if (src === current && !isPlaceholder(src)) good = src; },
+    error(src) {
+      if (src !== current || isPlaceholder(src)) return;
+      fail(src);
+      if (good === src) good = null;
+      current = null;
+      set(good ?? placeholder(character));
+    },
+  };
+}
+
 // MARK: 位置与半藏
 
 const bounds = visible => ({ left: visible.x + SIZE / 2, right: visible.x + visible.width - SIZE / 2, top: visible.y + SIZE, bottom: visible.y + visible.height - PAD });
+
+export const MIN_REVEAL_FILL = 0.3;               // 半藏露出的那一条里，不透明像素（alpha ≥ 128）至少占这么多
+export const EDGE_STRIP = { left: SIZE - REVEAL, right: 0 };    // 不指定时：贴边的整块
+/** 半藏时露出素材（CSS 128×128）里的哪一截：从第 `left`（贴左边缘时）或 `right`（贴右边缘时）列起的 REVEAL 列。数据由 scripts/space-butler-strips.mjs 按素材算出，assets.test.mjs 校验。 */
+export const STRIPS = {
+  pina: { left: 71, right: 22 },
+  miyu: { left: 77, right: 20 },
+  codi: { left: 69, right: 27 },
+  lumi: { left: 76, right: 20 },
+};
+const PLACEHOLDER_STRIP = { left: PLACEHOLDER.x + PLACEHOLDER.width - REVEAL, right: PLACEHOLDER.x };
+/** 此刻显示的那张图（帧图路径或占位）对应的半藏露出位置：按图里的角色，不按想要的角色（新帧没就绪时显示的可能是上一个角色的帧）。 */
+export const stripOf = src => STRIPS[/^sprites\/(\w+)\//.exec(src)?.[1]] ?? PLACEHOLDER_STRIP;
 
 /** 角色的位置：`x` 是脚底中心，`foot` 是脚底的 y，`tucked` 是半藏的那一边（null 为站着）。iPhone 一开始半藏在右边。 */
 export function createButler(visible, { phone = false } = {}) {
@@ -98,6 +159,21 @@ export function pickVisible(screens, butler) {
 /** 哪些时刻要立刻重读屏幕列表（轮询之外）：窗口重新获得焦点、页面从后台或睡眠里恢复（pageshow、visibilitychange 回到可见）。 */
 export const rereadsScreens = (event, visibilityState = 'visible') => event === 'focus' || event === 'pageshow' || (event === 'visibilitychange' && visibilityState === 'visible');
 
+export const SCREENS_WAIT = 1500;
+/** 启动时等屏幕列表：`task` 落定（成功或失败）或等了 `wait` 毫秒就往下走，屏幕列表迟迟不回也不卡住首帧（没有列表时 pickVisible 用 FALLBACK_VISIBLE）。 */
+export function within(task, wait, { setTimer, clearTimer }) {
+  return new Promise(resolve => {
+    const timer = setTimer(resolve, wait), done = () => { clearTimer(timer); resolve(); };
+    task.then(done, done);
+  });
+}
+
+/** 页面启动：先摆首帧（`first()`，不等任何东西），再等屏幕列表（`read()`，至多 SCREENS_WAIT）；返回后才创建角色、开帧循环。 */
+export async function startup({ first, read, timers, wait = SCREENS_WAIT }) {
+  first();
+  await within(read(), wait, timers);
+}
+
 // MARK: 窗口几何
 
 /** 头顶那块的宽度：不超过 BUBBLE_W，也不超过可见区（两边各留 PAD），窗口、排版与命中区域都用它。 */
@@ -107,12 +183,12 @@ export const panelWidth = visible => Math.max(SIZE, Math.min(BUBBLE_W, visible.w
  * 窗口与里面各物的位置。窗底恒为 `foot + PAD`（脚底在屏幕上不动）；`panelHeight` 是头顶那块（输入框、菜单……）想要的高度，
  * 不要时为 0。返回 `rect`（屏幕上的窗口）、`foot`（脚底在窗口里的位置）、`sprite`（角色框在窗口里的左边）、
  * `bubble`（头顶那块在窗口里的位置，没有则 null）、`caret`（尖角在窗口里的 x）、`flipped`（空间太小翻到了脚下）、
- * `limited`（高度被屏幕顶边限住，里面该自己滚动）。
+ * `limited`（高度被屏幕顶边限住，里面该自己滚动）。半藏时 `sprite` 按 `strip`（露出素材的哪一截，见 STRIPS）偏移。
  */
-export function windowFor(butler, visible, panelHeight = 0) {
+export function windowFor(butler, visible, panelHeight = 0, strip = EDGE_STRIP) {
   const { x, foot } = butler;
   if (butler.tucked) {
-    const left = butler.tucked === 'left', spriteX = left ? REVEAL - SIZE : 0;
+    const left = butler.tucked === 'left', spriteX = 0 - strip[butler.tucked];
     return { rect: { x: left ? visible.x : visible.x + visible.width - REVEAL, y: foot - SIZE, width: REVEAL, height: SIZE },
       foot: { x: spriteX + SIZE / 2, y: SIZE }, sprite: spriteX, bubble: null, caret: null, flipped: false, limited: false };
   }
@@ -251,11 +327,12 @@ const lie = (at, length, room) => room >= length ? clamp(at, 0, room - length) :
  * 头顶那块（连尖角）放不下就先藏起来。返回 `{ sprite: {x, y}, bubble, caret, tucked, size }`：`bubble` 是 g.bubble 或 null（藏着），
  * `caret` 是尖角在页面里的位置（随头顶那块，已含翻转），`tucked` 是呈现的半藏边，`size` 是呈现所用的视口尺寸（命中区域也按它算）。
  * 页面画头顶那块和尖角只看这份，不看目标几何：恢复旧摆位时画出来的与命中区域是同一份。
+ * 半藏呈现的位置按此刻的 `strip`（显示的那张图露出哪一截）算，不按提交时的：恢复旧摆位时图可能已经换了角色。
  */
-export function landing(g, sizes, side = 'right') {
+export function landing(g, sizes, side = 'right', strip = EDGE_STRIP) {
   const width = Math.min(...sizes.map(s => s.width)), height = Math.min(...sizes.map(s => s.height));
   const tucked = g.tucked || (width >= SIZE && height >= SIZE ? null : side), b = g.bubble, y = lie(g.foot.y - SIZE, SIZE, height);
-  const sprite = { x: tucked ? (tucked === 'left' ? width - SIZE : 0) : lie(g.sprite, SIZE, width), y };
+  const sprite = { x: tucked ? (tucked === 'left' ? width - strip.left - REVEAL : 0 - strip.right) : lie(g.sprite, SIZE, width), y };
   const bubble = b && b.x >= 0 && b.y >= 0 && b.x + b.width <= width && b.y + b.height <= height ? b : null;
   return { sprite, tucked, size: { width, height }, bubble, caret: bubble && { x: g.caret, y: g.flipped ? b.y : b.y + b.height } };
 }
@@ -270,17 +347,17 @@ export const hitOf = at => hitSurfaces({ rect: at.size, foot: { x: at.sprite.x +
  * （重试在飞时页面照缩窗的规矩先摆到新旧视口都容得下的位置，不能一直停在那里）。
  * 窗口提交成功后，命中区域按实际视口里摆好的那份呈现（hitOf）提交，呈现变了（视口生效、恢复旧摆位）就再提交一次，失败的下次再试。
  * `view()` 是页面此刻的视口尺寸（innerWidth、innerHeight）。
- * `show(g)` 登记最新几何并返回页面此刻该怎么摆（landing）：缩窗时最终位置本来就在新旧视口里，先摆好再提交；
+ * `show(g, strip)` 登记最新几何（与半藏露出哪一截，默认贴边的整块）并返回页面此刻该怎么摆（landing）：缩窗时最终位置本来就在新旧视口里，先摆好再提交；
  * 扩窗时先提交，页面里的东西留在当前实际视口内，视口生效后（回传的矩形与视口尺寸都到位）才挪到最终位置。
  */
 export function geometryQueue({ place, layout, view }) {
-  let actual = null, maybe = null, latest = null, confirmed = null, placed = null, laid = null, side = 'right';
+  let look = EDGE_STRIP, actual = null, maybe = null, latest = null, confirmed = null, placed = null, laid = null, side = 'right';
   let wanted = false, busy = false, failed = false, restoring = false, idle = Promise.resolve();
   const now = () => {
     const seen = view();
     return actual ? { width: Math.min(actual.width, seen.width), height: Math.min(actual.height, seen.height) } : seen;
   };
-  const current = () => restoring ? landing(confirmed ?? { ...latest, tucked: null }, [now()], side) : landing(latest, [now(), ...(maybe ? [maybe] : []), latest.rect], side);
+  const current = () => restoring ? landing(confirmed ?? { ...latest, tucked: null }, [now()], side, look) : landing(latest, [now(), ...(maybe ? [maybe] : []), latest.rect], side, look);
   const drain = async () => {
     busy = true;
     while (wanted) {
@@ -302,8 +379,8 @@ export function geometryQueue({ place, layout, view }) {
   return {
     get actual() { return actual; },
     get idle() { return idle; },
-    show(g) {
-      latest = g; wanted = true;
+    show(g, strip = EDGE_STRIP) {
+      latest = g; look = strip; wanted = true;
       restoring = failed; failed = false;
       if (g.tucked) side = g.tucked;
       if (!busy) idle = drain();
@@ -312,8 +389,34 @@ export function geometryQueue({ place, layout, view }) {
   };
 }
 
-/** 一帧的摆位：角色与头顶那块的窗口几何 `g`，与页面里现在该摆的位置 `at`（同时把几何交给提交队列）。 */
-export function present(queue, butler, visible, panelHeight) {
-  const g = windowFor(butler, visible, panelHeight);
-  return { g, at: queue.show({ ...g, tucked: butler.tucked }) };
+/** 一帧的摆位：角色与头顶那块的窗口几何 `g`，与页面里现在该摆的位置 `at`（同时把几何交给提交队列）；半藏露出 `strip` 那一截。 */
+export function present(queue, butler, visible, panelHeight, strip) {
+  const g = windowFor(butler, visible, panelHeight, strip);
+  return { g, at: queue.show({ ...g, tucked: butler.tucked }, strip) };
+}
+
+/** 一帧的绘制：先按想要的帧更新 `<img>`（加载、回退、重试都在 spriteLoader 里；角色还不知道就只有占位），再按此刻显示的那张图摆位。 */
+export function paint({ sprites, queue, butler, visible, panelHeight, character, state, tick }) {
+  sprites.draw(character, character && spriteFrame(character, state, tick));
+  return present(queue, butler, visible, panelHeight, stripOf(sprites.src));
+}
+
+/**
+ * 首次配置到达（角色从未知变为已知）：不管屏幕列表回没回、帧循环起没起，立刻预载这个角色 idle 的第一帧，就绪后由启动期间的 `settled` 或之后的帧循环换上去。
+ * 之后换角色靠帧循环里的 draw；返回有没有做这件事。
+ */
+export function configArrived(sprites, before, after) {
+  if (before || !after) return false;
+  sprites.draw(after, spriteFrame(after, 'idle', 0));
+  return true;
+}
+
+/**
+ * 启动期间（还没有角色、没有帧循环）页面里的那一张：角色还不知道就是占位，知道了就是它 idle 的第一帧（没就绪先占位，就绪后再调一次）。
+ * 返回精灵框在页面里的位置：窗口放得下整只小人就在左上角；宿主保留着半藏的窄窗口（`view` 是此刻的视口）时，直接露出这张图里角色的一截，不等第一轮 rAF。
+ * 不知道半藏在哪一边，用贴右的那一截：它在素材里本身就是够用的 32 列，贴哪边的窗口都一样。
+ */
+export function firstPaint({ sprites, character, view }) {
+  sprites.draw(character, character && spriteFrame(character, 'idle', 0));
+  return { x: view.width >= SIZE && view.height >= SIZE ? 0 : 0 - stripOf(sprites.src).right, y: 0 };
 }

@@ -1,8 +1,13 @@
 // 空间管家浮窗的纯规则（plugins/space-butler/view/rules.js）：脚底锚点的几何、选屏、半藏、命中区域、轻点与草稿参数、目录引导、待签数、几何提交与页面摆位，
 // 末尾是固定种子的随机事件序列（宿主异步改窗口、换屏、唤醒、重载），用生产的 windowFor / geometryQueue / present 判页面摆位的两条规矩。
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { SIZE, PAD, REVEAL, TUCK_AT, SAFE, BUBBLE_W, CARET, CHAR_H, MAX_SURFACES, SETTINGS_HINT, spriteFrame, spriteState, createButler, settle, fit, carry, tuck, untuck,
+import { fileURLToPath } from 'node:url';
+import { alphaOf } from '../../../scripts/space-butler-strips.mjs';
+import { SIZE, PAD, REVEAL, TUCK_AT, SAFE, BUBBLE_W, CARET, CHAR_H, MAX_SURFACES, SETTINGS_HINT, CHARACTERS, STATES, FRAMES, PERIOD, PLACEHOLDER, MIN_REVEAL_FILL, STRIPS,
+  RETRY_FIRST, RETRY_MAX, SCREENS_WAIT, startup, paint, firstPaint, configArrived, spriteFrame, spriteState, spriteLoader, placeholder, isPlaceholder, retryAfter, stripOf, within, createButler, settle, fit, carry, tuck, untuck,
   windowFor, panelWidth, prepareFlow, surfaces, hitSurfaces, tapAction, draftTarget, isSubmit, canRestore, isRestore, preparedOutcome, badgeOf, menuModel, geometryQueue,
   pickVisible, rereadsScreens, landing, hitOf, present, FALLBACK_VISIBLE } from '../../../plugins/space-butler/view/rules.js';
 
@@ -463,6 +468,163 @@ test('准备管家目录：发送被拒或等不到回复都以错误收场，�
   assert.equal(timers.size, 1);
 });
 
+
+// MARK: 帧图加载、半藏露出的那一截、启动不卡屏幕列表
+
+const loaderSetup = () => {
+  const pending = [], shows = [], clock = { now: 0 };
+  const loader = spriteLoader({ load: path => new Promise((resolve, reject) => { pending.push({ path, resolve, reject }); }), show: src => shows.push(src), now: () => clock.now });
+  return { loader, pending, shows, clock };
+};
+const A = spriteFrame('pina', 'idle', 0), B = spriteFrame('pina', 'working', 0), C = spriteFrame('miyu', 'idle', 0);
+
+test('帧图没加载好先显示占位，加载好才换成真实帧；换帧时新帧没好就继续显示上一张好帧', async () => {
+  const { loader, pending, shows } = loaderSetup();
+  loader.draw('pina', A);
+  assert.equal(loader.src, placeholder('pina'), '第一次画就有图：占位');
+  assert.equal(pending.length, 1);
+  loader.draw('pina', A);
+  assert.equal(pending.length, 1, '同一张在加载中不重复发起');
+  pending[0].resolve(); await flush();
+  loader.draw('pina', A); loader.shown(A);
+  assert.equal(loader.src, A);
+  loader.draw('pina', B);
+  assert.equal(loader.src, A, '新帧还没好：继续显示上一张好帧，不回占位');
+  pending[1].resolve(); await flush();
+  loader.draw('pina', B);
+  assert.equal(loader.src, B);
+  assert.deepEqual(shows, [placeholder('pina'), A, B]);
+});
+
+test('预载失败：显示占位或上一张好帧，按退避重试，重试成功后切回真实角色', async () => {
+  const { loader, pending, clock } = loaderSetup();
+  loader.draw('pina', A); pending[0].reject(new Error('x')); await flush();
+  assert.equal(loader.src, placeholder('pina'));
+  for (const wait of [0, RETRY_FIRST - 1]) { clock.now = wait; loader.draw('pina', A); assert.equal(pending.length, 1, `退避期内（${wait} 毫秒）不重试`); }
+  clock.now = RETRY_FIRST; loader.draw('pina', A);
+  assert.equal(pending.length, 2, '到点重试');
+  pending[1].reject(new Error('x')); await flush();
+  clock.now = RETRY_FIRST + RETRY_FIRST * 2 - 1; loader.draw('pina', A);
+  assert.equal(pending.length, 2, '第二次失败后退避翻倍');
+  clock.now = RETRY_FIRST + RETRY_FIRST * 2; loader.draw('pina', A);
+  assert.equal(pending.length, 3);
+  pending[2].resolve(); await flush();
+  loader.draw('pina', A);
+  assert.equal(loader.src, A, '重试成功后切回真实角色');
+  assert.deepEqual([1, 2, 3, 6, 7].map(retryAfter), [1000, 2000, 4000, 30000, 30000], '退避翻倍、封顶');
+  assert.equal(RETRY_MAX, 30000);
+});
+
+test('显示端出错：退到上一张显示成功的帧，没有就用占位，这条路径当作失败、之后按退避重试', async () => {
+  const { loader, pending, shows, clock } = loaderSetup();
+  loader.draw('pina', A); pending[0].resolve(); await flush();
+  loader.draw('pina', A); loader.shown(A);
+  loader.draw('pina', B); pending[1].resolve(); await flush();
+  loader.draw('pina', B);
+  assert.equal(loader.src, B);
+  loader.error(B);
+  assert.equal(loader.src, A, '退到上一张好帧');
+  loader.draw('pina', B);
+  assert.equal(loader.src, A, '出错的帧不再当作已就绪');
+  assert.equal(pending.length, 2, '退避期内不立刻重试');
+  clock.now = RETRY_FIRST; loader.draw('pina', B);
+  assert.equal(pending.length, 3);
+  assert.equal(shows.at(-1), A);
+  // 没有好帧：占位
+  const second = loaderSetup();
+  second.loader.draw('miyu', C); second.pending[0].resolve(); await flush();
+  second.loader.draw('miyu', C);
+  second.loader.error(C);
+  assert.equal(second.loader.src, placeholder('miyu'));
+  second.loader.error(placeholder('miyu'));
+  assert.equal(second.loader.src, placeholder('miyu'), '占位出错不再退');
+  loader.error(C);
+  assert.equal(loader.src, A, '不是当前显示的那张的错误事件被忽略');
+});
+
+test('换角色时新角色的帧没好：继续显示上一张好帧；半藏露出的位置按显示的那张图走', async () => {
+  const { loader, pending } = loaderSetup();
+  loader.draw('pina', A); pending[0].resolve(); await flush();
+  loader.draw('pina', A); loader.shown(A);
+  loader.draw('miyu', C);
+  assert.equal(loader.src, A);
+  assert.deepEqual(stripOf(loader.src), STRIPS.pina);
+  assert.deepEqual(stripOf(C), STRIPS.miyu);
+  assert.deepEqual(stripOf(placeholder('codi')), { left: PLACEHOLDER.x + PLACEHOLDER.width - REVEAL, right: PLACEHOLDER.x });
+  assert.ok(isPlaceholder(placeholder('lumi')) && !isPlaceholder(A));
+});
+
+test('启动等屏幕列表：回来就继续，失败或超时也继续，不卡住首帧', async () => {
+  const timers = new Map();
+  let id = 0;
+  const clock = { setTimer: (fn, ms) => { timers.set(++id, { fn, ms }); return id; }, clearTimer: handle => timers.delete(handle) };
+  let continued = 0;
+  const run = task => within(task, SCREENS_WAIT, clock).then(() => { continued++; });
+  let resolve;
+  const first = run(new Promise(r => { resolve = r; }));
+  await flush();
+  assert.equal(continued, 0);
+  assert.equal([...timers.values()][0].ms, SCREENS_WAIT);
+  resolve(); await first;
+  assert.deepEqual([continued, timers.size], [1, 0], '回来了：继续，计时撤掉');
+  await run(Promise.reject(new Error('screens 失败')));
+  assert.deepEqual([continued, timers.size], [2, 0], '失败：继续');
+  const stuck = run(new Promise(() => {}));
+  await flush();
+  assert.equal(continued, 2, '还在等');
+  [...timers.values()][0].fn(); await stuck;
+  assert.equal(continued, 3, '超时：继续');
+});
+
+test('配置还不知道时先摆占位、不摆 Pina；配置为 Miyu、Codi、Lumi 时启动期间只请求、只显示自己的素材，就绪后切过去', async () => {
+  const view = { width: REVEAL, height: SIZE };                            // 宿主保留着半藏的窄窗口
+  for (const who of ['miyu', 'codi', 'lumi']) {
+    const loads = [], shows = [], settled = [];
+    const sprites = spriteLoader({ load: path => new Promise(resolve => loads.push({ path, resolve })), show: src => shows.push(src), now: () => 0, settled: () => settled.push(1) });
+    firstPaint({ sprites, character: null, view });
+    assert.deepEqual(loads, [], `${who}：配置没到，什么都不请求`);
+    assert.equal(sprites.src, placeholder(null), '先摆占位');
+    firstPaint({ sprites, character: who, view });
+    const idle = spriteFrame(who, 'idle', 0);
+    assert.deepEqual(loads.map(load => load.path), [idle], '配置到了：立刻预载自己的 idle 第一帧');
+    assert.equal(sprites.src, placeholder(who), '没就绪前仍是占位（换成这个角色的颜色）');
+    loads[0].resolve(); await flush();
+    assert.equal(settled.length, 1, '预载落定通知页面（启动期间没有帧循环）');
+    const at = firstPaint({ sprites, character: who, view });
+    assert.equal(sprites.src, idle, '就绪后切过去');
+    assert.deepEqual(at, { x: -STRIPS[who].right, y: 0 }, '窄窗口里露出角色的一截');
+    assert.ok(![...shows, ...loads.map(load => load.path)].some(src => src.includes('/pina/')), `${who}：从来不请求、不显示 Pina`);
+  }
+  assert.deepEqual(firstPaint({ sprites: spriteLoader({ load: () => new Promise(() => {}), show() {}, now: () => 0 }), character: null, view: { width: 144, height: 136 } }), { x: 0, y: 0 }, '窗口放得下整只小人：左上角');
+});
+
+test('首次配置到达：立刻预载该角色 idle 第一帧，之后再来的配置不重复做', () => {
+  const loads = [], sprites = spriteLoader({ load: path => new Promise(() => loads.push(path)), show() {}, now: () => 0 });
+  assert.equal(configArrived(sprites, null, null), false);
+  assert.equal(configArrived(sprites, null, 'lumi'), true);
+  assert.deepEqual(loads, [spriteFrame('lumi', 'idle', 0)]);
+  assert.equal(configArrived(sprites, 'lumi', 'codi'), false, '换角色靠帧循环');
+  assert.equal(loads.length, 1);
+});
+
+test('占位图半藏时露出的那一条也达标：贴左贴右各自按占位的位置取，且首帧的窄窗口里同样', () => {
+  const src = placeholder('pina'), strip = stripOf(src);
+  for (const side of ['left', 'right']) assert.ok(opaqueIn(src, { x: strip[side], y: 0, width: REVEAL, height: SIZE }) >= MIN_REVEAL_FILL, `占位贴${side === 'left' ? '左' : '右'}`);
+});
+
+test('半藏时窗口只露出 32 点：sprite 按 STRIPS 偏移，贴左贴右各露出角色那一截，整块仍可点', () => {
+  const strip = STRIPS.miyu;
+  const right = windowFor(at(1300, 600, 'right'), visible, 0, strip), left = windowFor(at(100, 600, 'left'), visible, 0, strip);
+  assert.equal(right.sprite, -strip.right);
+  assert.equal(left.sprite, -strip.left);
+  assert.deepEqual(right.rect, { x: visible.width - REVEAL, y: 600 - SIZE, width: REVEAL, height: SIZE });
+  assert.deepEqual(hitSurfaces({ ...right, tucked: 'right' }), [{ id: 'butler', x: 0, y: 0, width: REVEAL, height: SIZE }]);
+  assert.deepEqual(landing({ ...right, tucked: 'right' }, [sizeOf(right.rect)], 'right', strip).sprite, { x: -strip.right, y: 0 });
+  assert.deepEqual(landing({ ...left, tucked: 'left' }, [sizeOf(left.rect)], 'left', strip).sprite, { x: -strip.left, y: 0 });
+  assert.equal(landing({ ...left, tucked: null }, [{ width: 100, height: SIZE }], 'left', strip).sprite.x, 100 - strip.left - REVEAL, '目标展开但视口放不下：按那一边的半藏位置，右对齐到视口');
+  assert.equal(windowFor(at(1300, 600, 'right'), visible).sprite, 0, '不给 strip 时仍是贴边整块');
+});
+
 // MARK: 随机事件序列
 // 固定种子的随机序列：外部世界（宿主窗口、视口、屏幕、睡眠）与页面（rAF 帧、拖动、气泡、重载）的事件分开送达、顺序随机，
 // 页面一侧直接用生产的 pickVisible / fit / settle / present（windowFor + hitSurfaces + geometryQueue），世界一侧是下面这个很小的假宿主，没有 DOM。
@@ -471,10 +633,38 @@ test('准备管家目录：发送被拒或等不到回复都以错误收场，�
 //  - 有依据：place → layout 在页面里串行（geometryQueue 的 await 顺序）；screens() 只有轮询与 focus / pageshow / visibilitychange 才重读；页面重载后状态从头开始，宿主窗口留在原处。
 //  - 待证实：宿主改好窗口之后，place 的回传、innerWidth/innerHeight（视口尺寸）谁先到；place 回传可以与请求不同（被夹进屏幕）、也可能为空或失败；
 //    layout 与视口生效谁先；WebKit 睡眠唤醒后先恢复 rAF 还是先提交视口（睡眠期间页面一侧的事件全部积压，醒来后与 rAF 随机交错）；睡眠期间换屏。
-//  - 不判（下一块的事）：重载后第一帧之前页面里的默认摆位、图片回退、贴边可见度。
+//  - 帧图一侧：预载与显示是两个元素，load / error 都是异步事件；这里把预载的完成或失败、素材坏掉与恢复、时间流逝都当作随机送达的事件（显示端出错在设置 src 的同一步里处理，真实里是下一个任务）。
+//  - 不判：重载后到启动完成之间页面里的默认摆位（那一段只有首帧的静态图，由 R2 判）。
+// 规则：R1 页面里小人和头顶那块在视口内、半藏露出的那一条里角色像素达标；R2 每一步显示的都是有效图，加载就绪后在有限步内从占位切回角色；
+// R3 静止后窗口在屏上、命中区域对得上；R4 重读屏幕不把角色挪出它本来所在的屏。
 const STEPS = 80, SETTLE = 200, SEEDS = process.env.BUTLER_SEED ? [Number(process.env.BUTLER_SEED)] : [2349, ...Array.from({ length: 99 }, (_, i) => 101 + i * 37)];
 const MODES = [[1440, 900], [1920, 1080], [2560, 1440], [1280, 720], [1024, 768]];
 const PANELS = [0, 44, 80, 132, 300, 700];
+const viewDir = fileURLToPath(new URL('../../../plugins/space-butler/view/', import.meta.url));
+const ALL_PATHS = CHARACTERS.flatMap(character => STATES.flatMap(state => Array.from({ length: FRAMES[state] }, (_, frame) => spriteFrame(character, state, frame * PERIOD))));
+const masks = new Map();
+// 显示的那张图的不透明像素遮罩：帧图是素材的透明通道（先全部解好），占位是 PLACEHOLDER 的圆角矩形（按像素中心判）。
+for (const path of ALL_PATHS) masks.set(path, await alphaOf(readFileSync(join(viewDir, path))));
+const maskOf = src => {
+  if (!masks.has(src)) {
+    const { x, y, width, height, radius } = PLACEHOLDER, alpha = new Uint8Array(SIZE * SIZE);
+    for (let row = 0; row < SIZE; row++) for (let col = 0; col < SIZE; col++) {
+      const dx = Math.max(Math.abs(col + 0.5 - x - width / 2) - (width / 2 - radius), 0), dy = Math.max(Math.abs(row + 0.5 - y - height / 2) - (height / 2 - radius), 0);
+      if (dx * dx + dy * dy <= radius * radius && col >= x && col < x + width && row >= y && row < y + height) alpha[row * SIZE + col] = 255;
+    }
+    masks.set(src, { width: SIZE, height: SIZE, alpha });
+  }
+  return masks.get(src);
+};
+/** 显示的图里，精灵框内这一块（CSS 点）有多大比例是不透明的。 */
+const opaqueIn = (src, region) => {
+  const { width, height, alpha } = maskOf(src), scale = width / SIZE;
+  const x0 = Math.round(region.x * scale), x1 = Math.round((region.x + region.width) * scale), y0 = Math.round(region.y * scale), y1 = Math.round((region.y + region.height) * scale);
+  let opaque = 0;
+  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) if (alpha[y * width + x] >= 128) opaque++;
+  return opaque / ((x1 - x0) * (y1 - y0));
+};
+const label = src => isPlaceholder(src) ? '占位' : src;
 const isOn = (rect, box) => rect.x >= box.x && rect.y >= box.y && rect.x + rect.width <= box.x + box.width && rect.y + rect.height <= box.y + box.height;
 const crossing = (a, b) => {
   const x = Math.max(a.x, b.x), y = Math.max(a.y, b.y), right = Math.min(a.x + a.width, b.x + b.width), bottom = Math.min(a.y + a.height, b.y + b.height);
@@ -507,52 +697,75 @@ function clampToScreens(rect, screens) {
 function createWorld(seed) {
   let a = seed >>> 0;
   const rand = () => { a = (a + 0x6D2B79F5) >>> 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
-  const world = { screens: randomScreens(rand), host: null, view: null, hit: null, ops: [], viewports: 0, sleeping: false, staleSince: false, woke: false, page: null, trace: [] };
+  const world = { screens: randomScreens(rand), host: null, view: null, hit: null, ops: [], viewports: 0, sleeping: false, staleSince: false, woke: false, page: null, trace: [],
+    clock: 0, broken: new Set(), images: [], reads: [], timers: [], flags: { waiting: false, working: false } };
   const pick = list => list[Math.floor(rand() * list.length)];
   world.flaky = pick([0.1, 0.25, 0.5, 1]);                                    // 这条序列里宿主不理 place 的概率（收尾时置 0）
+  world.character = pick(CHARACTERS);                                          // 设置里的角色（页面靠 state 消息知道）
 
   // 页面一侧：butler.js 的状态与生产函数的接线（没有 DOM）。
   const bootPage = () => {
-    const page = { screens: [], butler: null, panel: 0, at: null, g: null, dirty: true, live: true, placed: null };
+    const page = { screens: [], butler: null, panel: 0, at: null, g: null, dirty: true, live: true, placed: null, started: false,
+      character: null, known: new Set(), requested: [], firstConfig: null, first: null, flags: { waiting: false, working: false }, tick: 0, waveUntil: 0, loaded: new Set(), displayed: null, displayOk: false };
+    page.paintFirst = () => { page.first = firstPaint({ sprites: page.sprites, character: page.character, view: { ...world.view } }); };   // butler.js 的 paintFirst
     page.queue = geometryQueue({
       place: rect => new Promise((resolve, reject) => { world.ops.push({ kind: 'place', rect, page, resolve, reject, applied: false }); }),
       layout: ({ surfaces }) => new Promise(resolve => { world.ops.push({ kind: 'layout', surfaces, page, resolve }); }),
       view: () => ({ ...world.view }),
     });
+    page.sprites = spriteLoader({                                              // 预载是一个元素，显示是另一个元素：预载的完成或失败由世界送达，显示端出错当场回退
+      load: path => new Promise((resolve, reject) => { page.requested.push(path); world.images.push({ page, path, resolve: () => { page.loaded.add(path); resolve(); }, reject }); }),
+      show: src => {
+        page.displayed = src;
+        if (!isPlaceholder(src) && world.broken.has(src)) { page.displayOk = false; page.sprites.error(src); } else { page.displayOk = true; page.sprites.shown(src); }
+      },
+      now: () => world.clock,
+      settled: () => { if (!page.started) page.paintFirst(); },
+    });
     if (world.page) world.page.live = false;
     world.page = page;
-    page.screens = structuredClone(world.screens);
-    page.butler = createButler(pickVisible(page.screens, null));
-    world.staleSince = false;
+    world.staleSince = true; world.woke = false;                              // 页面还没读过屏幕
+    const fate = pick(['reply', 'reply', 'fail', 'stuck']);                   // screens() 回来、失败、或一直不回
+    startup({                                                                  // butler.js 的启动
+      first: page.paintFirst,
+      read: () => new Promise(resolve => { world.reads.push({ page, fate, done: resolve }); }),
+      timers: { setTimer: fn => { const timer = { page, fn }; world.timers.push(timer); return timer; },
+        clearTimer: timer => { const at = world.timers.indexOf(timer); if (at >= 0) world.timers.splice(at, 1); } },
+    }).then(() => { if (!page.live) return; page.butler = createButler(pickVisible(page.screens, null)); page.started = true; page.dirty = true; });
     return page;
   };
   const desk = () => pickVisible(world.page.screens, world.page.butler);
   const center = b => ({ x: b.x, y: b.foot - SIZE / 2 });
   const readScreens = () => {                                                  // butler.js 的 readScreens
-    const page = world.page, before = center(page.butler), was = world.screens.map(s => s.visible).find(v => before.x >= v.x && before.x < v.x + v.width && before.y >= v.y && before.y < v.y + v.height);
+    const page = world.page, before = page.butler && center(page.butler), was = before && world.screens.map(s => s.visible).find(v => before.x >= v.x && before.x < v.x + v.width && before.y >= v.y && before.y < v.y + v.height);
     page.screens = structuredClone(world.screens);
-    fit(page.butler, desk());
+    if (page.butler) fit(page.butler, desk());
     world.staleSince = false;
     page.dirty = true;
-    const after = center(page.butler);
+    const after = page.butler && center(page.butler);
     if (was && !(after.x >= was.x && after.x < was.x + was.width && after.y >= was.y && after.y < was.y + was.height)) {
-      throw new Error(`R2 选屏：角色本来就在屏幕 ${JSON.stringify(was)} 上，重读屏幕后被挪到 ${JSON.stringify(after)}`);
+      throw new Error(`R4 选屏：角色本来就在屏幕 ${JSON.stringify(was)} 上，重读屏幕后被挪到 ${JSON.stringify(after)}`);
     }
   };
+  const stateOf = page => spriteState({ waving: page.tick < page.waveUntil, ...page.flags });
+  const wanted = page => page.character && spriteFrame(page.character, stateOf(page), page.tick);
   const frame = () => {                                                        // butler.js 的 draw
     const page = world.page, panel = page.panel && !page.butler.tucked ? page.panel : 0;
-    ({ g: page.g, at: page.at } = present(page.queue, page.butler, desk(), panel));
+    page.tick++; world.clock += 16;
+    ({ g: page.g, at: page.at } = paint({ sprites: page.sprites, queue: page.queue, butler: page.butler, visible: desk(), panelHeight: panel, character: page.character, state: stateOf(page), tick: page.tick }));
     page.dirty = false;
   };
-  // 重载：旧页面还没生效的 place 随页面作废、已生效的留下；新页面一创建视口就等于窗口（待真机证实：宿主是否真会丢掉旧页面未生效的 place，若不丢，
+  // 重载：旧页面还没生效的 place 随页面作废、已生效的留下；旧页面的图片、屏幕与计时随页面消失；新页面一创建视口就等于窗口，只有首帧的静态图，等启动完成才有角色（待真机证实：宿主是否真会丢掉旧页面未生效的 place，若不丢，
   // 重载后第一帧之前窗口可能被旧请求改掉，那一小段错位属于下一块的首帧）。
   const reload = () => {
     world.ops = world.ops.filter(op => op.kind === 'place' ? op.applied : false);
+    world.images = []; world.reads = []; world.timers = [];
     world.view = { width: world.host.width, height: world.host.height }; world.viewports = 0;
-    bootPage(); frame();
+    bootPage();
   };
 
   const viewport = () => ({ x: world.host.x, y: world.host.y, width: Math.min(world.host.width, world.view.width), height: Math.min(world.host.height, world.view.height) });
+  const stateStale = page => page.character !== world.character || page.flags.waiting !== world.flags.waiting || page.flags.working !== world.flags.working;
 
   // 事件：[权重, 名字, 可否送达, 执行]
   const events = () => {
@@ -587,20 +800,47 @@ function createWorld(seed) {
     }
     if (world.viewports > 0 && awake) add(3, '视口尺寸生效', () => { world.viewports = 0; world.view = { width: world.host.width, height: world.host.height }; world.page.dirty = true; });
     if (awake) {
-      add(8, 'rAF 帧', frame);
+      for (const op of world.images) {
+        add(3, world.broken.has(op.path) ? `帧图 ${op.path} 加载失败` : `帧图 ${op.path} 加载完成`, () => {
+          world.images.splice(world.images.indexOf(op), 1);
+          if (world.broken.has(op.path)) op.reject(new Error('加载失败')); else op.resolve();
+          op.page.dirty = true;
+        });
+      }
+      for (const op of world.reads) {
+        if (op.fate === 'stuck') continue;                                      // screens() 一直不回：页面只能靠超时往下走
+        add(3, op.fate === 'fail' ? 'screens() 失败' : 'screens() 回复', () => { world.reads.splice(world.reads.indexOf(op), 1); if (op.fate === 'reply') readScreens(); op.done(); });
+      }
+      for (const timer of world.timers) add(2, '启动等屏幕列表的计时到', () => { world.timers.splice(world.timers.indexOf(timer), 1); timer.fn(); });
+      add(2, '时间过去', () => { world.clock += pick([500, 2000, 10000, 40000]); world.page.dirty = true; });
       add(1, '3 秒轮询 screens', readScreens);
-      add(2, '拖动', () => {
-        const all = world.screens.map(s => s.frame), left = Math.min(...all.map(f => f.x)) - 100, right = Math.max(...all.map(f => f.x + f.width)) + 100;
-        const top = Math.min(...all.map(f => f.y)) - 100, bottom = Math.max(...all.map(f => f.y + f.height)) + 100;
-        const point = { x: Math.round(left + rand() * (right - left)), y: Math.round(top + rand() * (bottom - top)) }, b = page.butler;
-        if (b.tucked) { b.x = point.x; b.tucked = null; }
-        carry(b, { dx: 0, dy: 0 }, point, desk());
-        if (rand() < 0.7) settle(b, desk());
-        page.dirty = true;
-      }, true);
-      add(2, '展开或收起头顶那块', () => { page.panel = pick(PANELS.filter(p => p !== page.panel)); page.dirty = true; }, true);
-      add(2, '轻点（半藏的探出）', () => { untuck(page.butler, desk()); page.dirty = true; }, true);
-      add(3, '菜单：收起到边缘', () => { tuck(page.butler, desk()); page.dirty = true; }, true);
+      if (page.started) {
+        add(8, 'rAF 帧', frame);
+        add(2, '拖动', () => {
+          const all = world.screens.map(s => s.frame), left = Math.min(...all.map(f => f.x)) - 100, right = Math.max(...all.map(f => f.x + f.width)) + 100;
+          const top = Math.min(...all.map(f => f.y)) - 100, bottom = Math.max(...all.map(f => f.y + f.height)) + 100;
+          const point = { x: Math.round(left + rand() * (right - left)), y: Math.round(top + rand() * (bottom - top)) }, b = page.butler;
+          if (b.tucked) { b.x = point.x; b.tucked = null; }
+          carry(b, { dx: 0, dy: 0 }, point, desk());
+          if (rand() < 0.7) settle(b, desk());
+          page.dirty = true;
+        }, true);
+        add(2, '展开或收起头顶那块', () => { page.panel = pick(PANELS.filter(p => p !== page.panel)); page.dirty = true; }, true);
+        add(2, '轻点（半藏的探出）', () => { untuck(page.butler, desk()); page.waveUntil = page.tick + 90; page.dirty = true; }, true);
+        add(3, '菜单：收起到边缘', () => { tuck(page.butler, desk()); page.dirty = true; }, true);
+      }
+      if (stateStale(page)) {                                                  // hello 一启动就发，配置随时可能到（屏幕列表之前也一样）
+        add(3, 'state 消息到达', () => {
+          const before = page.character;                                       // butler.js 的 state 处理：hello 回包与 screens() 回包谁先到都随机
+          page.character = world.character; page.known.add(page.character); page.flags = { ...world.flags }; page.dirty = true;
+          if (configArrived(page.sprites, before, page.character)) page.firstConfig = page.character;
+          if (!page.started) page.paintFirst();
+        });
+      }
+      add(2, '换角色（设置）', () => { world.character = pick(CHARACTERS.filter(c => c !== world.character)); }, true);
+      add(2, '换姿态（待签或在跑）', () => { world.flags = { waiting: rand() < 0.4, working: rand() < 0.5 }; }, true);
+      add(3, '一张帧图的素材坏了', () => { world.broken.add(pick(rand() < 0.6 ? ALL_PATHS.filter(path => path.startsWith(`sprites/${world.page.character}/`)) : ALL_PATHS)); }, true);
+      if (world.broken.size) add(2, '坏掉的素材恢复', () => { world.broken.delete(pick([...world.broken])); }, true);
       add(1, '睡眠', () => { world.sleeping = true; }, true);
       add(1, '页面重载', reload, true);
     } else {
@@ -616,18 +856,47 @@ function createWorld(seed) {
     return list;
   };
 
-  // idle：没有任何事件在路上、页面也画过最新的一帧；quiet：再加上目标不在等重试（place 失败后目标仍待提交、还没有成功送达）。
-  const idle = () => !world.sleeping && !world.ops.length && !world.viewports && !world.page.dirty;
+  // idle：页面已启动、没有任何事件在路上（含帧图加载）、也画过最新的一帧；quiet：再加上目标不在等重试（place 失败后目标仍待提交、还没有成功送达）。
+  const idle = () => world.page.started && !world.sleeping && !world.ops.length && !world.viewports && !world.images.length && !world.page.dirty;
   const waiting = () => !world.page.placed || !sameRect(world.page.g.rect, world.page.placed);
   const quiet = () => idle() && !waiting();
+  // 角色的帧图都加载好了、素材也没坏：页面画的就该是想要的那一帧，不再是占位。
+  const realFrame = () => world.page.started && wanted(world.page) !== null && world.page.sprites.src === wanted(world.page);
   const check = () => {
     const page = world.page, view = viewport();
+    // R2：每一步显示的都是有效图——有图、不是加载失败的图、真实帧必须是已经预载好的；首帧（页面一创建）起就是这样。
+    assert.ok(page.displayed, 'R2 <img> 的 src 是空的：没有显示任何图');
+    // R6：首次配置到达的那一步里（还没有任何一帧 rAF），就已经请求了该角色 idle 的第一帧；不管那时屏幕列表回了没有、页面启动了没有。
+    if (page.firstConfig) assert.ok(page.requested.includes(spriteFrame(page.firstConfig, 'idle', 0)), `R6 首次配置（${page.firstConfig}）到达后没有立刻请求它 idle 的第一帧（页面${page.started ? '已启动，靠帧循环才会请求' : '还没启动'}）；已请求：${page.requested.join('、') || '无'}`);
+    // R5：收到配置之前不请求、不显示任何角色的素材（只有占位）；之后只会请求、显示配置里出现过的角色。
+    for (const path of [...page.requested, page.displayed].filter(src => !isPlaceholder(src))) {
+      const who = /^sprites\/(\w+)\//.exec(path)[1];
+      assert.ok(page.known.has(who), `R5 请求或显示了没配置过的角色素材 ${path}（页面收到过的配置：${[...page.known].join('、') || '一个也没有'}）`);
+    }
+    assert.ok(page.displayOk, `R2 显示的是加载失败的图 ${label(page.displayed)}（显示端出错后没有退回上一张好帧或占位）`);
+    assert.ok(isPlaceholder(page.displayed) || page.loaded.has(page.displayed), `R2 显示了还没加载好的帧 ${page.displayed}（新帧没就绪前应继续显示上一张好帧或占位）`);
     // R1：页面里小人和头顶那块任何时刻都落在宿主当前实际视口内。呈现成展开就必须整个落在视口里；呈现成半藏至少露出 REVEAL，
+    // 露出的整高那一条里角色的不透明像素至少占 MIN_REVEAL_FILL，
     // 而且半藏只能是目标就是半藏，或视口还放不下整只小人（目标展开时要等视口放得下才切到展开）。
+    // 页面重载后到第一帧之前（page.at 还没有）只有首帧那一张图：宿主保留着窄窗口时，按实际显示的像素判，视口里该有的角色像素同样要达标。
+    if (!page.at) {
+      const sprite = { x: world.host.x + page.first.x, y: world.host.y + page.first.y, width: SIZE, height: SIZE }, seen = crossing(sprite, view);
+      if (view.width < SIZE || view.height < SIZE) {
+        const fill = seen ? opaqueIn(page.displayed, { x: seen.x - sprite.x, y: seen.y - sprite.y, width: seen.width, height: seen.height }) * seen.width * seen.height / (view.width * view.height) : 0;
+        assert.ok(fill >= MIN_REVEAL_FILL, `R1 首帧（${label(page.displayed)}，小人在 ${JSON.stringify(sprite)}）在窄窗口 ${JSON.stringify(view)} 里露出的角色像素只占 ${(fill * 100).toFixed(0)}%，低于 ${MIN_REVEAL_FILL * 100}%`);
+      }
+    }
     if (page.at) {
       const sprite = { x: world.host.x + page.at.sprite.x, y: world.host.y + page.at.sprite.y, width: SIZE, height: SIZE }, shown = crossing(sprite, view);
-      if (page.at.tucked) assert.ok(shown && shown.width >= REVEAL, `R1 半藏的小人 ${JSON.stringify(sprite)} 在视口 ${JSON.stringify(view)} 里${shown ? `只露出 ${shown.width}×${shown.height}` : '完全看不见'}`);
-      else assert.ok(isOn(sprite, view), `R1 展开的小人 ${JSON.stringify(sprite)} 没有整个落在视口 ${JSON.stringify(view)} 里`);
+      if (page.at.tucked) {
+        assert.ok(shown && shown.width >= REVEAL, `R1 半藏的小人 ${JSON.stringify(sprite)} 在视口 ${JSON.stringify(view)} 里${shown ? `只露出 ${shown.width}×${shown.height}` : '完全看不见'}`);
+        const from = stripOf(page.displayed)[page.at.tucked], seen = crossing({ x: sprite.x + from, y: sprite.y, width: REVEAL, height: SIZE }, view);   // 露出的那一条：素材里从 from 列起的 REVEAL 列
+        assert.ok(seen && seen.width >= REVEAL, `R1 半藏时素材第 ${from} 列起的那一条 ${JSON.stringify({ x: sprite.x + from, y: sprite.y })} 没有整条落在视口 ${JSON.stringify(view)} 里`);
+        if (seen.height >= SIZE) {
+          const fill = opaqueIn(page.displayed, { x: from, y: 0, width: REVEAL, height: SIZE });
+          assert.ok(fill >= MIN_REVEAL_FILL, `R1 半藏露出的那一条（${label(page.displayed)} 第 ${from} 列起的 ${REVEAL} 列）里角色像素只占 ${(fill * 100).toFixed(0)}%，低于 ${MIN_REVEAL_FILL * 100}%`);
+        }
+      } else assert.ok(isOn(sprite, view), `R1 展开的小人 ${JSON.stringify(sprite)} 没有整个落在视口 ${JSON.stringify(view)} 里`);
       if (page.at.bubble) {
         const bubble = { ...page.at.bubble, x: world.host.x + page.at.bubble.x, y: world.host.y + page.at.bubble.y };
         assert.ok(isOn(bubble, view), `R1 头顶那块 ${JSON.stringify(bubble)} 出了视口 ${JSON.stringify(view)}`);
@@ -654,7 +923,7 @@ function createWorld(seed) {
     }
   };
 
-  return { world, rand, events, check, quiet, boot: () => {
+  return { world, rand, events, check, quiet, realFrame, wanted, boot: () => {
     world.host = { x: 0, y: 0, width: SIZE + 2 * PAD, height: CHAR_H };
     world.view = { width: world.host.width, height: world.host.height };
     reload();
@@ -663,21 +932,23 @@ function createWorld(seed) {
 
 // 随机的 STEPS 步之后不再有用户操作和换屏，把还没送达的事件都送完、再轮询一次屏幕，系统静止下来就会判 R3。
 async function runSequence(seed) {
-  const { world, rand, events, check, boot, quiet } = createWorld(seed);
-  boot();
+  const { world, rand, events, check, boot, quiet, realFrame, wanted } = createWorld(seed);
+  const fail = (step, message) => new Error(`种子 ${seed}，${step ? `第 ${step} 步出错：` : ''}${message}\n到这一步为止的事件（最短失败前缀）：\n${world.trace.join('\n')}\n重放：BUTLER_SEED=${seed} node --test test/plugins/space-butler/rules.test.mjs`);
+  try { boot(); check(); } catch (error) { throw Object.assign(fail(0, `启动时：${error.message}`), { cause: error }); }
   for (let step = 1; step <= STEPS + SETTLE; step++) {
     const settling = step > STEPS;
-    if (step === STEPS + SETTLE / 2) { world.flaky = 0; world.trace.push('  （收尾：宿主恢复正常）'); }
-    if (settling && quiet() && !world.staleSince) return;
+    if (step === STEPS + SETTLE / 2) { world.flaky = 0; world.broken.clear(); world.trace.push('  （收尾：宿主恢复正常，坏掉的素材恢复）'); }
+    if (settling && quiet() && realFrame() && !world.staleSince) return;
     const list = events().filter(e => !(settling && e.user)), total = list.reduce((n, e) => n + e.weight, 0);
     let roll = rand() * total, chosen = list[0];
     for (const e of list) { roll -= e.weight; if (roll < 0) { chosen = e; break; } }
     world.trace.push(`${step}. ${chosen.name}`);
-    try { chosen.run(); await flush(); check(); } catch (error) {
-      throw new Error(`种子 ${seed}，第 ${step} 步出错：${error.message}\n到这一步为止的事件（最短失败前缀）：\n${world.trace.join('\n')}\n重放：BUTLER_SEED=${seed} node --test test/plugins/space-butler/rules.test.mjs`, { cause: error });
-    }
+    try { chosen.run(); await flush(); check(); } catch (error) { throw Object.assign(fail(step, error.message), { cause: error }); }
   }
-  throw new Error(`种子 ${seed}：送完所有事件后系统一直没有静止下来\n${world.trace.join('\n')}`);
+  const page = world.page;
+  throw fail(0, !page.started ? 'R2 页面一直没有启动（screens() 不回时应靠超时往下走）'
+    : page.sprites.src !== wanted(page) && !world.images.length ? `R2 素材都恢复、帧图都加载完了，页面仍显示 ${label(page.sprites.src)}，没有切回 ${wanted(page)}`
+      : '送完所有事件后系统一直没有静止下来');
 }
 
 test(`随机事件序列（${SEEDS.length} 条 × ${STEPS} 步）：页面摆位始终在实际视口内，静止后窗口在屏上、命中区域对得上`, async () => {
