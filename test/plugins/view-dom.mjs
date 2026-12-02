@@ -32,7 +32,7 @@ export async function openPage(t, path, coda) {
   const root = new FakeNode('div'), target = new EventTarget(), intervals = [];
   const saved = Object.fromEntries(['window', 'document', 'addEventListener', 'removeEventListener', 'setInterval'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
   Object.assign(globalThis, {
-    window: { coda }, document: { getElementById: () => root, createElement: tag => new FakeNode(tag), createElementNS: (ns, tag) => Object.assign(new FakeNode(tag), { namespaceURI: ns }), visibilityState: 'visible' },
+    window: { coda }, document: { head: new FakeNode('head'), getElementById: () => root, createElement: tag => new FakeNode(tag), createElementNS: (ns, tag) => Object.assign(new FakeNode(tag), { namespaceURI: ns }), visibilityState: 'visible' },
     addEventListener: (...args) => target.addEventListener(...args), removeEventListener: (...args) => target.removeEventListener(...args), setInterval: fn => { intervals.push(fn); return 0; },
   });
   t.after(() => { for (const [k, d] of Object.entries(saved)) if (d) Object.defineProperty(globalThis, k, d); else delete globalThis[k]; });
