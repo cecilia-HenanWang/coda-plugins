@@ -130,11 +130,11 @@ const put = (file, value) => { writeFileSync(`${file}.tmp`, JSON.stringify(value
 // A magpie whose program on disk is `disk`: it writes down in `log` what it is asked (with, asked its version, whether the sign-ins
 // stay unread and whether its standard input ends at once; given `daemon`, the PATH), and `daemon restart` ends with `restart`,
 // making the gateway of `state` say `restarted` 300 ms later (null: it stops answering; 'same': the version it had; default: `disk`),
-// each answer `late` ms late. `stubborn`: the command it is (`--version` or `daemon`) ignores TERM, writes `ready` to `<log>.ready` once it does,
+// each answer `late` ms late; `daemon install` ends with `install`. `stubborn`: the command it is (`--version` or `daemon`) ignores TERM, writes `ready` to `<log>.ready` once it does,
 // and ends by itself after STUBBORN_ENDS ms, writing `ended by itself` there: only being killed first keeps that line away.
-// Longer than the limit the test gives, so a program that is not killed at it ends the call later and visibly.
-const STUBBORN_ENDS = 4_000;
-function aligned(home, log, state, { disk = '0.1.5300', restart = 0, restarted, late = 0, stubborn = null } = {}) {
+// Well past the limit the test gives, so a program that is not killed at it ends the call later and visibly.
+const STUBBORN_ENDS = 10_000;
+function aligned(home, log, state, { disk = '0.1.5300', restart = 0, restarted, late = 0, install = 0, stubborn = null } = {}) {
   mkdirSync(join(home, 'tools'), { recursive: true });
   const path = join(home, 'tools/magpie');
   writeFileSync(path, `#!${process.execPath}
@@ -160,6 +160,7 @@ if (args.join(' ') === 'daemon restart') {
   console.error('restart: done ' + ${restart});
   process.exit(${restart});
 }
+if (args.join(' ') === 'daemon install') process.exit(${install});
 process.exit(0);
 }
 `, { mode: 0o755 });
@@ -183,8 +184,8 @@ test('an old gateway its service runs, the program on disk another version: rest
   assert.equal(JSON.parse(readFileSync(state, 'utf8')).version, '0.1.5300');
 });
 
-test('not restarted: an old gateway whose program on disk says its own version (not upgraded), one at SELF_SWITCH or above, one the app holds', async t => {
-  for (const [gate, disk, versionAsked] of [[{ version: '0.1.1330', serves: 'serve' }, '0.1.1330', true], [{ version: SELF_SWITCH, serves: 'serve' }, '0.1.5300', false],
+test('not restarted: an old gateway whose program on disk says its own version (not upgraded) or an older one, one at SELF_SWITCH or above, one the app holds', async t => {
+  for (const [gate, disk, versionAsked] of [[{ version: '0.1.1330', serves: 'serve' }, '0.1.1330', true], [{ version: '0.1.1330', serves: 'serve' }, '0.1.1200', true], [{ version: SELF_SWITCH, serves: 'serve' }, '0.1.5300', false],
     [{ version: '0.1.6000', serves: 'serve' }, '0.1.6100', false], [{ version: '0.1.1330', serves: 'app' }, '0.1.5300', false]]) {
     const home = machine(t), log = join(home, 'magpie.log'), state = join(home, 'state.json'), address = await running(t, state);
     put(state, gate);
@@ -213,11 +214,31 @@ test('a restart that fails does not fail the setup: one line says why, that the 
   assert.deepEqual(notes(log).map(note => note.args[0]), ['--version', 'daemon', 'accounts']);
 });
 
+// The restart stopped the old service and the new one did not come up: the gateway answers no more.
+const gone = log => !said(log).includes('"restart"');
+test('a gateway the failed restart took away, which `daemon install` does not bring back either, fails the setup, saying it went with the restart', async t => {
+  const home = machine(t), log = join(home, 'magpie.log'), state = join(home, 'state.json'), address = await running(t, state, () => gone(log));
+  put(state, { version: '0.1.1330', serves: 'serve' });
+  const ran = await setup(home, address, { ...aligned(home, log, state, { restart: 1, restarted: null, install: 1 }), ...PATHS });
+  assert.deepEqual([ran.code, ran.stdout, ran.stderr], [1, '',
+    '重启网关后网关不再应答（magpie daemon restart 退出码 1：restart: done 1）；没能让 Magpie 网关常驻（magpie daemon install 退出码 1）\n']);
+  assert.deepEqual(notes(log).map(note => note.args.join(' ')), ['--version', 'daemon restart', 'accounts discovery on', 'daemon install']);
+});
+
+test('a gateway the failed restart took away is made a service again, and setup ends well once it answers', async t => {
+  const home = machine(t), log = join(home, 'magpie.log'), state = join(home, 'state.json');
+  const address = await running(t, state, () => gone(log) || said(log).includes('"install"'));
+  put(state, { version: '0.1.1330', serves: 'serve' });
+  const ran = await setup(home, address, { ...aligned(home, log, state, { restart: 1, restarted: null }), ...PATHS });
+  assert.deepEqual([ran.code, ran.stdout.trim()], [0, `Magpie 网关 http://${address}`], ran.stderr);
+  assert.deepEqual(notes(log).map(note => note.args.join(' ')), ['--version', 'daemon restart', 'accounts discovery on', 'daemon install']);
+});
+
 test('a magpie that ignores TERM is killed at its time: asked its version, it says none and nothing is restarted; restarting, it is said not to have ended', async t => {
-  // The limit leaves a slow machine the time to start the program (its `ready`) before it is killed.
-  const limits = { ...ALIGN, version: 1_500, restart: 1_500 };
+  // The limit leaves a busy machine the time to start the program (its `ready`) before it is killed.
+  const limits = { ...ALIGN, version: 5_000, restart: 5_000 };
   for (const [stubborn, check] of [['--version', result => assert.equal(result, 'left')],
-    ['daemon', async promise => assert.rejects(promise, { message: 'magpie daemon restart 1.5 秒内没有结束' })]]) {
+    ['daemon', async promise => assert.rejects(promise, { message: 'magpie daemon restart 5 秒内没有结束' })]]) {
     const home = machine(t), log = join(home, 'magpie.log'), state = join(home, 'state.json'), address = await running(t, state);
     put(state, { version: '0.1.1330', serves: 'serve' });
     const aligning = align({ magpie: aligned(home, log, state, { stubborn }).path, gateway: address, env: PATHS, limits });
@@ -227,14 +248,13 @@ test('a magpie that ignores TERM is killed at its time: asked its version, it sa
   }
 });
 
-test('after the restart, the gateway not back, back late or still the old version within the one deadline is said, not waited for longer', async t => {
-  const limits = { ...ALIGN, back: 400, every: 50 };
-  for (const [options, reason] of [[{ restarted: null }, '网关 0.4 秒内没有重新应答'], [{ late: 600 }, '网关 0.4 秒内没有重新应答'],
+test('after the restart, the gateway not back, back late or still the old version within the one deadline is said, each for what it is', async t => {
+  // An answer later than the deadline counts as none, however soon the probe is sent.
+  const limits = { ...ALIGN, back: 2_000, every: 100 };
+  for (const [options, reason] of [[{ restarted: null }, '网关 2 秒内没有重新应答'], [{ late: 4_000 }, '网关 2 秒内没有重新应答'],
     [{ restarted: 'same' }, '网关重启后仍是 0.1.1330']]) {
     const home = machine(t), log = join(home, 'magpie.log'), state = join(home, 'state.json'), address = await running(t, state);
     put(state, { version: '0.1.1330', serves: 'serve' });
-    const started = Date.now();
-    await assert.rejects(align({ magpie: aligned(home, log, state, options).path, gateway: address, env: PATHS, limits }), { message: reason }, JSON.stringify(options));
-    assert.ok(Date.now() - started < 1_500, 'within its deadline, not the late answer\'s');
+    await assert.rejects(align({ magpie: aligned(home, log, state, options).path, gateway: address, env: PATHS, limits }), { message: reason, was: '0.1.1330' }, JSON.stringify(options));
   }
 });

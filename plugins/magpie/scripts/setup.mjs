@@ -5,8 +5,9 @@
 // none, `magpie daemon install` runs the gateway as the user's own service (launchd on the Mac, systemd --user on Linux), started
 // at login and again after a failure. A gateway its service already runs, older than SELF_SWITCH and older than the program now on
 // disk (Coda's upgrade just now, or someone's `magpie update`), is restarted once onto it (`align`); this runs on every setup, so
-// one not moved over this time is tried again the next. That comes first, so that the new program's first run here (the setting
-// below) meets, as far as can be, a gateway of its own version reading what it writes. Then, before a gateway is started, Magpie
+// one not moved over this time is tried again the next, and one the restart took away is started as below. That comes first, so
+// that the new program's first run here (the setting below) meets, as far as can be, a gateway of its own version reading what it
+// writes. Then, before a gateway is started, Magpie
 // is told whether to read the agents' own sign-ins as the plugin's setting says (Coda runs this again when it changes). Why the machine is not ready is said
 // in one line on standard error.
 import { spawnSync } from 'node:child_process';
@@ -69,21 +70,22 @@ export async function gatewayState(address, signal) {
 }
 
 // Restarts the gateway at `gateway` onto the program `magpie` when its service runs it, it is older than SELF_SWITCH and the
-// program says another version (asked with the sign-ins unread); waits for it to answer with another version. `restarted`, or
-// `left` when none of that holds; throws why it did not come back.
+// program says a newer version (asked with the sign-ins unread); waits for it to answer with another version. `restarted`, or
+// `left` when none of that holds; throws why it did not come back, the version it had before as the error's `was`.
 export async function align({ magpie, gateway = GATEWAY, env = process.env, limits = ALIGN }) {
   const before = await gatewayState(gateway, AbortSignal.timeout(limits.ask));
   if (before?.serves !== 'serve' || !below(before.version, SELF_SWITCH)) return 'left';
   // Killed once its time is up (one that ignores TERM would be waited for): one that did not end in time says nothing.
   const asked = spawnSync(magpie, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: limits.version, killSignal: 'SIGKILL', env: { ...env, MAGPIE_NO_ACCOUNTS: '1' } });
   const disk = !asked.error && asked.status === 0 ? /\d+(?:\.\d+)+/.exec(asked.stdout)?.[0] : null;
-  if (!disk || disk === before.version) return 'left';
+  if (!disk || !below(before.version, disk)) return 'left';
+  const failed = message => Object.assign(new Error(message), { was: before.version });
   // As `magpie daemon install` is run: with the PATH the service keeps.
   const restart = spawnSync(magpie, ['daemon', 'restart'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: limits.restart, killSignal: 'SIGKILL', env: { ...env, PATH: servicePath(env) } });
   const timedOut = restart.error?.code === 'ETIMEDOUT';
   if (timedOut || restart.status !== 0) {
     const last = `${restart.stdout ?? ''}\n${restart.stderr ?? ''}`.split('\n').map(line => line.trim()).filter(Boolean).at(-1);
-    throw new Error(`magpie daemon restart ${timedOut ? `${limits.restart / 1000} 秒内没有结束` : `退出码 ${restart.status ?? restart.signal}`}${last ? `：${last}` : ''}`);
+    throw failed(`magpie daemon restart ${timedOut ? `${limits.restart / 1000} 秒内没有结束` : `退出码 ${restart.status ?? restart.signal}`}${last ? `：${last}` : ''}`);
   }
   const deadline = AbortSignal.timeout(limits.back);
   let seen = null;
@@ -93,7 +95,7 @@ export async function align({ magpie, gateway = GATEWAY, env = process.env, limi
     seen = now ?? seen;
     await delay(limits.every, undefined, { signal: deadline }).catch(() => {});
   }
-  throw new Error(seen ? `网关重启后仍是 ${seen.version}` : `网关 ${limits.back / 1000} 秒内没有重新应答`);
+  throw failed(seen ? `网关重启后仍是 ${seen.version}` : `网关 ${limits.back / 1000} 秒内没有重新应答`);
 }
 
 const fail = message => { console.error(message); process.exit(1); };
@@ -107,17 +109,23 @@ async function main() {
   if (found === 'other') fail(`${address} 上的服务不是 Magpie 网关（它的 /v1/models 不是模型列表）：先停掉它再安装`);
   const binary = magpieTool();
   if (!binary) fail(NO_MAGPIE);
-  // A gateway answering is moved onto the program on disk before that program sets anything. One left on the old program still
-  // serves: said, and tried again at the next setup, not a setup that failed.
-  if (found === 'gateway')
-    await align({ magpie: binary, gateway: address }).catch(error => console.error(`重启网关：${error.message}；网关仍在用旧版本运行，下次准备时会再试`));
+  // A gateway answering is moved onto the program on disk before that program sets anything; whether it answers is asked again
+  // after. One that still answers serves: a restart that failed is said (the old one tried again at the next setup), not a setup
+  // that failed. One the restart took away is started as one that did not answer, and failing that, the restart is said with it.
+  const unaligned = found === 'gateway' ? await align({ magpie: binary, gateway: address }).then(() => null, error => error) : null;
+  const serving = found === 'gateway' && await answering(address) === 'gateway';
+  if (serving && unaligned) {
+    const now = await gatewayState(address, AbortSignal.timeout(ALIGN.ask));
+    console.error(`重启网关：${unaligned.message}${now?.version === unaligned.was ? '；网关仍在用旧版本运行，下次准备时会再试' : ''}`);
+  }
+  const lost = unaligned && !serving ? `重启网关后网关不再应答（${unaligned.message}）；` : '';
   const said = spawnSync(binary, ['accounts', 'discovery', discovery() ? 'on' : 'off'], { stdio: ['ignore', 2, 2], timeout: 30_000 });
   if (said.status !== 0) fail(`没能设置 Magpie 是否读取 Agent 自己的登录（magpie accounts discovery 退出码 ${said.status ?? said.signal}）`);
-  if (found === 'gateway') { console.log(`Magpie 网关 http://${address}`); return; }
+  if (serving) { console.log(`Magpie 网关 http://${address}`); return; }
   const daemon = spawnSync(binary, ['daemon', 'install'], { stdio: ['ignore', 2, 2], timeout: 120_000, env: { ...process.env, PATH: servicePath() } });
-  if (daemon.status !== 0) fail(`没能让 Magpie 网关常驻（magpie daemon install 退出码 ${daemon.status ?? daemon.signal}）`);
+  if (daemon.status !== 0) fail(`${lost}没能让 Magpie 网关常驻（magpie daemon install 退出码 ${daemon.status ?? daemon.signal}）`);
   for (let i = 0; i < 30 && await answering(address) !== 'gateway'; i++) await delay(1000);
-  if (await answering(address) !== 'gateway') fail(`Magpie 网关没有在 http://${address} 应答，见 magpie daemon status`);
+  if (await answering(address) !== 'gateway') fail(`${lost}Magpie 网关没有在 http://${address} 应答，见 magpie daemon status`);
   console.log(`Magpie 网关 http://${address}`);
 }
 
