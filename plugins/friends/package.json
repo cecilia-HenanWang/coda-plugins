@@ -23,7 +23,8 @@
     "coda/accord@1": [
       "read",
       "publish",
-      "manage"
+      "manage",
+      "friend-streams"
     ],
     "coda/machine@1": [
       "read"
@@ -314,7 +315,8 @@
     "protocolImplementations": [
       "friends/social@1",
       "friends/machine@1",
-      "friends/agent-bridge@1"
+      "friends/agent-bridge@1",
+      "coda/agent-gateway@1"
     ],
     "directoryViews": [
       "friends"
@@ -348,6 +350,6 @@
     "THIRD-PARTY.md"
   ],
   "dependencies": {
-    "@coda-console/protocol": "6.29.0"
+    "@coda-console/protocol": "github:coda-console/coda-protocol#fc8e3378fa305c9ce9a4d48e61f96e57c1863f01"
   }
 }

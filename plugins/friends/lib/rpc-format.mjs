@@ -245,6 +245,7 @@ function verify(kind, record, { self, peer } = {}) {
 export const verifyGrant = (record, expect) => verify(KIND_GRANT, record, expect);
 export const verifyCall = (record, expect) => verify(KIND_CALL, record, expect);
 export const verifyAnswer = (record, expect) => verify(KIND_ANSWER, record, expect);
+export const verifyAgents = (record, expect) => verify(KIND_AGENTS, record, expect);
 
 // ---- 构造：给发布用，得到 `{ kind, id, body, audience }` ----
 

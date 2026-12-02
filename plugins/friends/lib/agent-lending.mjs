@@ -9,6 +9,8 @@
 //   coda/agent@1 记录的同名流（lend 权限组），查询串里 `grant` 填这份授权号，其余参数照转；请求体与响应体原样双向转，任一方走了另一方随之放手。
 // - 撤权：先把授权持久标为已撤（之后的新连接读到就拒），再中止这份授权正在转的流，然后调 coda/agent@1 的 `forget({ grant })`（寻址这份授权指向的那条
 //   Agent 记录，记录不在的 not_found 照收），最后重发或撤回定向目录。启动时对每份已撤的授权重放一次 forget。
+// - 列出（好友页的 Agent 授权行读它）：每份授权的状态从此刻的桥与同步情况得出、不另存：桥上有这份授权的活连接（开着的 acp-out）是 `inUse`；
+//   受授机器的目录还没跟上是 `catalog_pending` 带 `catalogError`；撤了而 forget 没做成的带 `cleanup: "incomplete"` 与 `cleanupError`，重放做成了就去掉。
 import { isDeepStrictEqual } from 'node:util';
 import { statusOf } from './friends.mjs';
 import { MAX_BODY_BYTES } from './outbox.mjs';
@@ -21,7 +23,7 @@ export const AGENT = 'coda/agent@1', BRIDGE = 'friends/agent-bridge@1', BRIDGE_K
 export const LENDABLE = Object.freeze(['claude-sdk']);
 // 桥的四条流；请求方带请求体的两条（write 形状）。
 export const BRIDGE_STREAMS = Object.freeze(['acp-out', 'acp-in', 'project-in', 'project-out']);
-const WRITES = new Set(['acp-in', 'project-in']);
+export const WRITES = new Set(['acp-in', 'project-in']);
 
 const message = e => String(e?.message ?? e);
 
@@ -33,7 +35,9 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
   let stopped = false, bridgeId = null, timer = null, chain = Promise.resolve();
   const handles = [];
   const active = new Map(); // 请求带的授权号 → 正在转的流各自的 AbortController
-  const dirty = new Set(); // 定向目录还没跟上的受授机器
+  const connected = new Map(); // 授权号 → 桥上开着的 acp-out 条数
+  const dirty = new Map(); // 定向目录还没跟上的受授机器 → 没做成的那个错误
+  const unclean = new Map(); // forget 没做成的授权号 → 那个错误
 
   const fail = (code, text) => coda.error(code, text, { effects: 'none' });
 
@@ -56,7 +60,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
   function syncCatalog(grantee) {
     const run = chain.then(() => syncCatalogNow(grantee));
     chain = run.catch(() => {});
-    return run.then(() => { dirty.delete(grantee); return null; }, e => { dirty.add(grantee); onError(e); return e; });
+    return run.then(() => { dirty.delete(grantee); return null; }, e => { dirty.set(grantee, e); onError(e); return e; });
   }
   // 这台受授机器此刻该看到的：本机此刻的机器钥匙授出、没撤、Agent 记录还在的授权。一份也没有就撤回；有就与 Accord 里本机签出的那条比，不一样才签。
   async function syncCatalogNow(grantee) {
@@ -83,12 +87,16 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
       throw e;
     }
   }
-  const retry = () => { for (const grantee of dirty) syncCatalog(grantee); };
+  const retry = () => { for (const grantee of dirty.keys()) syncCatalog(grantee); };
 
   // ---- 授予、撤销与列出 ----
 
-  const describe = row => ({ grant: row.id, machine: row.grantee, agent: row.agent, createdAt: row.createdAt,
-    ...(row.revokedAt === undefined ? {} : { revokedAt: row.revokedAt }), status: row.revokedAt === undefined ? 'available' : 'revoked' });
+  function describe(row) {
+    const live = row.revokedAt === undefined, pending = live ? dirty.get(row.grantee) : undefined, cleanup = unclean.get(row.id);
+    return { grant: row.id, machine: row.grantee, agent: row.agent, createdAt: row.createdAt, ...(live ? {} : { revokedAt: row.revokedAt }),
+      status: !live ? 'revoked' : pending ? 'catalog_pending' : 'available', ...(pending ? { catalogError: message(pending) } : {}),
+      ...(live && connected.get(row.id) ? { inUse: true } : {}), ...(cleanup ? { cleanup: 'incomplete', cleanupError: cleanup.message } : {}) };
+  }
 
   async function grant({ machine, agent } = {}) {
     if (stopped) throw fail('interrupted', '好友网关已停止');
@@ -102,8 +110,8 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     if (!me.bound.has(machine)) throw fail('invalid_input', '这不是已互认的好友机器');
     const { entry } = await store.addAgentGrant({ holder: { machine: me.machine }, grantee: machine, agent, createdAt: now() });
     // 目录这次没发出去：授权已落盘、照常补发，返回如实说目录待同步。
-    const failed = await syncCatalog(machine);
-    return failed ? { ...describe(entry), status: 'catalog_pending', catalogError: message(failed) } : describe(entry);
+    await syncCatalog(machine);
+    return describe(entry);
   }
 
   async function revoke({ grant: id } = {}) {
@@ -112,23 +120,27 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     const row = await store.revokeAgentGrant(id);
     if (!row) throw fail('not_found', `没有 Agent 授权 ${id}`);
     for (const controller of active.get(id) ?? []) controller.abort(fail('revoked', '授权已撤销'));
-    const unfinished = await forget(row);
+    await forget(row);
     await syncCatalog(row.grantee);
-    return unfinished ? { ...describe(row), cleanup: 'incomplete', cleanupError: unfinished.message } : describe(row);
+    return describe(row);
   }
 
-  // 清这份授权在本机的借出状态；Agent 记录不在的 not_found 照收。没做成的报出并给回那个错误（撤销把它写进返回），下次启动重放。
+  // 清这份授权在本机的借出状态；Agent 记录不在的 not_found 照收。没做成的报出并记下（列出与撤销的返回都带上），下次启动重放。
   async function forget(row) {
     try { await coda.call({ kind: AGENT, id: row.agent }, 'forget', { grant: row.id }); } catch (e) {
-      if (e?.code === 'not_found') return null;
+      if (e?.code === 'not_found') return void unclean.delete(row.id);
       const error = Object.assign(new Error(`Agent 授权 ${row.id} 的借出状态清理没完成（${message(e)}），下次启动会重放 forget`), { code: 'forget_failed', cause: e });
+      unclean.set(row.id, error);
       onError(error);
-      return error;
+      return;
     }
-    return null;
+    unclean.delete(row.id);
   }
 
   const list = async () => ({ grants: (await store.listAgentGrants()).map(describe) });
+  // 授出时能选的：本机能借出的 Agent 记录。
+  const targets = async () => (await coda.list(AGENT, { scope: 'local' })).filter(entry => entry.local === true && LENDABLE.includes(entry.spec?.agent))
+    .map(entry => ({ id: entry.id, title: entry.spec.title || entry.spec.agent }));
 
   // ---- 好友桥 ----
 
@@ -139,7 +151,12 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
   async function bridge(name, request, { input, caller, signal }) {
     const friend = caller?.friend?.machine, controller = new AbortController(), held = active.get(input.grant) ?? new Set();
     active.set(input.grant, held.add(controller));
-    const release = () => { held.delete(controller); if (!held.size && active.get(input.grant) === held) active.delete(input.grant); };
+    let counted = false;
+    const release = () => {
+      held.delete(controller);
+      if (!held.size && active.get(input.grant) === held) active.delete(input.grant);
+      if (counted) { counted = false; const left = connected.get(input.grant) - 1; if (left) connected.set(input.grant, left); else connected.delete(input.grant); }
+    };
     try {
       const row = isAuthor(friend) ? await store.getAgentGrant(input.grant) : null;
       const ok = row && row.revokedAt === undefined && row.grantee === friend && row.holder.machine === (await identity()).machine;
@@ -149,6 +166,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
         ...(WRITES.has(name) ? { body: request.body, headers: contentType(request.headers) } : {}) });
       const init = { status: upstream.status, headers: contentType(upstream.headers) };
       if (!upstream.body) { release(); return new Response(null, init); }
+      if (name === 'acp-out') { counted = true; connected.set(input.grant, (connected.get(input.grant) ?? 0) + 1); }
       // 原样转：读的一方走了（取消）、上游断了、来访者走了或撤权，管道两头一起放手。
       const { readable, writable } = new TransformStream();
       upstream.body.pipeTo(writable, { signal: both }).catch(() => {}).finally(release);
@@ -158,7 +176,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
 
   return {
     // `coda self` 的处理函数。
-    self: { 'agents.list': list, 'agents.grant': grant, 'agents.revoke': revoke },
+    self: { 'agents.list': list, 'agents.grant': grant, 'agents.revoke': revoke, 'agents.targets': targets },
     // 测试与诊断用：此刻正在转的流有几条。
     streams: () => [...active.values()].reduce((sum, one) => sum + one.size, 0),
     async start() {
