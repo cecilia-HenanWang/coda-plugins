@@ -4,22 +4,21 @@
 // answer may change what the next one reads (a subscription check renews the login and fills in its name). `stop(results)`, given
 // the answers so far (those not asked yet undefined), ends the asking at once when it says so, the rest never asked.
 import { spawn } from 'node:child_process';
-import { accessSync, constants, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 // The installer puts the binary here whatever GROK_HOME says; the login lives in GROK_HOME. The same the agent runs.
 export const grokHome = (env = process.env) => env.GROK_HOME || join(homedir(), '.grok');
-// A file that can be run: a leftover that cannot is not the CLI, and does not hide the one further on the PATH.
-const runnable = path => { try { accessSync(path, constants.X_OK); return statSync(path).isFile(); } catch { return false; } };
-export function grokBinary(env = process.env) {
-  const installed = join(homedir(), '.grok/bin/grok');
-  if (runnable(installed)) return installed;
-  return (env.PATH ?? '').split(':').filter(Boolean).map(dir => join(dir, 'grok')).find(runnable) ?? null;
+// The Grok CLI Coda found on this machine (the `grok` tool of `contributes.tools`) and hands over as CODA_TOOLS; null when it did
+// not (no variable, not JSON, no such entry), which a record says as "not installed". Nothing here looks for one.
+export function grokTool(env = process.env) {
+  let path;
+  try { path = JSON.parse(env.CODA_TOOLS).grok; } catch {}
+  return typeof path === 'string' && path ? path : null;
 }
 
 const METHOD_NOT_FOUND = -32601;
-export function grokAsk(steps, { binary = grokBinary(), env = process.env, timeoutMs = 20000, stop } = {}) {
+export function grokAsk(steps, { binary = grokTool(), env = process.env, timeoutMs = 20000, stop } = {}) {
   if (!binary) return Promise.reject(new Error('这台机器上找不到 Grok CLI'));
   return new Promise((resolve, reject) => {
     const child = spawn(binary, ['agent', '--no-leader', 'stdio'], { cwd: tmpdir(), env, stdio: ['pipe', 'pipe', 'ignore'] });

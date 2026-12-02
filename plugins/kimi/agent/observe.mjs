@@ -9,9 +9,10 @@ const identifier = value => typeof value === 'string' && /^[\w-]+$/.test(value);
 
 // What Kimi keeps of a session in its own files (KIMI_CODE_HOME): its tasks, its main agent's turns, the crons it scheduled
 // (`cron.add` / `cron.delete` / `cron.cursor` on the main wire) and its subagents' own conversations, which its ACP does
-// not tell. These files are an implementation detail, not an ACP contract. Accept only the layout inspected in 2.1.1; a
-// new version simply loses this observation, and says which way its files are not as understood (`unread`, relay.mjs).
-// The one place the version checked is written: setup installs it (scripts/setup.mjs).
+// not tell. These files are an implementation detail, not an ACP contract. Accept only the layout inspected in 2.1.1; under
+// another version the observation is not made, and both say so (`unread`, relay.mjs), the layout of 2.1.1 that is not as
+// understood by which way it is not. SUPPORTED is also the version the install pins (scripts/install.mjs), and the manifest's
+// `minimum` for the `kimi` tool, which a test holds equal to it: Coda stops the agent under anything older.
 export const SUPPORTED = '2.1.1';
 // Bounded ordinary-file reads also prevent a broken index/FIFO from holding up
 // the entry. No paths, prompts, task output or credentials leave this module.

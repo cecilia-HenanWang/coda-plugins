@@ -3,14 +3,14 @@
 // (scripts/ask.mjs, quota.mjs, the record command resource.mjs). Signing in and installing: sign-in.test.mjs.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rename, rm, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { resourceRecordsProblem } from '@coda-console/protocol/validate';
 import { resourceRecords } from '../../helpers/resources.mjs';
 import { grokAsk } from '../../../plugins/grok/scripts/ask.mjs';
-import { account, line, resources, windows } from '../../../plugins/grok/scripts/quota.mjs';
-import { barePath, pluginEnv } from '../command.mjs';
+import { account, resources, windows } from '../../../plugins/grok/scripts/quota.mjs';
+import { pluginEnv } from '../command.mjs';
 import { pluginDir } from '../plugin.mjs';
 
 test('Grok credits read as its own /usage shows them: values of what is left', () => {
@@ -44,7 +44,7 @@ test('Grok credits read as its own /usage shows them: values of what is left', (
   assert.equal(resourceRecordsProblem([{ key: 'account', spec: { type: 'account', title: 'Grok', ...lapsed } }]), null, 'a reading the host takes');
 });
 
-// A machine's home with a Grok CLI where its installer puts it, speaking ACP as the real one does. FAKE_GROK: `out` says no
+// A machine's home with a Grok CLI (in ~/.grok/bin, which `records` hands over in CODA_TOOLS), speaking ACP as the real one does. FAKE_GROK: `out` says no
 // one is signed in (and fails whatever is asked after that), `broken` fails the billing, `silent` never answers, `late-name` fills in the name only as the subscription check answers, `null-id` says an error without an id before answering the initialize.
 // FAKE_GROK_CLI `unified` is a CLI that has `_x.ai/account/usage` (answering FAKE_GROK_USAGE, or failing with FAKE_GROK_USAGE_ERROR) and no
 // `_x.ai/billing`; the default is an older one with the reverse. FAKE_GROK_LOG gets a line of process id and method for each question.
@@ -54,7 +54,6 @@ async function machine(t, { signedIn = true } = {}) {
   const binary = join(home, '.grok/bin/grok');
   await mkdir(join(home, '.grok/bin'), { recursive: true });
   await writeFile(binary, `#!${process.execPath}
-if (process.argv[2] === '--version') { console.log(process.env.FAKE_GROK_VERSION ?? 'grok 1.0.52'); process.exit(0); }
 const mode = process.env.FAKE_GROK ?? '', unified = process.env.FAKE_GROK_CLI === 'unified';
 const fail = (id, error) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, error }) + '\\n');
 let named = mode !== 'late-name', buffer = '';
@@ -104,7 +103,13 @@ test('who is signed in and the credits are asked of one Grok, in order, and a CL
   await assert.rejects(grokAsk(['_x.ai/billing'], { binary: null }), /找不到 Grok CLI/);
 });
 
-const records = (home, extra = {}) => resourceRecords(pluginDir('grok'), { env: pluginEnv('grok', { HOME: home, GROK_HOME: '', ...extra }) });
+// The record command as Coda runs it, handed the CLI of `machine` in CODA_TOOLS (`tools`, a JSON text, or null for none).
+function records(home, extra = {}, tools = JSON.stringify({ grok: join(home, '.grok/bin/grok') })) {
+  const env = pluginEnv('grok', { HOME: home, GROK_HOME: '', ...extra });
+  delete env.CODA_TOOLS;
+  if (tools !== null) env.CODA_TOOLS = tools;
+  return resourceRecords(pluginDir('grok'), { env });
+}
 
 test('the type shows nothing without a login file, and the login with one; its sign-in says whether the CLI is there, and that it can be installed', async t => {
   for (const [signedIn, expected] of [[false, []], [true, ['Lea']]]) {
@@ -117,22 +122,16 @@ test('the type shows nothing without a login file, and the login with one; its s
 });
 
 test('a login that cannot be read or a login without its CLI is one row saying so, and the sign-in is still in the record', async t => {
-  // No CLI: the sign-in is the way to get it.
+  // No CLI handed over: the sign-in is the way to get it, though a CLI is in ~/.grok/bin, which is not looked for.
   const gone = await machine(t);
-  await rm(gone.binary);
-  const [none] = await records(gone.home, { PATH: await barePath(join(gone.home, 'bare')) });
-  assert.deepEqual(none.spec.resources, [{ name: 'Grok', values: [], buttons: [], error: '这台机器上没有 Grok CLI，用「···」里的「重新登录」安装' }]);
-  assert.equal(none.spec.signIn.installed, false);
-  // A CLI that is there but older than the agent needs, or that does not start: the same check as the install's (`needed`), the
-  // row says why, and the sign-in installs first.
-  const aged = await machine(t);
-  const [old] = await records(aged.home, { FAKE_GROK_VERSION: 'grok 1.0.51' });
-  assert.deepEqual(old.spec.resources, [{ name: 'Grok', values: [], buttons: [], error: 'Grok CLI 1.0.51 低于所需的 1.0.52，用「···」里的「重新登录」安装' }]);
-  assert.equal(old.spec.signIn.installed, false);
-  await writeFile(aged.binary, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
-  const [stuck] = await records(aged.home);
-  assert.deepEqual(stuck.spec.resources, [{ name: 'Grok', values: [], buttons: [], error: line(`Grok CLI 无法运行（${aged.binary}），用「···」里的「重新登录」安装`) }]);
-  assert.equal(stuck.spec.signIn.installed, false);
+  for (const tools of [null, 'not json', '{"git":"/usr/bin/git"}']) {
+    const [none] = await records(gone.home, {}, tools);
+    assert.deepEqual(none.spec.resources, [{ name: 'Grok', values: [], buttons: [], error: '这台机器上没有 Grok CLI，用「···」里的「重新登录」安装' }], String(tools));
+    assert.equal(none.spec.signIn.installed, false);
+  }
+  // No login file: nothing, whether the CLI is there or not.
+  const fresh = await machine(t, { signedIn: false });
+  assert.deepEqual((await records(fresh.home, {}, null))[0].spec.resources, []);
   // A login file that cannot even be looked at.
   const odd = await machine(t, { signedIn: false });
   await writeFile(join(odd.home, 'file'), '');
@@ -146,12 +145,21 @@ test('a login that cannot be read or a login without its CLI is one row saying s
   assert.equal(out.spec.signIn.installed, true);
 });
 
+test('the record asks the CLI in CODA_TOOLS, not the one in ~/.grok/bin', async t => {
+  const m = await machine(t), chosen = join(m.home, 'chosen-grok');
+  await rename(m.binary, chosen);
+  await writeFile(m.binary, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const [record] = await records(m.home, {}, JSON.stringify({ grok: chosen }));
+  assert.equal(record.spec.resources[0].name, 'Lea');
+  await assert.rejects(records(m.home), { message: 'Grok 已退出' });
+});
+
 test('a CLI that fails to answer after a reading that went well fails the command with the reason, keeping the record Coda has', async t => {
   const m = await machine(t);
   assert.equal((await records(m.home))[0].spec.resources[0].name, 'Lea');
   await assert.rejects(records(m.home, { FAKE_GROK: 'broken' }), { message: '_x.ai/billing: 503 Service Unavailable' });
   // One that ends before it answers.
-  await writeFile(m.binary, '#!/bin/sh\n[ "$1" = --version ] && { echo grok 1.0.52; exit 0; }\nexit 1\n', { mode: 0o755 });
+  await writeFile(m.binary, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
   await assert.rejects(records(m.home), { message: 'Grok 已退出' });
 });
 
