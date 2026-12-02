@@ -1,0 +1,66 @@
+// 空间管家的素材与打包：角色帧齐全且是合法 WebP、体积在预算内、Skill 与署名文件到位并在 npm 白名单里。
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { CHARACTERS, STATES, FRAMES, PERIOD, spriteFrame } from '../../../plugins/space-butler/view/rules.js';
+
+const root = fileURLToPath(new URL('../../../plugins/space-butler/', import.meta.url));
+const read = path => readFileSync(join(root, path), 'utf8');
+const manifest = JSON.parse(read('package.json'));
+const sizeOf = dir => readdirSync(join(root, dir), { withFileTypes: true }).reduce((sum, entry) => {
+  const path = join(dir, entry.name);
+  return sum + (entry.isDirectory() ? sizeOf(path) : statSync(join(root, path)).size);
+}, 0);
+
+test('rules.js 覆盖的每个角色、状态与帧都有合法的 WebP 文件', () => {
+  for (const character of CHARACTERS) for (const state of STATES) for (let frame = 0; frame < FRAMES[state]; frame++) {
+    const path = join('view', spriteFrame(character, state, frame * PERIOD)), bytes = readFileSync(join(root, path));
+    assert.ok(bytes.length > 0 && bytes.length < 1024 * 1024, `${path} 非空且远小于单文件上限`);
+    assert.equal(bytes.subarray(0, 4).toString('latin1'), 'RIFF', `${path} 的 RIFF 头`);
+    assert.equal(bytes.subarray(8, 12).toString('latin1'), 'WEBP', `${path} 的 WEBP 头`);
+  }
+});
+
+test('同一状态的各帧路径互不相同，且没有多余的帧图', () => {
+  const expected = new Set();
+  for (const character of CHARACTERS) for (const state of STATES) {
+    const paths = Array.from({ length: FRAMES[state] }, (_, frame) => spriteFrame(character, state, frame * PERIOD));
+    assert.equal(new Set(paths).size, FRAMES[state]);
+    paths.forEach(path => expected.add(`view/${path}`));
+  }
+  const found = readdirSync(join(root, 'view/sprites'), { recursive: true, withFileTypes: true }).filter(entry => entry.isFile())
+    .map(entry => `view/sprites/${join(entry.parentPath.slice(join(root, 'view/sprites').length + 1), entry.name)}`);
+  assert.deepEqual(found.sort(), [...expected].sort());
+});
+
+test('插件内素材总大小在 2 MiB 以内', () => {
+  assert.ok(sizeOf('view/sprites') < 2 * 1024 * 1024);
+});
+
+test('管家 Skill 有合法的 frontmatter，并写明现场硬查、控制面审批与独立根会话移交', () => {
+  const text = read('skills/space-butler/SKILL.md'), match = /^---\n([\s\S]*?)\n---\n/.exec(text);
+  assert.ok(match, '有 frontmatter');
+  assert.match(match[1], /^name: space-butler$/m);
+  assert.match(match[1], /^description: .+/m);
+  for (const needle of ['control_console_machines', 'control_console_protocols', 'control_console_list', 'control_console_get', 'control_console_query', '不信记忆']) assert.ok(text.includes(needle), needle);
+  for (const needle of ['control_console_invoke', 'pending', '用户本人']) assert.ok(text.includes(needle), needle);
+  assert.equal(text.split('mode: "propose"').length - 1, 2, '普通写操作与 create-thread 两处都明确传 mode: "propose"');
+  assert.ok(!text.includes('可复用'), '不复用限时授权直接执行');
+  for (const needle of ['coda/project@1', 'create-thread', '[result.title](result.reference)', '独立根会话']) assert.ok(text.includes(needle), needle);
+});
+
+test('署名、说明与许可文件都在，含原作者与 CC BY 4.0，且全在 npm 白名单里', () => {
+  for (const file of ['THIRD_PARTY_NOTICES.md', 'README.md', 'LICENSE']) {
+    const text = read(file);
+    assert.ok(text.includes('Ryu JaeHyun'), `${file} 有原作者`);
+    assert.ok(text.includes('CC BY 4.0'), `${file} 有许可名`);
+    assert.ok(manifest.files.includes(file), `${file} 在 files 里`);
+  }
+  for (const character of ['Pina', 'Miyu', 'Codi', 'Lumi']) assert.ok(read('THIRD_PARTY_NOTICES.md').includes(character));
+  assert.ok(read('THIRD_PARTY_NOTICES.md').includes('https://creativecommons.org/licenses/by/4.0/'));
+  assert.ok(read('THIRD_PARTY_NOTICES.md').includes('https://github.com/springtiger07/codex-chibi-girl-pets'));
+  for (const file of ['main.mjs', 'view', 'skills']) assert.ok(manifest.files.includes(file), `${file} 在 files 里`);
+  assert.equal(manifest.version, '0.1.0');
+});
