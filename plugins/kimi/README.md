@@ -12,7 +12,7 @@ Kimi Code Agent：Coda 的入口在运行机的 kimi acp 与 Coda 之间转发�
 
 资源页的「Kimi」显示这台机器上 Kimi CLI 的登录与额度，可从 Coda 安装和登录。
 
-- **CLI**：先找安装器放的 `~/.kimi-code/bin/kimi`，再找 `PATH` 上的 `kimi`（入口跑会话、记录、登录、安装用的是同一个查找）；不能执行的文件（残留的、权限不对的）不算，不会挡住 `PATH` 上能用的。
+- **CLI**：用 Coda 经 `CODA_TOOLS` 交来的 `kimi` 路径（见下面「Kimi CLI」），入口跑会话、记录、登录、安装用的是同一份；记录和登录不自己找，没有交来时记录写「这台机器上找不到 Kimi CLI」，登录报「找不到 Kimi CLI」。
 - **来源**：有 `$KIMI_CODE_HOME/credentials/kimi-code.json`（默认 `~/.kimi-code`）才算登录了；没有就输出为空，「Kimi」出现在「添加资源」里。
   账号与额度都问 CLI 自己的本地服务：临时启动 `kimi web --no-open --host 127.0.0.1 --port 0`（临时工作目录，只听回环地址，不开浏览器），
   从启动输出取本次的地址和令牌，账号问 `GET /api/v1/oauth/userinfo`（只取昵称 `nickname` 与会员等级 `userLevelName`，不取手机号、邮箱），
@@ -25,5 +25,14 @@ Kimi Code Agent：Coda 的入口在运行机的 kimi acp 与 Coda 之间转发�
 - **身份**：`kimi:<用户 ID>`。登录文件变了而这次没问到是谁时，沿用上次的昵称与等级，但不带身份。
 - **登录**：操作 `sign-in`（`scripts/sign-in.mjs`）运行 `kimi login`（设备码），把它打印的链接与设备码用 `coda progress` 报给 Coda（只认完整的行，两路输出各自成行；报完才算登录结束，报失败登录就失败），20 秒内没有链接就失败，原因是那时 CLI 说的最后一行；这套流程在 `scripts/device-login.mjs`。它不看 `BROWSER`，在 macOS 上直接调 `open`、Linux 上调 `xdg-open`：
   命令把只含空操作 `open`、`xdg-open` 的目录（插件状态目录里的 `no-browser/`）放在 `PATH` 最前，运行机上不弹出没人看的浏览器页面。
-- **安装**：操作 `install` 就是 `scripts/setup.mjs`（结果 `{}`，说明写在标准错误）：`scripts/install.sh` 运行官方安装脚本 `curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash`，装进 `~/.kimi-code/bin`（CLI 约 180 MB）。
-  运行时设 `KIMI_NO_MODIFY_PATH=1`、`PATH` 里去掉 `~/.kimi-code/bin`，脚本因此不改 shell 配置，也不改名 `PATH` 上旧版 Python 的 `kimi`。
+- **安装**：操作 `install` 与清单里工具的安装命令是同一个脚本 `scripts/install.mjs`（结果 `{}`，说明写在标准错误）：`scripts/install.sh` 运行官方安装脚本 `curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash`，固定装 `KIMI_VERSION=2.1.1`（会话文件按它的布局读），装进 `~/.kimi-code/bin`（CLI 约 180 MB）。
+  运行时设 `KIMI_NO_MODIFY_PATH=1`、`PATH` 里去掉 `~/.kimi-code/bin`，脚本因此不改 shell 配置，也不改名 `PATH` 上旧版 Python 的 `kimi`。安装器失败时退出码非零，标准错误一行说明（退出码、结束它的信号，或安装器起不来的原因）。
+  脚本不查装没装好、版本够不够，那是 Coda 的事（见下面「Kimi CLI」）。
+
+## Kimi CLI
+
+插件在清单里声明依赖的外部程序 `kimi`（`contributes.tools`，需要 Coda API Level 38）：Coda 在每台机器上按 `~/.kimi-code/bin/kimi`、再按 PATH 上的 `kimi` 的顺序找一次，用 `--version` 查版本，低于 `minimum`（2.1.1）算太旧。找到且版本够才启动 Agent（`agentTools`），缺了、太旧或跑不起来时拦住 Agent 并说明原因。入口、记录、登录都不自己找 CLI，只用 Coda 经 `CODA_TOOLS` 交来的那一份路径；入口没有收到就报错退出，不启动任何 CLI。
+
+装没装好、版本够不够，都由 Coda 判断。安装、更新插件和在插件页点「修复」时，Coda 在工具不是可用状态时运行 `scripts/install.mjs`，跑完重新找、重新查版本，仍不可用就让这次准备失败。
+
+最低版本只写在清单的 `minimum`。插件里的 `SUPPORTED`（`agent/observe.mjs`，2.1.1）是另一件事：会话文件的布局只核对过这个版本，所以只有握手报的版本恰是它时才读文件、声明 `waits`；别的版本（新的也一样）照常转发，但不读文件、不声明，后台任务、子 Agent、定时看不见，失败的一轮可能显示成成功；这件事每个会话对接受它的 Coda 说一次（`_coda/unrecognized`，名字 `files:version`，与另外三种对不上同一句，只有原因不同：Kimi x：版本不是核对过的，会话文件按核对过的版本读（核对过的是 2.1.1），后台任务、子 Agent、定时看不见，失败的一轮可能显示成成功）。版本对而文件布局对不上时也说一次，名字按哪里对不上分。安装脚本固定装它，测试要求清单的 `minimum` 与它相同。
