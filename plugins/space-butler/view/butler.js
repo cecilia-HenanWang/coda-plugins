@@ -5,8 +5,8 @@ import { frameLoop } from 'coda-view://lib/v1/loop.js';
 import { listenGestures } from 'coda-view://lib/v1/gestures.js';
 import { Bridge } from 'coda-view://lib/v1/bridge.js';
 import { listNodes } from './list.js';
-import { SIZE, CHARACTERS, spriteFrame, spriteState, createButler, settle, fit, carry, tuck, untuck, windowFor, panelWidth, prepareFlow, hitSurfaces,
-  tapAction, draftTarget, isSubmit, canRestore, isRestore, badgeOf, geometryQueue } from './rules.js';
+import { CHARACTERS, spriteFrame, spriteState, createButler, settle, fit, carry, tuck, untuck, panelWidth, prepareFlow, pickVisible, rereadsScreens,
+  tapAction, draftTarget, isSubmit, canRestore, isRestore, badgeOf, geometryQueue, present } from './rules.js';
 
 const coda = window.coda, phone = coda.platform === 'ios';
 const $ = id => document.getElementById(id);
@@ -25,15 +25,14 @@ const srcOf = (character, path) => {
 };
 
 let world = { agent: null, character: 'pina', project: null, pendingCount: null, threads: [], working: false };
-let screens = [], butler = null, tick = 0, waveUntil = 0, placedRect = null;
+let screens = [], butler = null, tick = 0, waveUntil = 0;
 const ui = { panel: null, text: '', busy: false, error: null, force: false, reused: false, settingsOpen: false };
 let natural = 0, measure = true, listKey = '', lastSubmitted = '';
 
-const desk = () => (screens.find(s => butler && butler.x >= s.visible.x && butler.x < s.visible.x + s.visible.width) ?? screens.find(s => s.main) ?? screens[0])?.visible
-  ?? { x: 0, y: 0, width: 1440, height: 900 };
+const desk = () => pickVisible(screens, butler);
 async function readScreens() {
   try { screens = await coda.screens(); } catch { return; }
-  if (butler) fit(butler, desk());                  // 可见区变了（横竖屏、换屏）：脚底与半藏的位置夹回新的范围
+  if (butler) fit(butler, desk());                  // 可见区变了（横竖屏、换屏、唤醒）：脚底与半藏的位置夹回当前屏的可见区
 }
 
 // MARK: 头顶那块
@@ -74,10 +73,7 @@ const close = () => { if (ui.panel) { ui.panel = null; renderPanel(); } };
 
 // MARK: 画与提交
 
-const queue = geometryQueue(async ({ rect, surfaces }) => {
-  await coda.place(rect);
-  await coda.layout({ surfaces });
-});
+const queue = geometryQueue({ place: rect => coda.place(rect), layout: layout => coda.layout(layout), view: () => ({ width: innerWidth, height: innerHeight }) });
 
 function draw() {
   const d = desk(), panel = ui.panel && !butler.tucked ? ui.panel : null;
@@ -87,30 +83,28 @@ function draw() {
     if (ui.panel === 'input') fitText();
     natural = $('panel').offsetHeight; measure = false;
   }
-  const g = windowFor(butler, d, panel ? natural : 0);
-  placedRect = g.rect;
+  const { at } = present(queue, butler, d, panel ? natural : 0);
   const character = world.character, state = spriteState({ waving: tick < waveUntil, waiting: world.threads.some(t => t.needsAction), working: world.working });
   const src = srcOf(character, spriteFrame(character, state, tick));
   if ($('sprite').getAttribute('src') !== src) $('sprite').setAttribute('src', src);
   const me = $('butler');
-  me.style.left = `${g.sprite}px`; me.style.top = `${g.foot.y - SIZE}px`; me.dataset.tucked = butler.tucked ?? '';
+  me.style.left = `${at.sprite.x}px`; me.style.top = `${at.sprite.y}px`; me.dataset.tucked = at.tucked ?? '';
   const badge = badgeOf(world.pendingCount);
   $('badge').hidden = !badge.show; $('badge').textContent = badge.text; $('badge').classList.toggle('unknown', badge.unknown);
-  if (g.bubble) {
-    const style = $('panel').style;
-    style.left = `${g.bubble.x}px`; style.top = `${g.bubble.y}px`; style.width = `${g.bubble.width}px`; style.height = `${g.bubble.height}px`;
-    if (ui.panel === 'input') $('text').style.maxHeight = `${Math.max(30, g.bubble.height - 16)}px`;
-    const at = g.flipped ? g.bubble.y : g.bubble.y + g.bubble.height;
-    $('caret').style.left = `${g.caret - 5}px`; $('caret').style.top = `${at - 5}px`;
+  const style = $('panel').style;                                          // 头顶那块与尖角只按呈现的那份画（at），与命中区域同源
+  style.visibility = $('caret').style.visibility = at.bubble ? '' : 'hidden';     // 视口还放不下就先藏起来，生效后再出现
+  if (at.bubble) {
+    style.left = `${at.bubble.x}px`; style.top = `${at.bubble.y}px`; style.width = `${at.bubble.width}px`; style.height = `${at.bubble.height}px`;
+    if (ui.panel === 'input') $('text').style.maxHeight = `${Math.max(30, at.bubble.height - 16)}px`;
+    $('caret').style.left = `${at.caret.x - 5}px`; $('caret').style.top = `${at.caret.y - 5}px`;
   }
-  queue({ rect: g.rect, surfaces: hitSurfaces({ ...g, tucked: butler.tucked }) });
 }
 
 // MARK: 用户的手
 
 // 指针在屏幕上的位置：WebKit 自己的屏幕坐标，或者窗口的位置加页面里的点。
 const screenPoint = p => {
-  const at = placedRect ?? { x: 0, y: 0 }, own = { x: at.x + p.x, y: at.y + p.y };
+  const at = queue.actual ?? { x: 0, y: 0 }, own = { x: at.x + p.x, y: at.y + p.y };
   return Math.abs(p.screenX - own.x) + Math.abs(p.screenY - own.y) < 80 ? { x: p.screenX, y: p.screenY } : own;
 };
 const wave = () => { waveUntil = tick + WAVE; };
@@ -210,7 +204,11 @@ bridge.on('state', message => {
 bridge.on('prepared', message => preparing.reply(message));
 bridge.on('close', () => coda.close());
 await readScreens();
+// 宿主还没有屏幕变化的事件：这里先靠 3 秒轮询加 focus、pageshow、visibilitychange 兜底，有了事件再接进来。
 setInterval(readScreens, 3000);
+for (const name of ['focus', 'pageshow', 'visibilitychange']) {
+  addEventListener(name, () => { if (rereadsScreens(name, document.visibilityState)) readScreens(); });
+}
 butler = createButler(desk(), { phone });
 bridge.send({ type: 'hello' });
 frameLoop(() => { tick += 1; draw(); });

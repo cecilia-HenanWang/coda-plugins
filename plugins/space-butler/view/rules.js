@@ -1,4 +1,4 @@
-// 空间管家浮窗的纯规则：脚底锚点的几何、拖到边缘的半藏、命中区域、轻点与草稿参数、待签数的显示、角色帧路径、串行的几何提交。
+// 空间管家浮窗的纯规则：脚底锚点的几何、选屏、拖到边缘的半藏、命中区域、轻点与草稿参数、待签数的显示、角色帧路径、串行的几何提交与页面摆位。
 // 零 DOM、零真实时钟：view/butler.js 画它、把用户的操作交给它。屏幕坐标 y 向下；`visible` 是当前屏幕的可见区 `{ x, y, width, height }`。
 
 export const SIZE = 128, PAD = 8, REVEAL = 32, TUCK_AT = 40, SAFE = 48;
@@ -75,6 +75,28 @@ export function untuck(butler, visible) {
   butler.tucked = null;
   return butler;
 }
+
+// MARK: 选屏
+
+export const FALLBACK_VISIBLE = { x: 0, y: 0, width: 1440, height: 900 };
+const inside = (v, x, y) => x >= v.x && x < v.x + v.width && y >= v.y && y < v.y + v.height;
+const overlap = (a, b) => Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x)) * Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
+const distance = (v, x, y) => Math.hypot(Math.max(v.x - x, 0, x - v.x - v.width), Math.max(v.y - y, 0, y - v.y - v.height));
+
+/**
+ * 角色所在的屏（二维）：角色框中心落在哪块屏的可见区就选哪块；不在任何屏上则选重叠面积最大的；一块也不重叠就选离得最近的。
+ * 还没有角色（刚启动）时选主屏；没有屏幕列表用 FALLBACK_VISIBLE。返回那块屏的可见区。
+ */
+export function pickVisible(screens, butler) {
+  if (!screens.length) return FALLBACK_VISIBLE;
+  if (!butler) return (screens.find(s => s.main) ?? screens[0]).visible;
+  const all = screens.map(s => s.visible), cx = butler.x, cy = butler.foot - SIZE / 2, box = { x: butler.x - SIZE / 2, y: butler.foot - SIZE, width: SIZE, height: SIZE };
+  const best = (list, score) => list.reduce((a, b) => (score(b) > score(a) ? b : a));
+  return all.find(v => inside(v, cx, cy)) ?? (all.some(v => overlap(v, box) > 0) ? best(all, v => overlap(v, box)) : best(all, v => -distance(v, cx, cy)));
+}
+
+/** 哪些时刻要立刻重读屏幕列表（轮询之外）：窗口重新获得焦点、页面从后台或睡眠里恢复（pageshow、visibilitychange 回到可见）。 */
+export const rereadsScreens = (event, visibilityState = 'visible') => event === 'focus' || event === 'pageshow' || (event === 'visibilitychange' && visibilityState === 'visible');
 
 // MARK: 窗口几何
 
@@ -217,23 +239,81 @@ export function menuModel(state) {
   return { threads: (state?.threads ?? []).slice(0, 5), control: badge.show ? badge.text : '', hints, settingsHint: SETTINGS_HINT };
 }
 
-// MARK: 几何提交的串行
+// MARK: 几何提交与页面摆位
+
+// 框在 room 里的位置：放得下就整个落在里面，放不下就至少让框盖住整个视口。
+const lie = (at, length, room) => room >= length ? clamp(at, 0, room - length) : clamp(at, room - length, 0);
 
 /**
- * 一次只有一个提交在飞；在飞的期间来的新几何只留最新一个，上一个完成后再提交，旧的不会盖过新的；与已提交的相同就不重复提交。
- * `commit(geometry)` 是异步的（依次 `coda.place`、`coda.layout`）；失败的不算已提交，下次同样的几何会再试。
+ * 几何 `g`（windowFor 的结果，带 `tucked`：目标是不是半藏）此刻在页面里（相对窗口左上角）该怎么呈现，必须在 `sizes` 里的每个视口尺寸里都不出界。
+ * `sizes` 是窗口此刻可能有的尺寸：当前实际视口、可能已经生效的在飞提交、最终要的窗口。
+ * 目标状态与呈现状态分开：目标要展开，但共同的视口还放不下整只小人时，仍按半藏呈现（`side` 是上一次半藏的那一边），视口放得下才切到展开。
+ * 头顶那块（连尖角）放不下就先藏起来。返回 `{ sprite: {x, y}, bubble, caret, tucked, size }`：`bubble` 是 g.bubble 或 null（藏着），
+ * `caret` 是尖角在页面里的位置（随头顶那块，已含翻转），`tucked` 是呈现的半藏边，`size` 是呈现所用的视口尺寸（命中区域也按它算）。
+ * 页面画头顶那块和尖角只看这份，不看目标几何：恢复旧摆位时画出来的与命中区域是同一份。
  */
-export function geometryQueue(commit) {
-  let busy = false, next = null, done = null, idle = Promise.resolve();
+export function landing(g, sizes, side = 'right') {
+  const width = Math.min(...sizes.map(s => s.width)), height = Math.min(...sizes.map(s => s.height));
+  const tucked = g.tucked || (width >= SIZE && height >= SIZE ? null : side), b = g.bubble, y = lie(g.foot.y - SIZE, SIZE, height);
+  const sprite = { x: tucked ? (tucked === 'left' ? width - SIZE : 0) : lie(g.sprite, SIZE, width), y };
+  const bubble = b && b.x >= 0 && b.y >= 0 && b.x + b.width <= width && b.y + b.height <= height ? b : null;
+  return { sprite, tucked, size: { width, height }, bubble, caret: bubble && { x: g.caret, y: g.flipped ? b.y : b.y + b.height } };
+}
+
+/** 呈现 `at`（landing 的结果）对应的命中区域：与页面里摆的小人和头顶那块同一份，且不出视口。 */
+export const hitOf = at => hitSurfaces({ rect: at.size, foot: { x: at.sprite.x + SIZE / 2, y: at.sprite.y + SIZE }, bubble: at.bubble, tucked: at.tucked });
+
+/**
+ * 几何提交：一次只有一个提交在飞（`place(rect)`，再 `layout({ surfaces })`）；在飞的期间来的新几何只留最新一个，旧的不会盖过新的。
+ * `place` 要回传宿主实际放好的矩形（可能被夹过，尺寸也可能不同）；回传为空或失败就是这一步没成功，宿主保留着旧窗口：
+ * 目标仍待提交；失败后的下一次 `show`（下一帧）把页面恢复成与旧窗口、旧命中区域配套的那份（上一次确认的几何；重载后还没确认过就按当前视口放得下的样子）而不重试，再下一次 `show` 才重试
+ * （重试在飞时页面照缩窗的规矩先摆到新旧视口都容得下的位置，不能一直停在那里）。
+ * 窗口提交成功后，命中区域按实际视口里摆好的那份呈现（hitOf）提交，呈现变了（视口生效、恢复旧摆位）就再提交一次，失败的下次再试。
+ * `view()` 是页面此刻的视口尺寸（innerWidth、innerHeight）。
+ * `show(g)` 登记最新几何并返回页面此刻该怎么摆（landing）：缩窗时最终位置本来就在新旧视口里，先摆好再提交；
+ * 扩窗时先提交，页面里的东西留在当前实际视口内，视口生效后（回传的矩形与视口尺寸都到位）才挪到最终位置。
+ */
+export function geometryQueue({ place, layout, view }) {
+  let actual = null, maybe = null, latest = null, confirmed = null, placed = null, laid = null, side = 'right';
+  let wanted = false, busy = false, failed = false, restoring = false, idle = Promise.resolve();
+  const now = () => {
+    const seen = view();
+    return actual ? { width: Math.min(actual.width, seen.width), height: Math.min(actual.height, seen.height) } : seen;
+  };
+  const current = () => restoring ? landing(confirmed ?? { ...latest, tucked: null }, [now()], side) : landing(latest, [now(), ...(maybe ? [maybe] : []), latest.rect], side);
   const drain = async () => {
     busy = true;
-    while (next) {
-      const geometry = next, key = JSON.stringify(geometry);
-      next = null;
-      if (key === done) continue;
-      try { await commit(geometry); done = key; } catch { done = null; }
+    while (wanted) {
+      wanted = false;
+      const g = latest, key = JSON.stringify(g.rect);
+      try {
+        if (key !== placed && !restoring) {
+          maybe = g.rect;
+          const got = await place(maybe);
+          if (!got || !['x', 'y', 'width', 'height'].every(k => Number.isFinite(got[k]))) throw new Error('place 没有回传实际窗口');
+          actual = got; maybe = null; placed = key; confirmed = g;
+        }
+        const surfaces = hitOf(current()), at = JSON.stringify(surfaces);
+        if (at !== laid) { await layout({ surfaces }); laid = at; }
+      } catch { maybe = null; failed = JSON.stringify(latest.rect) === key; if (failed) wanted = false; }
     }
     busy = false;
   };
-  return geometry => { next = geometry; if (!busy) idle = drain(); return idle; };
+  return {
+    get actual() { return actual; },
+    get idle() { return idle; },
+    show(g) {
+      latest = g; wanted = true;
+      restoring = failed; failed = false;
+      if (g.tucked) side = g.tucked;
+      if (!busy) idle = drain();
+      return current();
+    },
+  };
+}
+
+/** 一帧的摆位：角色与头顶那块的窗口几何 `g`，与页面里现在该摆的位置 `at`（同时把几何交给提交队列）。 */
+export function present(queue, butler, visible, panelHeight) {
+  const g = windowFor(butler, visible, panelHeight);
+  return { g, at: queue.show({ ...g, tucked: butler.tucked }) };
 }
