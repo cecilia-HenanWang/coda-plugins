@@ -34,9 +34,9 @@ flowchart LR
 
 1. **只在一台常驻机器**的插件设置里打开「托管飞书登录」（`feishu.host`）。在「飞书账号」（`feishu.accounts`）表格里每个账号一行：行名是账号别名，填 App ID、App Secret（密文，不会回显）、站点（飞书国内版 / Lark 国际版）和可选的权限 `scopes`（空格或逗号分隔；留空申请上面的内置推荐权限，填了就只申请所填的，只填 `auth:user.id:read` 即最小登录；总会补上 `auth:user.id:read` 与 `offline_access`）。
 2. 在 Mac 或 iPhone 的「资源」页点对应账号，一键走 Device Flow 登录（扫码或打开链接授权）；可重新登录，也可「退出登录」清除托管机上的凭据。登录与退出只在托管机上做。
-3. 在各台机器的插件设置页「按 Tag 覆盖」，或某个目录的设置页，填 `feishu.account`（默认账号别名）。目录有多个 Tag 时按顺序、靠右的优先，所以 `公司A`、`个人` 两个 Tag 可以路由到不同的飞书账号。没填、且空间里只有一个已登录账号时，自动用它；有多个而没指定会报错并提示。目录或 Tag 把 `feishu.account` 显式覆盖成空，也按这条规则在空间里选，不会退回机器自己的默认账号。
+3. 在各台机器的插件设置页「按 Tag 覆盖」，或某个目录的设置页，在 `feishu.account`（默认账号）里直接点选空间里的飞书账号（按记录地址 `coda://feishu-1account-21/<UUID>` 精确路由，别的机器上有同名别名也不冲突）；旧配置里残留的别名仍可用。目录有多个 Tag 时按顺序、靠右的优先，所以 `公司A`、`个人` 两个 Tag 可以路由到不同的飞书账号。没填、且空间里只有一个已登录账号时，自动用它；有多个而没指定会报错并提示。目录或 Tag 把 `feishu.account` 显式覆盖成空，也按这条规则在空间里选，不会退回机器自己的默认账号。
 
-同一别名同时被两台在线机器托管，会报冲突：只在其中一台打开 `feishu.host`。
+同一别名同时被两台在线机器托管，按别名路由会报冲突（按记录地址点选不受影响）：只在其中一台打开 `feishu.host`。
 
 ## 命令与依赖
 
@@ -45,7 +45,7 @@ flowchart LR
   - 解析到目标账号时，向 `stdout` 写状态：JSON 是 `{ account, host, local, site, state, userName, online, … }`，文字模式是同样的内容。`online: true`（能领到令牌）时多一个 `expiresAt`（令牌到期的毫秒时间戳），退出码 0；`online: false`（如已退出登录、需重新登录）时没有 `expiresAt`，改为多一个 `error: { code, message }`，退出码 1，`stdout` 仍有这个 JSON。
   - 路由失败（本机飞书插件没有运行、托管机离线、多台在线机器冲突、有多个账号而没配 `feishu.account`、别名不存在）时，`stdout` 为空，向 `stderr` 写一行 `feishu-cli：…` 中文说明，退出码非零。
   - `feishu-cli auth check` 不能用：它只读 feishu-cli 本地的 `token.json`，在隔离 HOME 下恒报未登录；用 `auth status` 查托管登录，权限够不够看业务命令的返回。
-- 临时换账号：`CODA_FEISHU_ACCOUNT=<别名> feishu-cli …`，优先于设置。
+- 临时换账号：`CODA_FEISHU_ACCOUNT=<别名或记录地址> feishu-cli …`，优先于设置。
 - 被拦截的命令：`auth login` / `refresh` / `logout` / `token`、`profile`、`config`、`update`，以及 `--profile`、`--config`、`--user-access-token`、`--bot-app-id`、`--bot-app-secret`。`--help`、`--version`、`skills`、`schema`、`completion` 不领令牌直接运行。
 - 内置的 Agent Skill `feishu`（`skills/feishu`）告诉 Agent 这些用法，并指向 `feishu-cli skills list` / `skills read <技能名>` 里的命令手册。
 

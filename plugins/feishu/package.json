@@ -3,7 +3,7 @@
   "id": "feishu",
   "displayName": "飞书",
   "description": "以飞书 / Lark 用户身份登录自建应用，空间里一台常驻机器托管登录凭据并自动续期",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "type": "module",
   "main": "main.mjs",
   "activationEvents": [
@@ -16,7 +16,7 @@
   },
   "engines": {
     "node": ">=24",
-    "coda": 28
+    "coda": 40
   },
   "categories": [
     "Skills 与工具"
@@ -79,10 +79,14 @@
         },
         "feishu.account": {
           "type": "string",
+          "format": "coda-record",
+          "recordKinds": [
+            "feishu/account@1"
+          ],
           "title": "默认账号",
           "order": 3,
           "default": "",
-          "description": "这台机器（或 Tag、目录覆盖处）默认用哪个账号别名。留空且空间里只有一个已登录账号时自动用它。"
+          "description": "这台机器（或 Tag、目录覆盖处）默认用哪个飞书账号：在设置中直接点选空间里的飞书账号。留空时，空间里只有一个可用账号就自动用它；也可用 CODA_FEISHU_ACCOUNT 临时指定账号别名或记录地址。"
         }
       }
     },

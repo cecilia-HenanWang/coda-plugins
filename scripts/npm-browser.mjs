@@ -25,6 +25,9 @@ const HUMAN_CHECKBOX = /请验证您是真人|Verify you are human/i;
 const BIDI = /[⁦-⁩‪-‮‎‏؜]/g;
 const SIGN_IN_TARGETS = [/登录[“"']([^”"']*)[”"']/gu, /Sign in to (?:[“"']([^”"']*)[”"']|([^\s“”"']+))/giu];
 const TOKEN = /[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*/gu;
+// 凭据名常是邮箱（如 user@example.com）：查冲突域名前先去掉，不把邮箱的域名当成别的站点。
+// 只认前后都以起止、空白或引号（后边界另含常见标点）隔开的严格邮箱，scheme://user@host/path 里的主机照旧参与冲突检查。
+const EMAIL = /(?<![^\s“”"'])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?![^\s“”"'?？!！,，。])/g;
 
 // 只放行 https://www.npmjs.com/...；返回规范化后的地址，否则抛出。
 export function validateNpmAuthUrl(rawUrl) {
@@ -56,12 +59,12 @@ function signInTargets(text) {
 
 const joinTexts = texts => texts.join(' ').replace(BIDI, '');
 
-// 登录目标站点必须恰好是 npmjs.com，且文本里不能出现其他带点的域名。
+// 登录目标站点必须恰好是 npmjs.com，且去掉邮箱凭据后文本里不能出现其他带点的域名。与 safari-ax.swift 的同名函数一致。
 function mentionsOnlyNpmjs(texts) {
   const text = joinTexts(texts);
   const targets = signInTargets(text);
-  const dotted = text.match(TOKEN)?.map(t => t.toLowerCase()).filter(t => t.includes('.')) ?? [];
-  return targets.length > 0 && targets.every(t => t === 'npmjs.com') && dotted.length > 0 && dotted.every(t => t === 'npmjs.com');
+  const dotted = text.replace(EMAIL, ' ').match(TOKEN)?.map(t => t.toLowerCase()).filter(t => t.includes('.')) ?? [];
+  return targets.length > 0 && targets.every(t => t === 'npmjs.com') && dotted.every(t => t === 'npmjs.com');
 }
 
 const named = (button, name) => button?.title?.trim() === name || button?.description?.trim() === name;
@@ -73,6 +76,13 @@ function classifySheet(snapshot) {
   if (list(snapshot.helperPids).length === 0) return ['unknown', '存在附属 Sheet，但 AuthenticationServices.Helper 没有运行'];
   if (sheet.sheets !== 1) return ['unknown', '焦点窗口的附属 Sheet 不止一个'];
   if (sheet.attachedToWindow !== true) return ['unknown', 'Sheet 的父链没有连回已核实的 Safari 窗口'];
+  if (sheet.choiceControls > 0) {
+    if (sheet.trustedChoiceControls !== sheet.choiceControls || list(sheet.secureFields).length > 0
+        || !mentionsOnlyNpmjs(list(sheet.texts))) {
+      return ['unknown', '无法确认多凭据选择控件属于 npmjs.com 的 Safari 通行密钥弹窗'];
+    }
+    return ['passkey-choice', 'npmjs.com 的通行密钥弹窗有多个凭据可选，需要本人选择'];
+  }
   const enabled = list(sheet.secureFields).filter(field => field?.enabled);
   if (enabled.length > 1) return ['unknown', 'Sheet 里有多个启用的密码框'];
   if (enabled.length === 1) {
@@ -81,21 +91,39 @@ function classifySheet(snapshot) {
     if (field.linkedToSafariWindow !== true) return ['unknown', 'Sheet 里的密码框的父链没有连回 Safari 窗口'];
     // 真机密码框页通常只显示账号、不重复域名：没有站点文案照常放行，文案明确写了别的站点才拒绝。
     const other = signInTargets(joinTexts(list(sheet.texts))).find(target => target !== 'npmjs.com');
-    if (other) return ['unknown', `Sheet 文案明确是登录 ${other}，不是 npmjs.com`];
+    if (other) return ['unknown', 'Sheet 文案明确指向非 npmjs.com 站点'];
     return ['passkey-password-ready', 'Passkey 弹窗已出现归属系统 Helper 的唯一密码框，等待本人输入'];
   }
   if (list(sheet.secureFields).length > 0) return ['unknown', 'Sheet 里的密码框未启用'];
-  if (sheet.choiceControls > 0) return ['unknown', 'Sheet 含多凭据选择控件'];
   if (!mentionsOnlyNpmjs(list(sheet.texts))) return ['unknown', 'Sheet 文本没有精确指向独立域名 npmjs.com'];
   const buttons = list(sheet.buttons).filter(title => CONTINUE.includes(title?.trim()));
   if (buttons.length !== 1) return ['unknown', `Sheet 内「继续/Continue」按钮有 ${buttons.length} 个，需要恰好 1 个`];
   return ['passkey-confirm', 'Passkey 确认弹窗指向 npmjs.com，且有唯一的继续按钮'];
 }
 
-// expectedId 是本次 CLI 授权的标识；网页属于别的授权（另一个 npm 窗口或标签页）时一律 unknown。
+// 脱敏的现场摘要：外站路径整体打码；www.npmjs.com 只留前两段，只照写短的纯小写字母路由名（cli 与动态资源 package、org、settings、~
+// 之后的段一律打码），不含查询参数、授权标识与任何文本内容。
+const DYNAMIC = new Set(['cli', 'package', 'org', 'settings', '~']);
+function scene(snapshot) {
+  let host = null, path = null;
+  try {
+    const url = new URL(snapshot.url);
+    host = url.hostname || null;
+    const parts = url.pathname.split('/').filter(Boolean).slice(0, 2);
+    path = host !== 'www.npmjs.com' ? '<redacted>'
+      : `/${parts.map((part, i) => !DYNAMIC.has(parts[i - 1]) && /^[a-z][a-z-]{0,23}$/.test(part) ? part : '<redacted>').join('/')}`;
+  } catch { /* 没有可解析的地址 */ }
+  const sheet = snapshot.sheet;
+  const secure = list(sheet?.secureFields).length + list(snapshot.web?.textFields).filter(isSecure).length;
+  return `front=${snapshot.frontBundle ?? null}, host=${host}, path=${path}, sheet=${sheet ? `有×${sheet.sheets}` : '无'}, `
+    + `helper=${list(snapshot.helperPids).length ? '是' : '否'}, secure=${secure}`;
+}
+
+// expectedId 是本次 CLI 授权的标识；网页属于别的授权（另一个 npm 窗口或标签页）时一律 unknown，原因后附脱敏现场。
 export function classifySnapshot(snapshot, expectedId) {
   const [state, reason] = classify(snapshot, expectedId);
-  return { state, reason };
+  const known = state !== 'unknown' || !snapshot || typeof snapshot !== 'object';
+  return { state, reason: known ? reason : `${reason}（现场：${scene(snapshot)}）` };
 }
 
 function classify(snapshot, expectedId) {
@@ -118,7 +146,7 @@ function classify(snapshot, expectedId) {
   if (snapshot.sheet) return classifySheet(snapshot);
 
   const path = url.pathname;
-  if (/^\/login\/webauthn(\/|$)/.test(path) || /^\/auth\/cli\//.test(path)) {
+  if (/^\/login\/webauthn(\/|$)/.test(path) || /^\/escalate\/webauthn(\/|$)/.test(path) || /^\/auth\/cli\//.test(path)) {
     const matches = buttons.filter(button => named(button, 'Use security key'));
     return matches.length === 1
       ? ['npm-security-key', '安全密钥页面有唯一的 Use security key 按钮']
