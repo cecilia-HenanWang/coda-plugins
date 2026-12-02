@@ -2,8 +2,9 @@
 // 假写操作照 npm otplease 的规矩：stdin 与 stdout 不都是 TTY 就不给授权链接，直接以 EOTP 失败。
 // 场景（登录都等 .release 放行）：ok；slow（注销等 .logout）；logout-fail（注销失败）；slow-write（写操作不要授权，等 .write 才结束）。
 // slow-trust（bootstrap）：占位发布要授权，等 .placeholder 放行后按 CODA_NPM_AUTH_SETTLE_MARKER 打印标记行，再等 .write 才结束（模拟很慢的 trust 请求）。
-// 另有 hang（登录挂住）、notice（登录只打印夹在 npm notice 里的 Login at:，不是授权提示行）与 evil / noid（登录给出不可信的授权链接）。
-import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+// 另有 hang（登录挂住）、pending（登录挂住且还没写 token）、notice（登录只打印夹在 npm notice 里的 Login at:，不是授权提示行）与 evil / noid（登录给出不可信的授权链接）。
+// 写操作一启动就写 <FAKE_LOG>.publishing，测试据此确认已过了 whoami。注销照真 npm 的规矩：npmrc 里没有 token 就以 ENEEDAUTH 失败。
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 
 const [cmd, ...args] = process.argv.slice(2);
 const log = line => appendFileSync(process.env.FAKE_LOG, `${line}\n`);
@@ -14,6 +15,7 @@ const scenario = process.env.FAKE_SCENARIO;
 
 if (cmd === 'publish') {
   log(`publish ${JSON.stringify(args)} userconfig=${process.env.npm_config_userconfig} browser=${process.env.npm_config_browser} tty=${tty}`);
+  writeFileSync(`${process.env.FAKE_LOG}.publishing`, '');
   if (!tty) {
     console.error('npm error code EOTP\nnpm error This operation requires a one-time password from your authenticator.');
     process.exit(1);
@@ -33,15 +35,19 @@ if (cmd === 'publish') {
 } else if (args[0] === 'login') {
   log(`login ${args.slice(1).join(' ')}`);
   writeFileSync(`${process.env.FAKE_LOG}.pid`, String(process.pid));
-  writeFileSync(userconfig, '//registry.npmjs.org/:_authToken=npm_FAKETOKEN123\n');
+  if (scenario !== 'pending') writeFileSync(userconfig, '//registry.npmjs.org/:_authToken=npm_FAKETOKEN123\n');
   const url = { evil: 'https://www.npmjs.com.evil.test/login', noid: 'https://www.npmjs.com/login' }[scenario] ?? 'https://www.npmjs.com/login?next=/login/cli/login-1';
   if (scenario === 'notice') console.log('npm notice Login at: https://www.npmjs.com/login/cli/notice-noise');
   else console.log(`Login at:\n${url}`);
   if (['ok', 'slow', 'logout-fail', 'slow-write', 'slow-trust'].includes(scenario)) {
     const wait = setInterval(() => { if (existsSync(`${process.env.FAKE_LOG}.release`)) clearInterval(wait); }, 20);
-  } else if (scenario === 'hang' || scenario === 'notice') hang();
+  } else if (['hang', 'pending', 'notice'].includes(scenario)) hang();
 } else if (args[0] === 'whoami') console.log('coda-bot');
-else if (args[0] === 'logout' && scenario === 'logout-fail') {
+else if (args[0] === 'logout' && !readFileSync(userconfig, 'utf8')) {
+  log(`logout ${userconfig}`);
+  console.error('npm error code ENEEDAUTH\nnpm error need auth This command requires you to be logged in.');
+  process.exit(1);
+} else if (args[0] === 'logout' && scenario === 'logout-fail') {
   log(`logout ${userconfig}`);
   console.error('npm error code ECONNRESET\nnpm error network aborted');
   process.exit(1);

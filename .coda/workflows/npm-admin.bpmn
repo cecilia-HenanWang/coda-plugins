@@ -5,7 +5,10 @@
      或系统密码（secret-fill system），安全密钥与 Passkey 继续按钮由脚本自己点，观测与点击都绑定本次 CLI 授权链接的标识。
      CLI 每完成一步授权写 auth-settled.json，分支 2 随即停止观测旧页面。任何一方放弃都写 browser-abort.json，CLI 随即 logout 退出。
      bootstrap 的占位发布一结束，publish-npm.mjs 打印标记行，run-cli 立即写 auth-settled.json，之后慢的 trust 请求不再被当成还在等浏览器。
-     「核对结果」在写入成功但 cleanup.json 未确认 npm logout 时报错：写入已完成，提示勿重复执行、去 npmjs.com 撤销本次 CLI 会话。 -->
+     「核对结果」在写入成功但 cleanup.json 未确认 npm logout 时报错：写入已完成，提示勿重复执行、去 npmjs.com 撤销本次 CLI 会话。
+     npm 凭据按 file=npm-admin-www-npmjs-com 存成本会话内存句柄：首次登录先试填这对固定句柄，不存在或已过期才弹一次 secret-request；
+     本次运行记下实际用的句柄（browser-state.json），之后的登录页由「取代填句柄」给出。复用的凭据提交后登录被拒，改要一次新凭据；
+     要过新凭据仍被拒才放弃。 -->
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="npm-admin-definitions" targetNamespace="https://coda.pub/workflows/coda-plugins">
   <process id="npm-admin" name="npm 首发与废弃" isExecutable="true" coda:mergedOnly="true" coda:concurrency="npm-admin"
@@ -68,6 +71,7 @@
         <coda:output name="reason" />
         <coda:output name="auth_seq" />
         <coda:output name="auth_id" />
+        <coda:output name="credentials" />
       </extensionElements>
       <script>node scripts/npm-admin.mjs poll-step</script>
     </scriptTask>
@@ -77,10 +81,14 @@
     <sequenceFlow id="to-human" sourceRef="action" targetRef="human">
       <conditionExpression xsi:type="tFormalExpression">=poll.action = "verify_human"</conditionExpression>
     </sequenceFlow>
-    <sequenceFlow id="to-cred" sourceRef="action" targetRef="cred">
-      <conditionExpression xsi:type="tFormalExpression">=poll.action = "need_credentials"</conditionExpression>
+    <sequenceFlow id="to-reuse" sourceRef="action" targetRef="reuseUser">
+      <conditionExpression xsi:type="tFormalExpression">=poll.action = "need_credentials" and poll.credentials = "reuse"</conditionExpression>
     </sequenceFlow>
-    <sequenceFlow id="to-fill-login" sourceRef="action" targetRef="fillUser">
+    <!-- 复用的已存凭据提交后被拒：直接要一次新凭据覆盖会话内存 -->
+    <sequenceFlow id="to-cred-fresh" sourceRef="action" targetRef="cred">
+      <conditionExpression xsi:type="tFormalExpression">=poll.action = "need_credentials" and poll.credentials = "request"</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="to-fill-login" sourceRef="action" targetRef="handles">
       <conditionExpression xsi:type="tFormalExpression">=poll.action = "fill_login"</conditionExpression>
     </sequenceFlow>
     <sequenceFlow id="to-system" sourceRef="action" targetRef="fillSystem">
@@ -106,13 +114,69 @@
     </scriptTask>
     <sequenceFlow id="abort-human-ended" sourceRef="abortHuman" targetRef="browserEnded" />
 
-    <!-- npm 凭据：只收内存句柄 -->
+    <!-- 复用本会话已存的 npm 凭据：句柄不存在或已过期才去要；桌面忙等 35 秒重试一次；其他拒绝如实放弃 -->
+    <callActivity id="reuseUser" name="试填已存的用户名" calledElement="secret-fill">
+      <extensionElements>
+        <coda:param name="target" value="web" />
+        <coda:param name="path" value="memory:npm-admin-www-npmjs-com/username" />
+        <coda:param name="field" value="text" />
+      </extensionElements>
+    </callActivity>
+    <sequenceFlow id="to-reuse-done" sourceRef="reuseUser" targetRef="reuseDone" />
+    <exclusiveGateway id="reuseDone" default="reuse-failed" />
+    <sequenceFlow id="reuse-ok" sourceRef="reuseDone" targetRef="reused">
+      <conditionExpression xsi:type="tFormalExpression">=reuseUser.result = "filled"</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="reuse-missing" sourceRef="reuseDone" targetRef="cred">
+      <conditionExpression xsi:type="tFormalExpression">=reuseUser.result = "refused" and (contains(reuseUser.reason, "需要重新向用户要") or contains(reuseUser.reason, "已经用过"))</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="reuse-busy" sourceRef="reuseDone" targetRef="waitReuse">
+      <conditionExpression xsi:type="tFormalExpression">=reuseUser.result = "busy" or (reuseUser.result = "refused" and (contains(reuseUser.reason, "桌面正被") or contains(reuseUser.reason, "屏幕共享")))</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="reuse-failed" sourceRef="reuseDone" targetRef="abortReuse" />
+    <intermediateCatchEvent id="waitReuse" name="桌面忙，等 35 秒">
+      <timerEventDefinition><timeDuration xsi:type="tFormalExpression">PT35S</timeDuration></timerEventDefinition>
+    </intermediateCatchEvent>
+    <sequenceFlow id="to-reuse-retry" sourceRef="waitReuse" targetRef="reuseUserRetry" />
+    <callActivity id="reuseUserRetry" name="重试试填已存的用户名" calledElement="secret-fill">
+      <extensionElements>
+        <coda:param name="target" value="web" />
+        <coda:param name="path" value="memory:npm-admin-www-npmjs-com/username" />
+        <coda:param name="field" value="text" />
+      </extensionElements>
+    </callActivity>
+    <sequenceFlow id="to-reuse-retried" sourceRef="reuseUserRetry" targetRef="reuseRetried" />
+    <exclusiveGateway id="reuseRetried" default="reuse-retry-failed" />
+    <sequenceFlow id="reuse-retry-ok" sourceRef="reuseRetried" targetRef="reused">
+      <conditionExpression xsi:type="tFormalExpression">=reuseUserRetry.result = "filled"</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="reuse-retry-missing" sourceRef="reuseRetried" targetRef="cred">
+      <conditionExpression xsi:type="tFormalExpression">=reuseUserRetry.result = "refused" and (contains(reuseUserRetry.reason, "需要重新向用户要") or contains(reuseUserRetry.reason, "已经用过"))</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="reuse-retry-failed" sourceRef="reuseRetried" targetRef="abortReuseRetry" />
+    <scriptTask id="abortReuse" name="放弃：试填已存的用户名" scriptFormat="bash" coda:timeout="2">
+      <extensionElements><coda:env name="REASON" value="试填本会话已存的 npm 用户名没有完成（{{reuseUser.result}}）：{{reuseUser.reason}}" /></extensionElements>
+      <script>node scripts/npm-admin.mjs abort-browser</script>
+    </scriptTask>
+    <sequenceFlow id="abort-reuse-ended" sourceRef="abortReuse" targetRef="browserEnded" />
+    <scriptTask id="abortReuseRetry" name="放弃：重试试填已存的用户名" scriptFormat="bash" coda:timeout="2">
+      <extensionElements><coda:env name="REASON" value="重试试填本会话已存的 npm 用户名没有完成（{{reuseUserRetry.result}}）：{{reuseUserRetry.reason}}" /></extensionElements>
+      <script>node scripts/npm-admin.mjs abort-browser</script>
+    </scriptTask>
+    <sequenceFlow id="abort-reuse-retry-ended" sourceRef="abortReuseRetry" targetRef="browserEnded" />
+    <scriptTask id="reused" name="复用已存的凭据句柄" scriptFormat="bash" coda:timeout="2">
+      <script>node scripts/npm-admin.mjs reuse-secrets</script>
+    </scriptTask>
+    <sequenceFlow id="reused-to-handles" sourceRef="reused" targetRef="handles" />
+
+    <!-- npm 凭据：只收内存句柄，按固定 file 存，同会话之后的运行可复用 -->
     <callActivity id="cred" name="npm 账号" calledElement="secret-request">
       <extensionElements>
         <coda:param name="name" value="npm 账号" />
         <coda:param name="purpose" value="在 Safari 登录 npmjs.com，为 {{inputs.package}} 执行 {{inputs.mode}}；只在本会话内存中保留，只代填进 www.npmjs.com" />
         <coda:param name="fields" value="[{&quot;id&quot;:&quot;username&quot;,&quot;type&quot;:&quot;secret&quot;,&quot;label&quot;:&quot;npm 用户名&quot;,&quot;autofill&quot;:&quot;username&quot;,&quot;keep&quot;:&quot;memory&quot;},{&quot;id&quot;:&quot;password&quot;,&quot;type&quot;:&quot;secret&quot;,&quot;label&quot;:&quot;npm 密码&quot;,&quot;autofill&quot;:&quot;password&quot;,&quot;keep&quot;:&quot;memory&quot;}]" />
         <coda:param name="host" value="www.npmjs.com" />
+        <coda:param name="file" value="npm-admin-www-npmjs-com" />
       </extensionElements>
     </callActivity>
     <sequenceFlow id="to-cred-ok" sourceRef="cred" targetRef="credOk" />
@@ -129,18 +193,32 @@
     <scriptTask id="unpack" name="取凭据句柄" scriptFormat="bash" coda:timeout="2">
       <extensionElements>
         <coda:env name="SECRETS" value="=cred.secrets" />
-        <coda:output name="username" />
-        <coda:output name="password" />
       </extensionElements>
       <script>node scripts/npm-admin.mjs unpack-secrets</script>
     </scriptTask>
-    <sequenceFlow id="to-fill-user" sourceRef="unpack" targetRef="fillUser" />
+    <sequenceFlow id="unpack-to-handles" sourceRef="unpack" targetRef="handles" />
+    <!-- 本次运行记下的句柄：复用时用户名已试填好，直接填密码 -->
+    <scriptTask id="handles" name="取代填句柄" scriptFormat="bash" coda:timeout="2">
+      <extensionElements>
+        <coda:output name="username" />
+        <coda:output name="password" />
+        <coda:output name="source" />
+        <coda:output name="next" />
+      </extensionElements>
+      <script>node scripts/npm-admin.mjs load-secrets</script>
+    </scriptTask>
+    <sequenceFlow id="to-loaded" sourceRef="handles" targetRef="loaded" />
+    <exclusiveGateway id="loaded" default="to-fill-user" />
+    <sequenceFlow id="to-fill-pass-direct" sourceRef="loaded" targetRef="fillPass">
+      <conditionExpression xsi:type="tFormalExpression">=handles.next = "password"</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="to-fill-user" sourceRef="loaded" targetRef="fillUser" />
 
     <!-- 网页代填：桌面忙时等 35 秒重试一次 -->
     <callActivity id="fillUser" name="代填用户名" calledElement="secret-fill">
       <extensionElements>
         <coda:param name="target" value="web" />
-        <coda:param name="path" value="=unpack.username" />
+        <coda:param name="path" value="=handles.username" />
         <coda:param name="field" value="text" />
       </extensionElements>
     </callActivity>
@@ -160,7 +238,7 @@
     <callActivity id="fillUserRetry" name="重试代填用户名" calledElement="secret-fill">
       <extensionElements>
         <coda:param name="target" value="web" />
-        <coda:param name="path" value="=unpack.username" />
+        <coda:param name="path" value="=handles.username" />
         <coda:param name="field" value="text" />
       </extensionElements>
     </callActivity>
@@ -174,7 +252,7 @@
     <callActivity id="fillPass" name="代填密码" calledElement="secret-fill">
       <extensionElements>
         <coda:param name="target" value="web" />
-        <coda:param name="path" value="=unpack.password" />
+        <coda:param name="path" value="=handles.password" />
         <coda:param name="field" value="password" />
       </extensionElements>
     </callActivity>
@@ -186,6 +264,10 @@
     <sequenceFlow id="pass-busy" sourceRef="passFilled" targetRef="waitPass">
       <conditionExpression xsi:type="tFormalExpression">=fillPass.result = "busy" or (fillPass.result = "refused" and contains(fillPass.reason, "桌面正被"))</conditionExpression>
     </sequenceFlow>
+    <!-- 复用的密码句柄恰好已过期：退回要一次凭据（之后句柄是刚收到的，不会再走这里） -->
+    <sequenceFlow id="pass-missing" sourceRef="passFilled" targetRef="cred">
+      <conditionExpression xsi:type="tFormalExpression">=fillPass.result = "refused" and handles.source = "reused" and (contains(fillPass.reason, "需要重新向用户要") or contains(fillPass.reason, "已经用过"))</conditionExpression>
+    </sequenceFlow>
     <sequenceFlow id="pass-failed" sourceRef="passFilled" targetRef="abortWeb" />
     <intermediateCatchEvent id="waitPass" name="桌面忙，等 35 秒">
       <timerEventDefinition><timeDuration xsi:type="tFormalExpression">PT35S</timeDuration></timerEventDefinition>
@@ -194,7 +276,7 @@
     <callActivity id="fillPassRetry" name="重试代填密码" calledElement="secret-fill">
       <extensionElements>
         <coda:param name="target" value="web" />
-        <coda:param name="path" value="=unpack.password" />
+        <coda:param name="path" value="=handles.password" />
         <coda:param name="field" value="password" />
       </extensionElements>
     </callActivity>
