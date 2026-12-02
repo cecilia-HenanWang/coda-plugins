@@ -3,12 +3,13 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import {
-  FILES, finish, main, pollStep, preflight, readState, runCli, safariBrowser, unpackSecretHandles, verifyBootstrap, verifySystemAuth, writeAbort, writeState,
+  FILES, POLL_LIMITS, SAVED_FILE, SAVED_HANDLES, finish, main, pollStep, preflight, readState, runCli, safariBrowser, submitLogin, unpackSecretHandles, verifyBootstrap, verifySystemAuth,
+  writeAbort, writeState,
 } from '../scripts/npm-admin.mjs';
 
 const FAKE = fileURLToPath(new URL('./fixtures/fake-npm-admin-cli.mjs', import.meta.url));
@@ -47,13 +48,34 @@ test('unpackSecretHandles 只放行两个 memory: 句柄，报错不带原值', 
     assert.throws(() => unpackSecretHandles(dirty), /不是合法的 JSON|不是对象/);
 });
 
-test('unpack-secrets 只把句柄写进 GITHUB_OUTPUT，并记下已有凭据', async t => {
+test('unpack-secrets 记下 secret-request 实际返回的句柄；load-secrets 把句柄写进 GITHUB_OUTPUT，先填用户名', async t => {
   t.mock.method(console, 'log', () => {});
-  const artifacts = temp(), output = join(temp(), 'output');
+  const artifacts = temp(), output = join(temp(), 'output'), dir = join(artifacts, 'npm-admin');
   writeFileSync(output, '');
+  writeState(dir, FILES.state, { seq: 1, authId: 'a', credentials: false, asks: { login: 1 } });
   await main(['unpack-secrets'], { CODA_ARTIFACTS: artifacts, GITHUB_OUTPUT: output, SECRETS: '{"username":"memory:x/u","password":"memory:x/p"}' });
-  assert.equal(readFileSync(output, 'utf8'), 'username=memory:x/u\npassword=memory:x/p\n');
-  assert.equal(readState(join(artifacts, 'npm-admin'), FILES.state).credentials, true);
+  assert.equal(readFileSync(output, 'utf8'), '', 'unpack-secrets 不再输出句柄');
+  assert.deepEqual(readState(dir, FILES.state), { seq: 1, authId: 'a', credentials: true, asks: { login: 1 },
+    handles: { username: 'memory:x/u', password: 'memory:x/p', source: 'requested' }, next: 'username', requestedFresh: true });
+  await main(['load-secrets'], { CODA_ARTIFACTS: artifacts, GITHUB_OUTPUT: output });
+  assert.equal(readFileSync(output, 'utf8'), 'username=memory:x/u\npassword=memory:x/p\nsource=requested\nnext=username\n');
+  await assert.rejects(main(['unpack-secrets'], { CODA_ARTIFACTS: artifacts, GITHUB_OUTPUT: output, SECRETS: '{"username":"memory:y/u","password":"hunter2"}' }),
+    /password 不是 memory: 句柄/);
+  assert.equal(readState(dir, FILES.state).handles.username, 'memory:x/u', '坏的 secrets 不覆盖已记下的句柄');
+});
+
+test('reuse-secrets 记下本会话固定句柄：load-secrets 第一次先填密码，之后的登录页从用户名填起', async t => {
+  t.mock.method(console, 'log', () => {});
+  const artifacts = temp(), output = join(temp(), 'output'), dir = join(artifacts, 'npm-admin');
+  writeFileSync(output, '');
+  await assert.rejects(main(['load-secrets'], { CODA_ARTIFACTS: artifacts, GITHUB_OUTPUT: output }), /还没有记下 npm 凭据句柄/);
+  assert.deepEqual(SAVED_HANDLES, { username: `memory:${SAVED_FILE}/username`, password: `memory:${SAVED_FILE}/password` });
+  await main(['reuse-secrets'], { CODA_ARTIFACTS: artifacts });
+  assert.equal(readState(dir, FILES.state).credentials, true, 'poll-step 之后给 fill_login');
+  await main(['load-secrets'], { CODA_ARTIFACTS: artifacts, GITHUB_OUTPUT: output });
+  await main(['load-secrets'], { CODA_ARTIFACTS: artifacts, GITHUB_OUTPUT: output });
+  const fixed = `username=${SAVED_HANDLES.username}\npassword=${SAVED_HANDLES.password}\nsource=reused\n`;
+  assert.equal(readFileSync(output, 'utf8'), `${fixed}next=password\n${fixed}next=username\n`);
 });
 
 const OWN = { type: 'git', url: 'git+https://github.com/coda-console/coda-plugins.git' };
@@ -305,9 +327,61 @@ test('run-cli 见到 browser-abort.json 立即结束子进程、logout 并清理
   assert.match(result.error, /浏览器侧中止：用户拒绝人机验证/);
   assert.deepEqual(readState(h.dir, FILES.done), result);
   await h.dead();
-  assert.deepEqual(h.calls().map(line => line.split(' ')[0]), ['login', 'logout']);
+  assert.deepEqual(h.calls().map(line => line.split(' ')[0]), ['login', 'logout'], 'npm login 已写 token、还没走到 whoami 也照常注销');
+  assert.deepEqual(readState(h.dir, FILES.cleanup), { loggedIn: true, logoutAttempted: true, logoutOk: true, logoutError: null }, '有 _authToken 即算已登录');
   assert.deepEqual(readdirSync(h.tmpRoot), []);
   assert.deepEqual(h.leaked(), []);
+});
+
+test('run-cli 登录前中止且 npmrc 仍为空：不跑 npm logout、不报 ENEEDAUTH，照常删掉临时目录；finish 只报中止原因', async t => {
+  const stderr = [];
+  t.mock.method(process.stderr, 'write', chunk => { stderr.push(String(chunk)); return true; });
+  t.mock.method(console, 'error', (...args) => { stderr.push(args.join(' ')); });
+  const h = cliHarness('pending');
+  const running = runCli({ mode: 'bootstrap', name: NAME }, h.options);
+  await until(() => readState(h.dir, FILES.auth), 'auth-url.json');
+  writeAbort(h.dir, '人机验证没有完成（declined）');
+  const result = await running;
+  t.mock.restoreAll();
+  assert.equal(result.phase, 'login');
+  await h.dead();
+  assert.deepEqual(h.calls().map(line => line.split(' ')[0]), ['login'], '没有调用 npm logout');
+  assert.deepEqual(readdirSync(h.tmpRoot), [], '临时 npmrc 目录已删除');
+  const cleanup = readState(h.dir, FILES.cleanup);
+  assert.deepEqual(cleanup, { loggedIn: false, logoutAttempted: false, logoutOk: true, logoutError: '' });
+  assert.doesNotMatch(stderr.join(''), /ENEEDAUTH|npm logout/);
+  assert.throws(() => finish(h.dir), error => {
+    assert.equal(error.message, '浏览器侧中止：人机验证没有完成（declined）');
+    return true;
+  });
+});
+
+test('run-cli 登录中止时 npmrc 非空但只有注释、没有 _authToken：不算已登录、不跑 npm logout', async () => {
+  const h = cliHarness('comment');
+  const running = runCli({ mode: 'bootstrap', name: NAME }, h.options);
+  await until(() => readState(h.dir, FILES.auth), 'auth-url.json');
+  writeAbort(h.dir, '用户取消');
+  assert.equal((await running).phase, 'login');
+  await h.dead();
+  assert.deepEqual(h.calls().map(line => line.split(' ')[0]), ['login'], '没有调用 npm logout');
+  assert.deepEqual(readState(h.dir, FILES.cleanup), { loggedIn: false, logoutAttempted: false, logoutOk: true, logoutError: '' });
+  assert.deepEqual(readdirSync(h.tmpRoot), []);
+});
+
+test('run-cli 已登录后中止：照常 npm logout 并删除临时目录', async () => {
+  const h = cliHarness('slow-write');
+  const running = runCli({ mode: 'deprecate', name: NAME, version: '1.2.3', message: 'm' }, h.options);
+  await until(() => readState(h.dir, FILES.auth), 'auth-url.json');
+  writeFileSync(`${h.log}.release`, '');
+  // 等写操作真正启动（已过 whoami）再中止，phase 才确定是 deprecate。
+  await until(() => existsSync(`${h.log}.publishing`), '写操作启动');
+  writeAbort(h.dir, '用户取消');
+  const result = await running;
+  assert.equal(result.ok, false);
+  assert.equal(result.phase, 'deprecate');
+  assert.equal(h.calls().at(-1).split(' ')[0], 'logout');
+  assert.deepEqual(readState(h.dir, FILES.cleanup), { loggedIn: true, logoutAttempted: true, logoutOk: true, logoutError: null });
+  assert.deepEqual(readdirSync(h.tmpRoot), []);
 });
 
 test('run-cli 收到中止信号（SIGTERM）同样结束子进程并清理', async () => {
@@ -322,7 +396,7 @@ test('run-cli 收到中止信号（SIGTERM）同样结束子进程并清理', as
 });
 
 // 假观测器：按顺序给出页面状态，用完后一直给最后一个；假时钟让 sleep 立即返回。
-function pollHarness(pages, { onSleep } = {}) {
+function pollHarness(pages, { onSleep, limits } = {}) {
   const dir = join(temp(), 'npm-admin'), calls = [];
   let time = 0;
   const browser = {
@@ -336,9 +410,9 @@ function pollHarness(pages, { onSleep } = {}) {
     press: async (button, id) => { calls.push(['press', button, id]); },
     continuePasskey: async id => { calls.push(['continue', id]); },
   };
-  const poll = () => pollStep({ dir, browser, now: () => time, sleep: async ms => { time += ms; onSleep?.(time); } });
+  const poll = () => pollStep({ dir, browser, now: () => time, sleep: async ms => { time += ms; onSleep?.(time); }, limits });
   const auth = seq => writeState(dir, FILES.auth, { seq, url: `https://www.npmjs.com/login?next=/login/cli/${seq}`, phase: 'login' });
-  return { dir, calls, poll, auth };
+  return { dir, calls, poll, auth, browser, time: () => time };
 }
 
 test('poll-step：Cloudflare 质询交给 verify-human', async () => {
@@ -366,6 +440,42 @@ test('poll-step：首次登录要凭据，同一链接再回登录页放弃，�
   assert.equal(second.calls.filter(([verb]) => verb === 'open').length, 2);
   assert.deepEqual(second.calls.filter(([verb]) => verb === 'observe'), [['observe', '1'], ['observe', '2']], '新链接按新的授权标识观测');
   assert.equal(readState(second.dir, FILES.abort), null);
+});
+
+test('poll-step：复用的已存凭据提交后超过登录宽限仍停在 npm-login，改要一次新凭据；新凭据提交后再超宽限才放弃', async t => {
+  t.mock.method(console, 'log', () => {});
+  const loginGrace = 20_000;
+  const h = pollHarness(['npm-login'], { limits: { ...POLL_LIMITS, loginGrace } }), env = { CODA_ARTIFACTS: dirname(h.dir) };
+  h.auth(1);
+  assert.deepEqual(await h.poll(), { action: 'need_credentials', reason: '页面 npm-login', credentials: 'reuse' }, '首次先试本会话已存的凭据');
+  await main(['reuse-secrets'], env);
+  await submitLogin(h.dir, h.browser);
+  assert.equal(readState(h.dir, FILES.state).reusedSubmitted, true);
+  let since = h.time();
+  assert.deepEqual(await h.poll(), { action: 'need_credentials', reason: '页面 npm-login', credentials: 'request' }, '已存的凭据被拒：要一次新凭据');
+  assert.ok(h.time() - since >= loginGrace, '登录宽限内不弹 secret-request');
+  assert.equal(readState(h.dir, FILES.abort), null);
+  await main(['unpack-secrets'], { ...env, SECRETS: JSON.stringify(SAVED_HANDLES) });
+  await submitLogin(h.dir, h.browser);
+  since = h.time();
+  assert.equal((await h.poll()).action, 'abort', '新凭据也被拒才放弃');
+  assert.ok(h.time() - since >= loginGrace, '新凭据提交后同样等满登录宽限');
+  assert.match(readState(h.dir, FILES.abort).reason, /用户名或密码可能不对/);
+  assert.deepEqual(h.calls.filter(([verb]) => verb === 'press'), [['press', 'Sign In', '1'], ['press', 'Sign In', '1']]);
+});
+
+test('poll-step：复用凭据提交后登录宽限内暂时仍见 npm-login，随后跳到安全密钥页：不弹 secret-request', async t => {
+  t.mock.method(console, 'log', () => {});
+  const h = pollHarness(['npm-login', 'npm-login', 'npm-login', 'npm-login', 'npm-security-key', 'passkey-confirm', 'passkey-password-ready']);
+  const env = { CODA_ARTIFACTS: dirname(h.dir) };
+  h.auth(1);
+  assert.equal((await h.poll()).credentials, 'reuse');
+  await main(['reuse-secrets'], env);
+  await submitLogin(h.dir, h.browser);
+  assert.deepEqual(await h.poll(), { action: 'system_auth', reason: '页面 passkey-password-ready', auth_seq: 1, auth_id: '1' });
+  assert.equal(readState(h.dir, FILES.state).asks.login, 1, '没有再要凭据');
+  assert.deepEqual(h.calls.filter(([verb]) => verb !== 'observe').slice(1), [['press', 'Sign In', '1'], ['press', 'Use security key', '1'], ['continue', '1']]);
+  assert.equal(readState(h.dir, FILES.abort), null);
 });
 
 test('poll-step：自己点安全密钥与 Passkey 继续，密码框就绪时交给系统代填', async () => {
@@ -525,8 +635,9 @@ test('poll-step：Safari 切到另一个 npm 授权的窗口或标签页时观�
   for (const url of ['https://www.npmjs.com/login/webauthn?next=%2Flogin%2Fcli%2Fother-one', 'https://www.npmjs.com/auth/cli/other-one', 'https://www.npmjs.com/login']) {
     const { result, log, dir } = await run(url);
     assert.equal(result.action, 'abort', url);
-    assert.match(result.reason, /不属于本次 CLI 授权/);
-    assert.ok(readState(dir, FILES.abort));
+    // 块 1 给出的脱敏现场原样透传进 browser-abort.json 与 poll-step 的 reason，不截断。
+    assert.match(result.reason, /^Safari 页面无法识别：活动网页不属于本次 CLI 授权（可能切到了别的 npm 窗口或标签页）（现场：front=com\.apple\.Safari, host=www\.npmjs\.com, path=\/[^,]+, sheet=有×1, helper=是, secure=1）$/);
+    assert.equal(readState(dir, FILES.abort).reason, result.reason);
     assert.ok(log.every(([command, sub]) => command === 'open' || sub === 'snapshot'), '只观测，不点击');
   }
 });
@@ -696,7 +807,7 @@ test('npm-admin.bpmn 只运行已合并提交，只调专用能力，不调 oper
   assert.match(bpmn, /sourceRef="waitSystem" targetRef="recheckSystem"/);
   assert.match(bpmn, /<scriptTask id="recheckSystem"[^]*?value="=poll\.auth_seq"[^]*?value="=poll\.auth_id"[^]*?node scripts\/npm-admin\.mjs verify-system-auth --seq="\$SEQ" --auth-id="\$AUTH_ID"<\/script>/);
   assert.match(bpmn, /sourceRef="systemRechecked" targetRef="toPoll">\s*<conditionExpression[^>]*>=recheckSystem\.action = "continue"</);
-  assert.match(bpmn, /<coda:output name="auth_seq" \/>\s*<coda:output name="auth_id" \/>\s*<\/extensionElements>\s*<script>node scripts\/npm-admin\.mjs poll-step/);
+  assert.match(bpmn, /<coda:output name="auth_seq" \/>\s*<coda:output name="auth_id" \/>\s*<coda:output name="credentials" \/>\s*<\/extensionElements>\s*<script>node scripts\/npm-admin\.mjs poll-step/);
   assert.deepEqual([...bpmn.matchAll(/sourceRef="(\w+)" targetRef="fillSystemRetry"/g)].map(match => match[1]), ['systemRechecked']);
   assert.match(bpmn, /targetRef="fillSystemRetry">\s*<conditionExpression[^>]*>=recheckSystem\.action = "system_auth"</);
   // 35 秒重试也失败：放弃原因取重试那次调用的 result / reason，不再是第一次的 desktop_busy。
@@ -708,4 +819,40 @@ test('npm-admin.bpmn 只运行已合并提交，只调专用能力，不调 oper
   assert.match(bpmn, /id="pass-retry-failed" sourceRef="passRetried" targetRef="abortPassRetry"/);
   assert.match(bpmn, /id="system-retry-failed" sourceRef="systemRetried" targetRef="abortSystemRetry"/);
   assert.ok(existsSync(FAKE));
+});
+
+test('npm-admin.bpmn 首次登录先试填本会话已存的凭据，只在句柄不存在或过期时要一次', () => {
+  const bpmn = readFileSync(BPMN, 'utf8');
+  const flow = id => bpmn.match(new RegExp(`<sequenceFlow id="${id}"[^]*?(?:/>|</sequenceFlow>)`))[0];
+  const element = id => bpmn.match(new RegExp(`<(\\w+) id="${id}"[^]*?</\\1>`))[0];
+  assert.match(element('cred'), new RegExp(`<coda:param name="file" value="${SAVED_FILE}" />`));
+  for (const id of ['reuseUser', 'reuseUserRetry'])
+    assert.match(element(id), new RegExp(`name="target" value="web" />\\s*<coda:param name="path" value="${SAVED_HANDLES.username}" />\\s*<coda:param name="field" value="text" />`));
+  assert.match(flow('to-reuse'), /targetRef="reuseUser">[^]*=poll\.action = "need_credentials"/);
+  assert.match(flow('to-fill-login'), /targetRef="handles"/);
+  // 试填：成功记下固定句柄后只差密码；过期或用过去要凭据；桌面忙等 35 秒重试，绝不误弹 secret-request；其他拒绝透传原因放弃。
+  assert.match(flow('reuse-ok'), /targetRef="reused">[^]*=reuseUser\.result = "filled"/);
+  assert.match(element('reused'), /npm-admin\.mjs reuse-secrets/);
+  assert.match(flow('reuse-missing'), /targetRef="cred">[^]*=reuseUser\.result = "refused" and \(contains\(reuseUser\.reason, "需要重新向用户要"\) or contains\(reuseUser\.reason, "已经用过"\)\)/);
+  assert.match(flow('reuse-busy'), /targetRef="waitReuse">[^]*contains\(reuseUser\.reason, "桌面正被"\) or contains\(reuseUser\.reason, "屏幕共享"\)/);
+  assert.doesNotMatch(flow('reuse-busy'), /需要重新向用户要/);
+  assert.match(bpmn, /<exclusiveGateway id="reuseDone" default="reuse-failed" \/>/);
+  assert.match(flow('reuse-failed'), /targetRef="abortReuse"/);
+  assert.match(element('abortReuse'), /\{\{reuseUser\.result\}\}[^"]*\{\{reuseUser\.reason\}\}/);
+  assert.match(bpmn, /<exclusiveGateway id="reuseRetried" default="reuse-retry-failed" \/>/);
+  assert.match(flow('reuse-retry-failed'), /targetRef="abortReuseRetry"/);
+  assert.match(element('abortReuseRetry'), /\{\{reuseUserRetry\.result\}\}[^"]*\{\{reuseUserRetry\.reason\}\}/);
+  // secret-request 只经这四处进入：复用的凭据提交后被拒（poll-step 每次运行只给一次 request）、用户名试填两次的缺失与复用密码恰好过期；
+  // 后者限复用句柄，要过一次后句柄是 requested，不会循环。
+  assert.match(flow('to-reuse'), /=poll\.action = "need_credentials" and poll\.credentials = "reuse"/);
+  assert.match(flow('to-cred-fresh'), /=poll\.action = "need_credentials" and poll\.credentials = "request"/);
+  assert.deepEqual([...bpmn.matchAll(/sourceRef="(\w+)" targetRef="cred"/g)].map(match => match[1]), ['action', 'reuseDone', 'reuseRetried', 'passFilled']);
+  assert.match(flow('pass-missing'), /=fillPass\.result = "refused" and handles\.source = "reused" and \(contains\(fillPass\.reason, "需要重新向用户要"\)/);
+  // 代填一律取「取代填句柄」的输出，它来自 unpack-secrets 记下的实际句柄或复用的固定句柄。
+  assert.match(element('unpack'), /value="=cred\.secrets"[^]*npm-admin\.mjs unpack-secrets/);
+  assert.deepEqual([...bpmn.matchAll(/sourceRef="(\w+)" targetRef="handles"/g)].map(match => match[1]), ['action', 'reused', 'unpack']);
+  assert.match(flow('to-fill-pass-direct'), /targetRef="fillPass">[^]*=handles\.next = "password"/);
+  assert.doesNotMatch(bpmn, /=unpack\./);
+  for (const [id, field] of [['fillUser', 'username'], ['fillUserRetry', 'username'], ['fillPass', 'password'], ['fillPassRetry', 'password']])
+    assert.match(element(id), new RegExp(`name="path" value="=handles\\.${field}"`), id);
 });
