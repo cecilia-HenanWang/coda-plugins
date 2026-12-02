@@ -13,13 +13,18 @@
 // 群内免扫码加好友（异步，经群日志逐跳转交，中继看不到明文）：邻居快照带本机长期收件公钥；C 把签好的 friend-invite-request 原件
 // 封给 A 的收件公钥发成 friend-request 事件，A 审批后把页面封好的 EnvelopeV1 发成 friend-invite 事件，C 用一次性私钥解开后
 // 在后台 accept + handshake 接成直连好友，互认后才销毁私钥。申请状态与私钥只在 0600 的私密状态里（见 group-store.mjs）。
+// 群内多跳隧道（group-tunnel.mjs）：按双向邻居图选路、为在籍群放行中继（任期结束即断）、开放点对点附件端点；退群撤销本群附件授权。
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { createGroupAttachments } from './group-attachments.mjs';
 import { ACCORD, accordClient, accordView, activeDirectFriend, carriers, knownDirectFriend, visitor } from './group-accord.mjs';
 import { GROUP_EVENT_KIND, GROUP_NEIGHBORS_KIND, MEMBERSHIP_TYPES, deriveGroupId, eventHash, groupEventProblem, isGroupId, originalOf, qualification, signerOf } from './group-events.mjs';
 import { CLOCK_SKEW_MS, REQUEST_KIND, REQUEST_LIFETIME_MS, friendInviteEnvelopeProblem, generateX25519KeyPair, openFriendInviteEnvelope, openFriendRequest, sealFriendRequest,
   validateFriendInviteRequestRecord } from './group-seal.mjs';
 import { createGroupState } from './group-state.mjs';
 import { createGroupStore } from './group-store.mjs';
+import { buildGroupGraph, findShortestGroupRoute } from './group-routing.mjs';
+import { createGroupTunnels } from './group-tunnel.mjs';
 
 export const GROUP_SYNC = 'friend-chat/group-sync@1', ENDPOINT_KIND = 'friend-chat/group-endpoint';
 const MACHINE = 'coda/machine@1';
@@ -83,6 +88,9 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   let inbox = null, expiryTimer = null, machineId = null;
   // upgrading 按 linkId 记：同一对象的接入互认一次只跑一条。
   const seenFriend = new Set(), upgrading = new Set(), retryAt = new Map();
+  // 群内多跳隧道（group-tunnel.mjs）：本机分享给各群的附件存在私有数据目录的 group-attachments 下。
+  const attachments = createGroupAttachments(join(stateDir, 'group-attachments'));
+  const tunnels = createGroupTunnels(coda, { snapshot: routingView, attachments });
 
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   const self = () => view.selfMachine;
@@ -93,6 +101,13 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   function requireStore() {
     if (!store) throw fail('invalid_state', '本机还没有绑定个人身份');
     return store;
+  }
+  // 群的路由视图（group-routing.mjs 的 buildGroupGraph 入参）：活跃成员连同各自当前任期、邻居快照与本机 Accord 的好友、拉黑；没绑个人身份给 null。
+  async function routingView(group) {
+    if (!store) return null;
+    const from = store, info = await from.info(group), members = [];
+    for (const member of info.members) members.push({ ...member, active: true, termHash: (await from.term(group, member.author))?.hash ?? null });
+    return { selfAuthor: root, selfMachine: self(), friends: view.friends, blocked: view.blocked, groupState: { members, neighbors: info.neighbors } };
   }
 
   // 同一个群的本机签发与游标落盘一个接一个。
@@ -387,10 +402,11 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   // ---- 对齐：每个在籍的群连上能搬运的群友、刷新邻居快照、补投邀请；不该连的断开 -----------------------------------------
   async function reconcile() {
     if (!store) return;
-    const reach = carriers(view), wanted = new Set();
+    const reach = carriers(view), wanted = new Set(), terms = new Map();
     for (const group of known) {
       const info = await store.info(group);
-      if (!isMember(info, root, self())) {
+      if (isMember(info, root, self())) terms.set(group, (await store.term(group, root)).hash);
+      else {
         for (const target of (await store.meta(group)).pendingLeavePeers) {
           const peer = reach.find(each => each.author === target.author && each.machine === target.machine);
           if (peer) track(notifyLeave(group, peer, target.leaveHash));
@@ -409,6 +425,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       }
     }
     for (const [key, link] of links) if (!wanted.has(key)) link.end();
+    tunnels.setTerms(terms);
     await sweepFriends();
   }
   function reconcileSoon() {
@@ -657,6 +674,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     abortSends(one => blockedPeer(one.peer));
   }
   function closeAll() {
+    tunnels.endAll();
     for (const link of [...links.values()]) link.end();
     for (const sub of [...subscribers]) sub.close();
     abortSends(() => true);
@@ -829,7 +847,8 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   }
   try {
     ({ id: syncRecordId } = await coda.put({ kind: GROUP_SYNC, key: SYNC_KEY }, { spec: {} }));
-    handles.push(await coda.stream(GROUP_SYNC, 'invite', onInvite), await coda.stream(GROUP_SYNC, 'sync', onSync), await coda.stream(GROUP_SYNC, 'events', onEvents));
+    handles.push(await coda.stream(GROUP_SYNC, 'invite', onInvite), await coda.stream(GROUP_SYNC, 'sync', onSync), await coda.stream(GROUP_SYNC, 'events', onEvents),
+      await tunnels.serve());
     // 首次载入失败要让启动方知道，不吞成一张空的群列表。
     const first = adopt(await coda.get(ACCORD));
     adopting = first.catch(() => {});
@@ -934,12 +953,16 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
         const info = await store.info(group);
         const peers = carriers(view).filter(peer => isMember(info, peer.author, peer.machine)).map(({ author, machine }) => ({ author, machine }));
         const leave = await signMembership(group, 'leave', { lastEventSeq: term.contentSeq }), leaveHash = eventHash(leave);
+        // leave 已入账：旧任期立即断流（借道本机的中继与本机在服务的端点），不等下面落盘与撤销附件授权。
+        tunnels.endGroup(group);
         await store.setMeta(group, { pendingLeavePeers: peers.map(peer => ({ ...peer, leaveHash })) });
         return leave;
       });
       for (const link of [...links.values()]) if (link.group === group) link.end();
       for (const sub of [...subscribers]) if (sub.group === group) sub.close();
       abortSends(one => one.group === group && !one.notice);
+      // 退群已生效：撤销附件授权失败不改变退群结果。
+      await attachments.revokeGroup(group).catch(() => {});
       reconcileSoon();
       return { id: record.id, hash: eventHash(record) };
     },
@@ -1114,6 +1137,32 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
         .map(({ requestId, requester, deadline, receivedAt }) => ({ requestId, requester, expires: deadline, receivedAt }));
       return { group, members, pending };
     },
+
+    /**
+     * 群内到其他活跃成员的确定性最短路（按双向邻居图，第一跳是本机实际绑定的直连好友）：`{ group, routes: [{ target: { author, machine }, route }] }`，
+     * route 是含本机的 `[self, hop1, ..., target]`，不可达为 null；给了 `targetAuthor` 只列它。
+     */
+    async listGroupRoutes(group, targetAuthor) {
+      const graph = buildGroupGraph(await routingView(group) ?? {});
+      if (!graph.self) throw fail('invalid_state', '本机不是这个群的成员');
+      const routes = [];
+      for (const target of graph.nodes.values()) {
+        if (target.author === graph.self.author || (targetAuthor !== undefined && target.author !== targetAuthor)) continue;
+        routes.push({ target, route: findShortestGroupRoute({ graph, selfAuthor: graph.self.author, targetAuthor: target.author })?.fullRoute ?? null });
+      }
+      return { group, routes };
+    },
+    /** 把附件分享给本机在籍的群 `group`（授权绑定本人当前任期）：`{ group, bytes, name?, mime? }`，给 `{ sha256, size, name?, mime? }`。 */
+    async registerGroupAttachment({ group, bytes, name, mime } = {}) {
+      // 先取任期：没有（已退群）直接报错；之后再看在籍与钉死机器，期间若退群又重入，登记到的旧任期授权本就不生效。
+      const term = await requireStore().term(group, root);
+      if (!term || !isMember(await store.info(group), root, self())) throw fail('invalid_state', '本机不是这个群的成员');
+      return attachments.register({ group, termHash: term.hash, bytes, name, mime });
+    },
+    /** 经群内隧道向群友 `fromAuthor` 取附件：`{ group, fromAuthor, sha256, signal? }`，给 `{ sha256, size, bytes }`。 */
+    fetchGroupAttachment: options => tunnels.fetchGroupAttachment(options),
+    /** 经群内隧道拨群友的端点：`{ group, targetAuthor, endpoint, signal?, maxAttempts? }`，给 `Duplex`。 */
+    openGroupTunnel: options => tunnels.openGroupTunnel(options),
 
     onChange(listener) { listeners.add(listener); return { dispose: () => listeners.delete(listener) }; },
     stop,

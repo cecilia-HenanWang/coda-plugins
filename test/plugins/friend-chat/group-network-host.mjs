@@ -248,6 +248,9 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
         throw fail('not_found', `测试宿主没有 ${operation}`);
       },
       openStream: (...args) => openStream(node, ...args),
+      // 群内多跳隧道（Level 43）：只记下本端登记的中继策略与端点（`node.tunnel`），拨号一律不可用。
+      async serveTunnel(handlers) { node.tunnel = handlers; return { dispose: async () => { node.tunnel = null; } }; },
+      openTunnel: async () => { throw fail('unavailable', '测试宿主没有隧道'); },
     };
     node.coda = coda;
     // 本机换绑一个新的个人身份（同一台机器、证书时段不变），不通知监听：测试自己决定何时让引擎看到。

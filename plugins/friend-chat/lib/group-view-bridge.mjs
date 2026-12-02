@@ -2,10 +2,13 @@
 // 全局拉黑名单直接读本机 Accord 的原始 status.blocked（含不是好友的公钥），只在这里读写，不进 friends/machine@1。
 import { identityTitles, isAuthor } from '@coda-console/protocol/accord';
 import { ACCORD, accordView, invitees } from './group-accord.mjs';
+import { MAX_ATTACHMENT_BYTES } from './group-attachments.mjs';
 import { isGroupId } from './group-events.mjs';
 import { resolveAccordPeers } from './identity.mjs';
 
 const PROVIDE = 'friend-chat.provideSessions';
+// 不用重复分组：十几 MiB 的输入上回溯会爆正则栈；长度另核是 4 的倍数。
+const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/, MAX_BASE64 = Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4;
 
 /** `coda`：插件宿主；`groups`：群引擎。返回 `{ 动作名: (input) => 结果 }`。 */
 export function createGroupViewBridge(coda, groups) {
@@ -105,6 +108,24 @@ export function createGroupViewBridge(coda, groups) {
     async 'friend-request-dismiss'(input) {
       const group = groupId(input);
       return committed(await groups.dismissFriendRequest(group, text(input?.requestId, '申请 ID')));
+    },
+    // 群内多跳隧道：到群友的最短路、把附件分享给群、经隧道向群友取附件；附件正文按 base64 进出，至多 16 MiB。
+    async groupRoutes(input) {
+      const group = groupId(input);
+      return groups.listGroupRoutes(group, input.targetAuthor === undefined ? undefined : authorOf({ author: input.targetAuthor }));
+    },
+    async registerGroupAttachment(input) {
+      const group = groupId(input), data = input.data;
+      const problem = () => fail('invalid_input', `附件须为 base64，解码后 1 字节到 ${MAX_ATTACHMENT_BYTES} 字节`);
+      if (typeof data !== 'string' || !data || data.length % 4 !== 0 || data.length > MAX_BASE64 || !BASE64.test(data)) throw problem();
+      const bytes = Buffer.from(data, 'base64');
+      if (bytes.length < 1 || bytes.length > MAX_ATTACHMENT_BYTES) throw problem();
+      return groups.registerGroupAttachment({ group, bytes, name: input.name, mime: input.mime });
+    },
+    async fetchGroupAttachment(input) {
+      const group = groupId(input), fromAuthor = authorOf({ author: input.fromAuthor });
+      const { sha256, size, bytes } = await groups.fetchGroupAttachment({ group, fromAuthor, sha256: input.sha256 });
+      return { sha256, size, data: bytes.toString('base64') };
     },
   };
 }
