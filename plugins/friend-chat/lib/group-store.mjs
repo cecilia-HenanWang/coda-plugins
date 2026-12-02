@@ -158,7 +158,7 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
 
     /**
      * 存本机发出的申请（按 requestId 与已存的合并）：`{ requestId, group, targetAuthor, targetMachineKey, recipientPublicKey, recipientPrivateKey,
-     * expires, status, linkId?, ... }`，createdAt 首存时记、updatedAt 每次记。给存后的。已经 closeOutgoingRequest 结案的再存报 invalid_state。
+     * expires, status, linkId?, certUntil?（签申请原件的证书到期时刻）, inviteExpires?（接入的邀请到期时刻）, ... }`，createdAt 首存时记、updatedAt 每次记。给存后的。已经 closeOutgoingRequest 结案的再存报 invalid_state。
      */
     saveOutgoingRequest: request => saveRequest('outgoingRequests', request, 'createdAt'),
 
@@ -217,6 +217,9 @@ export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
 
     /** 成员当前邻居快照里的收件公钥，见 createGroupState 的 inboxPublicKey。 */
     inboxPublicKey: (group, author) => serial(group, ({ state }) => state.inboxPublicKey(author)),
+
+    /** 成员当前邻居快照里的 Coda 机器 ID，见 createGroupState 的 machineId。 */
+    machineId: (group, author) => serial(group, ({ state }) => state.machineId(author)),
 
     /** 加好友事件的只读索引，见 createGroupState 的 friendEvents。 */
     friendEvents: (group, options) => serial(group, ({ state }) => state.friendEvents(options)),

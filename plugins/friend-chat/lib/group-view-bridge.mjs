@@ -24,7 +24,8 @@ export function createGroupViewBridge(coda, groups) {
   };
 
   // 页面只拿到状态、申请 ID、期限与冲突原因。
-  const friendState = one => (one ? { status: one.status, ...(one.requestId ? { requestId: one.requestId, expires: one.expires } : {}), ...(one.error ? { error: one.error } : {}) } : null);
+  const friendState = one => (one ? { status: one.status, ...(one.requestId ? { requestId: one.requestId, expires: one.expires } : {}), ...(one.group ? { group: one.group } : {}),
+    ...(one.error ? { error: one.error } : {}) } : null);
 
   // 写已成功后再附刷新快照：快照读失败不能把已提交的操作报成失败，带 snapshotError 让页面照成功处理并重读核对。
   async function committed(result) {

@@ -12,6 +12,8 @@
 // `handshake`（签发人离线即 peer_offline，互认成功即两端成为好友），`faults` 里排着的错误依次让下一次 accept / handshake / sign 失败（排 null 表示这次放行）。
 // 接入过的通道在本端好友表里叫 `link:<linkId>`，经它也拨得通；`bindings` 按好友名覆写本端好友表里那条的字段（如另一台 machine），
 // `extraFriends` 是额外的好友条目（如同一个人另一台机器的通道）。
+// 每端另有本机的 coda/machine@1 记录（ID 即 `machineId`），`sealInvite` 照主仓 SpaceDirectory 把它写进邀请 header 的 issuerMachine，
+// 邀请期限照 SpaceDirectory.friendInvitation 从审批时刻起算 24 小时；`renew(hours)` 给本端换一张从此刻起算的新证书。
 import assert from 'node:assert/strict';
 import { createHash, createPublicKey, generateKeyPairSync, randomUUID, sign as edSign, verify as edVerify } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -27,6 +29,7 @@ import { startService } from '../../../plugins/friend-chat/lib/service.mjs';
 import { manualClock, SESSION, START } from './host.mjs';
 
 export const ACCORD = 'coda/accord@1', SCOPE = 'coda-tailnet/test', HOUR = 3_600_000;
+const SKEW = 300_000;
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/friend-chat/package.json', import.meta.url), 'utf8'));
 const RESERVED = new Set(manifest.contributes.reservedAccordKinds);
 
@@ -90,7 +93,8 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     if (cert) {
       if (!checks(author, canonicalJson({ key: cert.key, from: cert.from, until: cert.until }), cert.sig)) return { ok: false, reason: '证书签名不对' };
       if (version < cert.from || version > cert.until) return { ok: false, reason: '版本不在证书有效期内' };
-      if (checkCertNow && (clock.now() < cert.from || clock.now() > cert.until)) return { ok: false, reason: '证书此刻无效' };
+      // 同主仓 verifyRecord：此刻有效按 300 秒容差算。
+      if (checkCertNow && (clock.now() < cert.from - SKEW || clock.now() > cert.until + SKEW)) return { ok: false, reason: '证书此刻无效' };
     }
     const signer = cert ? cert.key : author;
     if (!checks(signer, signedPart(record), sig)) return { ok: false, reason: '签名不对' };
@@ -191,18 +195,22 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     return new Response(response.body ? readable : null, { status: response.status, headers: response.headers });
   }
 
-  /** 起一端：`name`，个人证书 `certHours` 小时后到期；`sessions` 为真时一并起好友对话服务（coda/session@1 投影，群由引擎供给）。 */
-  net.node = async (name, { certHours = 48, holdCard = false, sessions = false, settings, records: elsewhere = [] } = {}) => {
-    const keys = { root: keypair(), machine: keypair() };
+  /**
+   * 起一端：`name`，个人证书 `certHours` 小时后到期；`sessions` 为真时一并起好友对话服务（coda/session@1 投影，群由引擎供给）；
+   * 给了 `sameRoot`（另一端）就是同一个人的另一台机器（共用个人根钥匙，机器钥匙各自的）。
+   */
+  net.node = async (name, { certHours = 48, holdCard = false, sessions = false, settings, records: elsewhere = [], sameRoot } = {}) => {
+    const keys = { root: sameRoot ? sameRoot.keys.root : keypair(), machine: keypair() };
     const cert = { from: START, until: START + certHours * HOUR };
     cert.sig = signText(keys.root.privateKey, canonicalJson({ key: keys.machine.key, from: cert.from, until: cert.until }));
     const node = { name, keys, root: keys.root.key, machine: keys.machine.key, cert, friends: new Set(), blocked: new Map(), listeners: new Set(),
       signs: [], publishes: [], accepts: [], handshakes: [], calls: [], links: new Map(), bindings: new Map(), extraFriends: [], faults: { accept: [], handshake: [], sign: [] }, holdCard, certified: true, online: true, handling: new Set(), engine: null, dir: await mkdtemp(join(tmpdir(), `friend-chat-group-${name}-`)) };
     // 这台后端：自己的后端 ID，记录 ID 由它派生。
     node.syncRecordId = derivedId(`backend:${randomUUID()}`, 'friend-chat', GROUP_SYNC, 'local');
+    node.machineId = randomUUID();
     // `records`：宿主里别处已有的记录，可以按本端的钥匙现算（给函数）。
     node.host = createMockCoda({ plugin: { id: 'friend-chat', state: node.dir, protocols: [...manifest.contributes.protocols, ...(sessions ? [SESSION_PROTOCOL] : [])] }, settings,
-      records: typeof elsewhere === 'function' ? elsewhere(node) : elsewhere });
+      records: [{ kind: 'coda/machine@1', id: node.machineId, owner: TEST_OWNER, spec: { name } }, ...(typeof elsewhere === 'function' ? elsewhere(node) : elsewhere)] });
     node.handlers = new Map();
     const coda = {
       ...node.host.coda,
@@ -243,6 +251,11 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     };
     node.coda = coda;
     // 本机换绑一个新的个人身份（同一台机器、证书时段不变），不通知监听：测试自己决定何时让引擎看到。
+    node.renew = hours => {
+      cert.until = clock.now() + hours * HOUR;
+      cert.sig = signText(node.keys.root.privateKey, canonicalJson({ key: node.machine, from: cert.from, until: cert.until }));
+      notify(node);
+    };
     node.rebind = () => {
       node.keys.root = keypair();
       node.root = node.keys.root.key;
@@ -278,8 +291,8 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     node.sealInvite = ({ request }) => {
       const plaintext = { control: 'https://control.test', authKey: `tskey-auth-${randomUUID()}`, scope: SCOPE, peerNode: `peer-${name}`, bindingToken: `bt-${randomUUID()}` };
       tokens.set(plaintext.bindingToken, node);
-      const envelope = sealFriendInviteEnvelope(plaintext, { requestId: request.id, expectedAuthor: request.author, issuerAuthor: node.root, issuerMachine: `node-${name}`,
-        scope: SCOPE, expires: request.body.expires, recipientPublicKey: request.body.recipientPublicKey });
+      const envelope = sealFriendInviteEnvelope(plaintext, { requestId: request.id, expectedAuthor: request.author, issuerAuthor: node.root, issuerMachine: node.machineId,
+        scope: SCOPE, expires: clock.now() + 24 * HOUR, recipientPublicKey: request.body.recipientPublicKey });
       return { envelope, plaintext };
     };
     node.texts = async group => (await node.engine.readMessages(group, { limit: 100 })).messages.map(message => message.text);

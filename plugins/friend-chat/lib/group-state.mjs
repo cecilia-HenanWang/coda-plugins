@@ -206,6 +206,8 @@ export function createGroupState(group) {
     neighbors: () => structuredClone(Object.fromEntries(neighbors)),
     /** 活跃成员当前任期邻居快照里的收件公钥，没有为 null。 */
     inboxPublicKey: author => neighbors.get(author)?.body.inboxPublicKey ?? null,
+    /** 活跃成员当前任期邻居快照里的 Coda 机器 ID（快照已按作者、锁定的机器钥匙与当前任期验收），没有为 null。 */
+    machineId: author => neighbors.get(author)?.body.machineId ?? null,
     conflicts: () => [...conflicts.values()].map(one => ({ ...one })),
     pendingCount: () => pending.size,
     /** 已入账的永久事件条数（即最新 logSeq）。 */

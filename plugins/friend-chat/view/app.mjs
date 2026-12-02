@@ -171,8 +171,8 @@ function friendLine(data, info, member) {
   return h('div', { class: 'line friend' },
     FRIEND[state.status] ? h('span', { class: `badge${state.status === 'friend' ? ' ok' : state.status === 'conflict' ? ' off' : ''}` }, FRIEND[state.status]) : null,
     state.status === 'none' ? button('加好友', () => sendRequest(info, member), { disabled: off }) : null,
-    state.status === 'expired' ? button('重新发起', () => sendRequest(info, member), { disabled: off }) : null,
-    state.status === 'incoming' ? button('同意加好友', () => approveFriend(info.group, state.requestId), { disabled: off }) : null,
+    state.status === 'expired' || state.status === 'conflict' ? button('重新发起', () => sendRequest(info, member), { disabled: off }) : null,
+    state.status === 'incoming' ? button('同意加好友', () => approveFriend(state.group ?? info.group, state.requestId), { disabled: off }) : null,
     state.status === 'conflict' && state.error ? h('span', { class: 'hint' }, state.error) : null);
 }
 function members(data, info) {
@@ -203,7 +203,8 @@ function requests(data) {
       h('div', { class: 'hint' }, `来自群「${info.title}」· 有效至 ${when(one.expires)}`),
       h('div', { class: 'line' },
         button('同意加好友', () => approveFriend(info.group, one.requestId), { disabled: ui.busy || !data.certActive }),
-        button('忽略', () => act('friend-request-dismiss', { group: info.group, requestId: one.requestId }, '已忽略该好友申请'), { kind: 'quiet', disabled: ui.busy }))))));
+        button('忽略', () => act('friend-request-dismiss', { group: info.group, requestId: one.requestId },
+          value => (value.result?.dismissed === false ? '这条好友申请已在别处处理，已刷新为最新状态' : '已忽略该好友申请')), { kind: 'quiet', disabled: ui.busy }))))));
 }
 
 function inviting(data, info) {

@@ -299,7 +299,7 @@ test('成员的加好友状态：每种状态给明确文案与对应操作，�
   const text = page.text();
   for (const expected of ['已互为好友', '等待对方同步收件密钥', '已发送申请，等待对方同意', '正在建立直连…', '已同意，等待对方连接', '对方申请加你', '申请已过期', '直连通道冲突，没有建立好友', '同名通道没有认证对方'])
     assert.ok(text.includes(expected), `页面里要有：${expected}`);
-  assert.deepEqual([buttons(page, '加好友').length, buttons(page, '重新发起').length, buttons(page, '同意加好友').length], [1, 1, 1], '各状态只有各自的入口');
+  assert.deepEqual([buttons(page, '加好友').length, buttons(page, '重新发起').length, buttons(page, '同意加好友').length], [1, 2, 1], '各状态只有各自的入口（过期与冲突都可重新发起）');
   assert.ok(!text.includes('none'), '没有申请时只给按钮，不露状态码');
   assert.deepEqual(writesOf(log), []);
   // 已被拉黑的成员（路人壬 none）没有「加好友」：全页只有路人甲那一个。
@@ -320,6 +320,18 @@ test('发起好友申请：加好友 / 重新发起发 friend-request-send，按
   assert.ok(page.text().includes('已有一条申请在等待对方同意'));
   assert.deepEqual(sentOf(log, 'friend-request-send'), [[{ group: GROUP, targetAuthor: P_NONE }, 'a'], [{ group: GROUP, targetAuthor: P_NONE }, 'a'],
     [{ group: GROUP, targetAuthor: P_EXP }, 'a'], [{ group: GROUP, targetAuthor: P_NONE }, 'a']]);
+});
+
+test('冲突的成员：保留冲突原因，同时给「重新发起」，点了发 friend-request-send', async t => {
+  const data = friendData();
+  data.groups[0].members = data.groups[0].members.filter(one => one.self || one.author === P_CONF);
+  const { page, log } = await open(t, { data, answer: { 'friend-request-send': () => ({ result: { status: 'requested', requestId: REQ2, expires: 1 }, snapshot: data }) } });
+  await openGroup(page, '小组');
+  assert.ok(page.text().includes('直连通道冲突，没有建立好友') && page.text().includes('同名通道没有认证对方'));
+  assert.equal(buttons(page, '重新发起').length, 1);
+  await click(page, '重新发起');
+  assert.deepEqual(sentOf(log, 'friend-request-send'), [[{ group: GROUP, targetAuthor: P_CONF }, 'a']]);
+  assert.ok(page.text().includes('好友申请已发出，等待对方同意'));
 });
 
 test('发起申请被拒：把原因写出来，不静默', async t => {

@@ -5,7 +5,7 @@
 // - 内容事件（text/profile，及加好友的 friend-request/friend-invite）：不进资格链，id `${group}/e/${termSeq}/${seq}`，body `{ v: 1, group, seq, termHash, type, sentAt, ... }`，
 //   termHash 是签发者这一任期的 create/join 的 eventHash，termSeq 是它在资格链上的 seq，seq 是任期内递增的正整数。
 //   friend-request 是封给目标收件公钥的申请原件，friend-invite 是回给申请人的 EnvelopeV1 邀请，都不是聊天内容，不进消息投影。
-// 所以拉黑过滤掉任何 text，都不会让资格链或其他事件断开。易变邻居快照：kind GROUP_NEIGHBORS_KIND、id `${group}/neighbors`，可带本人的收件公钥 inboxPublicKey。
+// 所以拉黑过滤掉任何 text，都不会让资格链或其他事件断开。易变邻居快照：kind GROUP_NEIGHBORS_KIND、id `${group}/neighbors`，可带本人的收件公钥 inboxPublicKey 与本机 Coda 机器 ID machineId。
 import { createHash } from 'node:crypto';
 import { isAuthor } from '@coda-console/protocol/accord';
 import { canonicalJson } from './canonical-json.mjs';
@@ -113,8 +113,8 @@ function friendInviteProblem({ author, body }) {
 }
 
 /**
- * 校验邻居快照原件的格式：`body: { v: 1, group, type: 'neighbors', termHash, seq, updatedAt, peers, inboxPublicKey? }`，peers 去重且不含自己；
- * inboxPublicKey（可无，旧快照没有）是签发者本机持群后端的 X25519 收件公钥。
+ * 校验邻居快照原件的格式：`body: { v: 1, group, type: 'neighbors', termHash, seq, updatedAt, peers, inboxPublicKey?, machineId? }`，peers 去重且不含自己；
+ * inboxPublicKey（可无，旧快照没有）是签发者本机持群后端的 X25519 收件公钥，machineId（可无）是这台后端的 Coda 机器 ID（好友邀请 header 的 issuerMachine）。
  */
 export function neighborsProblem(record, group) {
   if (record?.kind !== GROUP_NEIGHBORS_KIND || !isAuthor(record.author)) return '不是邻居快照';
@@ -125,6 +125,7 @@ export function neighborsProblem(record, group) {
   if (!Array.isArray(body.peers) || !body.peers.every(isAuthor) || new Set(body.peers).size !== body.peers.length
     || body.peers.includes(record.author)) return 'peers 不合法';
   if (Object.hasOwn(body, 'inboxPublicKey') && !isX25519PublicKey(body.inboxPublicKey)) return 'inboxPublicKey 不合法';
+  if (Object.hasOwn(body, 'machineId') && !(typeof body.machineId === 'string' && body.machineId.length > 0 && body.machineId.length <= MAX_TITLE)) return 'machineId 不合法';
   return Buffer.byteLength(JSON.stringify(body)) > MAX_BODY_BYTES ? '快照太大' : null;
 }
 
