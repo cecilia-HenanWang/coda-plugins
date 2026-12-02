@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -31,6 +31,31 @@ const passkeyPage = (over = {}, page = {}) => snapshot({ url: `https://www.npmjs
 const helperPassword = (extra = {}) => ({ bundleId: HELPER, helperOwned: true, linkedToSafariWindow: true, enabled: true, ...extra });
 const state = (value, id = ID) => classifySnapshot(value, id).state;
 
+// Passkey 确认弹窗文案 → 是否精确指向 npmjs.com；JS 分类与 safari-ax.swift 的 mentionsOnlyNpmjs 用同一张表核对。
+const MENTIONS = [
+  [['通过“fan624009652@gmail.com”的通行密钥登录“\u2066npmjs.com\u2069”？'], true],
+  [['通过“a.b@corp.example.com”的通行密钥登录“npmjs.com”？'], true],
+  [['Sign in to "npmjs.com" with passkey "user@gmail.com"'], true],
+  [['通过“Safari”的通行密钥登录“⁦npmjs.com⁩”？'], true],
+  [['Do you want to sign in to “⁦npmjs.com⁩” with your passkey?'], true],
+  [['通过“\u2066npmjs.com\u2069”的通行密钥登录“\u2066npmjs.com\u2069”？'], true],
+  [['Sign in to npmjs.com?'], true],
+  [['通过“fan624009652@gmail.com”的通行密钥登录“evil-npmjs.com”？'], false],
+  [['通过“fan624009652@gmail.com”的通行密钥登录“npmjs.com.evil.com”？'], false],
+  [['通过“fan624009652@gmail.com”的通行密钥登录“”？'], false],
+  [['通过“user@npmjs.com”的通行密钥登录“evil.test”？'], false],
+  [['通过“npmjs.com”的通行密钥登录“”？'], false],
+  [['通过“npmjs.com”的通行密钥登录“evil.test”？'], false],
+  [['通过“fan@gmail.com”的通行密钥登录“npmjs.com”？', '另见 evil.test'], false],
+  [['Sign in to “evil.test” with your passkey “npmjs.com”?'], false],
+  [['Sign in to "npmjs.com@localhost"'], false],
+  [['Sign in to "npmjs.com/path"'], false],
+  [['Sign in to npmjs.com@localhost with your passkey?'], false],
+  [['Sign in to npmjs.com/path'], false],
+  [['npmjs.com'], false],
+  [[], false],
+];
+
 test('中英文 Cloudflare Turnstile 识别为 cloudflare-turnstile', () => {
   const zh = snapshot({ windowTitle: '请稍候…', web: { embeddedAreas: [{ description: '包含 Cloudflare 安全质询的小组件', title: null, rect: null }] } });
   const en = snapshot({ webTitle: 'Just a moment...', web: { embeddedAreas: [{ description: 'Widget containing a Cloudflare security challenge', title: null, rect: null }] } });
@@ -53,8 +78,22 @@ test('npm 登录页要求唯一用户名框、密码框与 Sign In', () => {
   assert.equal(state(snapshot({ url: `https://www.npmjs.com/${NEXT}`, web: { textFields: [userField, secureField()], buttons: [button('Sign In')] } })), 'unknown');
 });
 
-test('npm 安全密钥页覆盖 /login/webauthn 与 /auth/cli/', () => {
+test('npm 安全密钥页覆盖 /login/webauthn、/escalate/webauthn 与 /auth/cli/', () => {
   assert.equal(state(keyPage()), 'npm-security-key');
+  // 已登录时新的 CLI 授权链接跳到 /escalate/webauthn?next=/login/cli/<id>（脱敏现场快照）
+  const escalate = `https://www.npmjs.com/escalate/webauthn?next=%2Flogin%2Fcli%2F${ID}`;
+  assert.equal(state(keyPage(escalate)), 'npm-security-key');
+  assert.equal(state(keyPage(`https://www.npmjs.com/escalate/webauthn?next=/login/cli/${ID}`)), 'npm-security-key');
+  assert.equal(state(keyPage(`https://www.npmjs.com/escalate/webauthn/${NEXT}`)), 'npm-security-key');
+  for (const url of [`https://evil.test/escalate/webauthn${NEXT}`, `http://www.npmjs.com/escalate/webauthn${NEXT}`, `https://npmjs.com/escalate/webauthn${NEXT}`,
+    `https://www.npmjs.com/escalate/webauthn?next=%2Flogin%2Fcli%2F${OTHER}`, 'https://www.npmjs.com/escalate/webauthn', `https://www.npmjs.com/escalate/webauthnx${NEXT}`,
+    `https://www.npmjs.com/x/escalate/webauthn${NEXT}`]) assert.equal(state(keyPage(url)), 'unknown', url);
+  const twice = keyPage(escalate);
+  twice.web.buttons.push({ title: null, description: 'Use security key' });
+  assert.equal(state(twice), 'unknown');
+  assert.equal(state(snapshot({ url: escalate, web: { buttons: [button('Close notification')] } })), 'unknown');
+  assert.equal(state(keyPage(escalate), OTHER), 'unknown');
+  assert.equal(state({ ...keyPage(escalate), helperPids: [1], sheet: sheet({ texts: ['登录“evil.test”'] }) }), 'unknown', '有冲突 Sheet 时不是安全密钥页');
   assert.equal(state(keyPage(`https://www.npmjs.com/auth/cli/${ID}`)), 'npm-security-key');
   assert.equal(state(keyPage(`https://www.npmjs.com/login/cli/${ID}`)), 'unknown');
   const two = keyPage();
@@ -67,6 +106,43 @@ test('带 U+2066/U+2069 的 Passkey 确认弹窗识别为 passkey-confirm', () =
   assert.equal(state(passkeyPage()), 'passkey-confirm');
   assert.equal(state(passkeyPage({ texts: ['Do you want to sign in to “⁦npmjs.com⁩” with your passkey?'], buttons: ['Continue', 'Cancel'] })), 'passkey-confirm');
   assert.equal(state(passkeyPage({ texts: ['通过“Safari”的通行密钥登录“npmjs.com”。'] })), 'passkey-confirm');
+});
+
+test('真机通行密钥弹窗含邮箱凭据：按登录站点判断，邮箱域名不算冲突；仿冒站点照旧拒绝', () => {
+  for (const [texts, ok] of MENTIONS) assert.equal(state(passkeyPage({ texts })), ok ? 'passkey-confirm' : 'unknown', JSON.stringify(texts));
+});
+
+test('unknown 原因附带脱敏现场：不含查询参数与授权标识', () => {
+  const secret = 'tok_SECRET123';
+  const result = classifySnapshot(snapshot({ url: `https://www.npmjs.com/login/cli/${ID}?token=${secret}`, helperPids: [9], sheet: sheet({ sheets: 2 }) }), ID);
+  assert.equal(result.state, 'unknown');
+  assert.match(result.reason, /现场：front=com\.apple\.Safari, host=www\.npmjs\.com, path=\/login\/cli, sheet=有×2, helper=是, secure=0/);
+  const page = classifySnapshot(snapshot({ url: `https://www.npmjs.com/${ID}/x?next=%2Flogin%2Fcli%2F${ID}`, web: { textFields: [secureField()] } }), ID);
+  assert.match(page.reason, /host=www\.npmjs\.com, path=\/<redacted>\/x, sheet=无, helper=否, secure=1/);
+  const token = classifySnapshot(snapshot({ url: 'https://www.npmjs.com/privateToken/example' }), ID);
+  assert.match(token.reason, /path=\/<redacted>\/example,/);
+  assert.ok(!token.reason.includes('privateToken'), token.reason);
+  assert.match(classifySnapshot(keyPage(`https://www.npmjs.com/escalate/webauthn${NEXT}`), OTHER).reason, /path=\/escalate\/webauthn,/, '路由名照写');
+  assert.match(classifySnapshot(snapshot({ url: 'https://www.npmjs.com/cli/abc' }), ID).reason, /path=\/cli\/<redacted>,/, 'cli 之后一律打码');
+  const hex = 'a8f29e4c0d7b13f5c6e824ad';
+  const offsite = classifySnapshot(snapshot({ url: `https://example.test/reset/${hex}` }), ID).reason;
+  assert.match(offsite, /host=example\.test, path=<redacted>,/, '外站路径整体打码');
+  const onsite = classifySnapshot(snapshot({ url: `https://www.npmjs.com/reset/${hex}` }), ID).reason;
+  assert.match(onsite, /path=\/reset\/<redacted>,/, '含数字的段打码');
+  for (const reason of [offsite, onsite]) assert.ok(!reason.includes(hex), reason);
+  assert.match(classifySnapshot(snapshot({ url: 'https://www.npmjs.com/escalate/webauthn' }), ID).reason, /path=\/escalate\/webauthn,/);
+  const leak = 'https://evil.test/steal?token=abc';
+  const conflict = classifySnapshot(passkeyPage({ texts: [`Sign in to ${leak}`], secureFields: [helperPassword()] }), ID);
+  assert.equal(conflict.state, 'unknown');
+  assert.match(conflict.reason, /^Sheet 文案明确指向非 npmjs\.com 站点（现场：/);
+  assert.ok(!conflict.reason.includes('evil.test') && !conflict.reason.includes('token'), conflict.reason);
+  const away = classifySnapshot(loginPage({ frontBundle: 'com.google.Chrome', url: null }), ID);
+  assert.match(away.reason, /front=com\.google\.Chrome, host=null, path=null, sheet=无, helper=否, secure=1/);
+  for (const { reason } of [result, page, away]) {
+    assert.ok(!reason.includes(ID) && !reason.includes(secret) && !reason.includes('next') && !reason.includes('?'), reason);
+  }
+  assert.equal(classifySnapshot(loginPage(), ID).reason, '登录页有唯一的用户名框、密码框和 Sign In 按钮', '已知状态不附现场');
+  assert.equal(classifySnapshot(null).reason, '快照不是对象');
 });
 
 test('仿冒域名、歧义与缺失条件的 Passkey 弹窗都是 unknown', () => {
@@ -129,7 +205,7 @@ test('passkey-password-ready：密码框属于 Helper 但弹窗文案明确登�
   const ready = texts => passkeyPage({ texts, secureFields: [helperPassword()] });
   assert.equal(state(ready(['通过“Safari”的通行密钥登录“example.org”？'])), 'unknown');
   assert.equal(state(ready(['Sign in to “⁦example.org⁩” with your passkey?'])), 'unknown');
-  assert.match(classifySnapshot(ready(['Sign in to example.org?']), ID).reason, /example\.org/);
+  assert.match(classifySnapshot(ready(['Sign in to example.org?']), ID).reason, /非 npmjs\.com 站点/);
   assert.equal(state(ready(['通过“Safari”的通行密钥登录“npmjs.com”？'])), 'passkey-password-ready');
   assert.equal(state(ready(['leavan@example.com', '请输入密码'])), 'passkey-password-ready', '真机密码框页只显示账号、不重复域名');
   assert.equal(state(ready([])), 'passkey-password-ready');
@@ -304,5 +380,66 @@ test('macOS：safari-ax.swift 能编译，非法子命令与非白名单按钮�
       assert.equal(result.status, 2, args.join(' '));
       assert.equal(result.stdout, '');
     }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// 逻辑验证：去掉 safari-ax.swift 的命令行入口，换成用模拟节点跑窗口/Sheet 结构判断、用 MENTIONS 跑 mentionsOnlyNpmjs 的入口。
+const SWIFT_HARNESS = `
+final class N {
+    let name: String, role: String
+    var parent: N?
+    var children: [N] = []
+    var sheets: [N] = []
+    init(_ name: String, _ role: String, _ parent: N? = nil) { self.name = name; self.role = role; self.parent = parent; parent?.children.append(self) }
+}
+let mock = Tree<N>(role: { $0.role }, parent: { $0.parent }, children: { $0.children }, sheets: { $0.sheets }, same: { $0 === $1 })
+
+// 真机结构：AXApplication → AXWindow → AXSheet（顶层，列在 AXSheets）→ AXSheet（嵌套）；另有一个无关窗口。
+// innerLinked: false 时内层 Sheet 的 AXParent 不可达，只能从外层 Sheet 的 AXChildren 找到它。
+func scene(focus: String, linked: Bool = true, innerLinked: Bool = true, listed: Bool = true, mainIsOther: Bool = true) -> [String: Any] {
+    let app = N("app", "AXApplication"), other = N("other", "AXWindow", app), window = N("window", "AXWindow", app)
+    let outer = N("outer", "AXSheet", linked ? window : nil), inner = N("inner", "AXSheet", innerLinked ? outer : nil), orphan = N("orphan", "AXSheet")
+    if !innerLinked { outer.children.append(inner) }
+    if listed { window.sheets = [outer] }
+    let loop = N("loop", "AXSheet"); loop.parent = N("loop2", "AXGroup", loop)
+    let focused = ["outer": outer, "inner": inner, "orphan": orphan, "window": window, "loop": loop][focus]
+    guard let host = hostWindow(focused: focused, main: mainIsOther ? other : window, windows: [other, window], mock) else { return ["host": NSNull()] }
+    let found = host.sheets  // page.walk 与 AXSheets 收集到的顶层 Sheet
+    let sheets = withFocusedSheet(found, focused: focused, mock)
+    return ["host": host.name, "sheets": sheets.count, "attached": sheets.allSatisfy { attached($0, to: host, mock) }]
+}
+
+let cases = try! JSONSerialization.jsonObject(with: Data(CommandLine.arguments[1].utf8)) as! [[String]]
+emit(["mentions": cases.map(mentionsOnlyNpmjs), "scenes": [
+    "outer": scene(focus: "outer"), "inner": scene(focus: "inner"), "unlinked": scene(focus: "outer", linked: false),
+    "unlisted": scene(focus: "outer", listed: false), "innerUnlinked": scene(focus: "inner", linked: false, innerLinked: false), "orphan": scene(focus: "orphan", mainIsOther: false),
+    "window": scene(focus: "window"), "none": scene(focus: "none", mainIsOther: false), "loop": scene(focus: "loop", mainIsOther: false),
+]])
+`;
+
+test('macOS：safari-ax.swift 焦点落在 AXSheet 时解析到宿主窗口且 Sheet 只算一个；mentionsOnlyNpmjs 与 JS 一致', { skip: process.platform !== 'darwin' }, () => {
+  const root = mkdtempSync(join(tmpdir(), 'npm-browser-swift-logic-'));
+  try {
+    const source = readFileSync(new URL('../scripts/safari-ax.swift', import.meta.url), 'utf8');
+    const cut = source.indexOf('// —— 命令行入口');
+    assert.ok(cut > 0, '找不到命令行入口标记');
+    const main = join(root, 'main.swift'), bin = join(root, 'logic');
+    writeFileSync(main, source.slice(0, cut) + SWIFT_HARNESS);
+    const built = spawnSync('/usr/bin/xcrun', ['--sdk', 'macosx', 'swiftc', main, '-o', bin], { encoding: 'utf8' });
+    assert.equal(built.status, 0, built.stderr);
+    const run = spawnSync(bin, [JSON.stringify(MENTIONS.map(([texts]) => texts))], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    const { mentions, scenes } = JSON.parse(run.stdout);
+    MENTIONS.forEach(([texts, ok], i) => assert.equal(mentions[i], ok, JSON.stringify(texts)));
+    const one = { host: 'window', sheets: 1, attached: true };
+    assert.deepEqual(scenes.outer, one, '焦点是顶层 Sheet');
+    assert.deepEqual(scenes.inner, one, '焦点是嵌套 Sheet：沿父链到宿主窗口，不把子 Sheet 另算一个');
+    assert.deepEqual(scenes.unlinked, one, 'AXParent 不可达：按 AXSheets 归属找到宿主，不用主窗口顶替');
+    assert.deepEqual(scenes.unlisted, one, 'AXSheets 没列出焦点 Sheet 时补进顶层');
+    assert.deepEqual(scenes.innerUnlinked, one, '内层 Sheet 父链断开：外层 Sheet 列在 AXSheets 且子树含它，宿主即该窗口，只算外层一个');
+    assert.deepEqual(scenes.orphan, { host: null }, '找不到归属的 Sheet 不硬拼到主窗口');
+    assert.deepEqual(scenes.window, { host: 'window', sheets: 1, attached: true });
+    assert.deepEqual(scenes.none, { host: 'window', sheets: 1, attached: true }, '没有焦点窗口时用主窗口');
+    assert.deepEqual(scenes.loop, { host: null }, '父链成环时停止');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
