@@ -25,7 +25,7 @@ const SAID = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call',
 // Each way Kimi's files are not read as understood (observe.mjs), by the name it is told by: the sentence said of it, given Kimi's version.
 const unseen = (version, why) => `Kimi ${version ?? '（版本未知）'}：${why}（核对过的是 ${SUPPORTED}），后台任务、子 Agent、定时看不见，失败的一轮可能显示成成功`;
 const UNREAD = {
-  'files:version': version => unseen(version, '版本不是核对过的，会话文件按核对过的版本读'),
+  'files:version': version => unseen(version, '版本不是核对过的，不读它的会话文件'),
   'files:state.version': version => unseen(version, '会话的 state.json 版本对不上'),
   'files:wire.protocol_version': version => unseen(version, '主 Agent 的 wire 协议版本对不上'),
   'files:layout': version => unseen(version, '会话文件的布局对不上'),

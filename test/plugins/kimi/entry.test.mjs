@@ -457,7 +457,7 @@ test('another version of Kimi is relayed plainly and said once a session, by nam
     const { said, told } = await reported(t, { version });
     assert.equal(told.length, 1, version);
     assert.deepEqual({ ...told[0], detail: undefined }, { sessionId: SESSION, kind: 'output', name: 'files:version', lost: true, detail: undefined });
-    assert.equal(told[0].detail, `Kimi ${version}：版本不是核对过的，会话文件按核对过的版本读（核对过的是 2.1.1），后台任务、子 Agent、定时看不见，失败的一轮可能显示成成功`);
+    assert.equal(told[0].detail, `Kimi ${version}：版本不是核对过的，不读它的会话文件（核对过的是 2.1.1），后台任务、子 Agent、定时看不见，失败的一轮可能显示成成功`);
     assert.equal(said[0].result.agentCapabilities._meta, undefined);
     assert.deepEqual(said.filter(m => m.method === '_coda/wait'), []);
     assert.deepEqual((await reported(t, { version, taken: false })).told, [], 'not to a Coda that does not take it');
