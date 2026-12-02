@@ -382,9 +382,11 @@ export function createCaller(coda, { store, signRpc, retractRpc, onAccord, pages
   }
 
   // 名字沿用别家登记的那条时，要它的完整尾号与本机这一行的相同（尾号与公钥一一对应），才说明名字里的好友身份就是 ownerAuthor。
+  // 好友身份片段（昵称#尾号）不含 `@`，最后一个 `@` 才是它与机器名的分界；机器名自带 `@` 又被改名时，沿用的旧名会在这里对不上。
   function ownerParts({ machineName, ownerAuthor, title, tail, titleTail }) {
-    const prefix = `${machineName}@`;
-    return machineName && ownerAuthor && title?.startsWith(prefix) && titleTail && titleTail === tail ? { machineName, ownerAuthor, ownerTitle: title.slice(prefix.length) } : {};
+    const at = title?.lastIndexOf('@');
+    return machineName && ownerAuthor && at > 0 && at === machineName.length && title.slice(0, at) === machineName && titleTail && titleTail === tail
+      ? { machineName, ownerAuthor, ownerTitle: title.slice(at + 1) } : {};
   }
 
   // ---- 请求的撤回 ----

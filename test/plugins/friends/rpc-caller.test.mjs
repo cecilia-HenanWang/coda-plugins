@@ -405,6 +405,26 @@ test('naming: the tail length counts only the records this machine keeps after d
   assert.deepEqual((await c.caller.list({ friend: XS_FAR })).map(({ machineName, ownerAuthor, ownerTitle }) => [machineName, ownerAuthor, ownerTitle]), [['box', XS_FAR, 'xs#4084']], '沿用别家登记的名字时 ownerTitle 与它一致');
 });
 
+test('a machine name containing @ splits at the last @; a name borrowed from a machine that registered it before a rename drops the split fields', async t => {
+  const world = worldFake(), proxies = proxiesFake();
+  const one = grantRecord({ holder: HM, grantee: ROOT, grant: randomUUID(), spec: { ...SPEC, name: 'box@lab' }, available: true, grantedAt: START });
+  const inject = name => world.inject({ author: HM, kind: GRANT, id: one.id, body: { ...one.body, spec: { ...SPEC, name } }, audience: one.audience });
+  inject('box@lab');
+  const other = await callerOf(t, world, { owner: 'm-0', machine: MC2, proxies });
+  await until(() => other.mine().length === 1, '另一台登记');
+  const c = await callerOf(t, world, { proxies });
+  await c.caller.tick();
+  assert.deepEqual(c.mine(), []);
+  const split = ({ machineName, ownerAuthor, ownerTitle }) => [machineName, ownerAuthor, ownerTitle];
+  assert.deepEqual((await c.caller.list()).map(split), [['box@lab', HM, 'zzy#1948']], '含 @ 的机器名照常拆出不含 @ 的 ownerTitle');
+  // 持有方把机器名从 box@lab 改成 box：另一台还登记着 box@lab@zzy#1948，本机不能把 lab@ 当成好友昵称。
+  other.stop();
+  inject('box');
+  await c.caller.tick();
+  const [row] = await c.caller.list();
+  assert.deepEqual([row.name, row.machineName, row.ownerAuthor, row.ownerTitle], ['box@lab@zzy#1948', undefined, undefined, undefined]);
+});
+
 test('a proxy whose name is borrowed from another machine that holds a different key of the same holder lists with its name alone (a borrowed name from the same key keeps the split fields: see the naming test)', async t => {
   const world = worldFake(), h = await holderOf(t, world);
   const c = await callerOf(t, world, { friends: [channel({ author: XS })] });
