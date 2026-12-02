@@ -1,14 +1,16 @@
 // 把本机的 Agent 借给好友（coda#3130）的出借端：授权、定向目录、好友桥、撤权。借用端网关（coda/agent-gateway@1）与界面不在这里。
 //
 // - 授权：授权表（rpc-store 的 grants.json）里的 Agent 类行，把本机一条 coda/agent@1 记录借给一台好友机器（受授的是那台的机器钥匙，不是好友的作者）。
-//   首发只借 Claude（spec.agent 为 claude-sdk），别的拒绝。用 `coda self agents.list|agents.grant|agents.revoke` 读写。
+//   首发只借 Coda 自己提供的 Claude（条目的 plugin 是 coda、spec.agent 为 claude-sdk），别的拒绝；好友桥没就绪（启动失败）时不授出。用 `coda self agents.list|agents.grant|agents.revoke` 读写。
 // - 定向目录：每台受授机器一条 friends/rpc-agents，本机机器钥匙签，受众恰是那台的机器钥匙；列出授给它的 Agent（授权号与那条 Agent 记录的 spec），
 //   并写明本机好友桥记录的 ID。授出、撤销与 Agent 记录变化时重发或撤回；发不出去的记下来，Accord 变化与定时兜底时再补。
+//   Agent 记录没订阅上的，定时重试，订阅上后把有效授权的目录全核对一遍。
 // - 好友桥：本插件持有一条 friends/agent-bridge@1（key local），对好友开放四条流 acp-out、acp-in、project-in、project-out。来访者只认宿主给的
 //   `ctx.caller.friend.machine`；请求带的授权号须是授给这台机器、没撤、由本机此刻的机器钥匙授出的那份。通过后以本插件身份开那份授权指向的
 //   coda/agent@1 记录的同名流（lend 权限组），查询串里 `grant` 填这份授权号，其余参数照转；请求体与响应体原样双向转，任一方走了另一方随之放手。
 // - 撤权：先把授权持久标为已撤（之后的新连接读到就拒），再中止这份授权正在转的流，然后调 coda/agent@1 的 `forget({ grant })`（寻址这份授权指向的那条
 //   Agent 记录，记录不在的 not_found 照收），最后重发或撤回定向目录。启动时对每份已撤的授权重放一次 forget。
+//   好友表里原来有的机器不见了（移除了它的最后一条通道，或拉黑后通道不再带它的 machine）：授给它的每份授权照这样撤，判断同远程执行授权的失效。
 // - 列出（好友页的 Agent 授权行读它）：每份授权的状态从此刻的桥与同步情况得出、不另存：桥上有这份授权的活连接（开着的 acp-out）是 `inUse`；
 //   受授机器的目录还没跟上是 `catalog_pending` 带 `catalogError`；撤了而 forget 没做成的带 `cleanup: "incomplete"` 与 `cleanupError`，重放做成了就去掉。
 import { isDeepStrictEqual } from 'node:util';
@@ -21,6 +23,8 @@ const ACCORD = { kind: 'coda/accord@1', id: 'local' };
 export const AGENT = 'coda/agent@1', BRIDGE = 'friends/agent-bridge@1', BRIDGE_KEY = 'local';
 // 首发能借出的 Agent（coda/agent@1 的 spec.agent）。
 export const LENDABLE = Object.freeze(['claude-sdk']);
+// 能借出的 Agent 记录：本机持有、Coda 自己写的（条目的 plugin 是持有它的插件，Coda 自己的为 coda；别的插件也能实现 coda/agent@1，spec 是它自报的）、spec.agent 在 LENDABLE 里。
+const lendable = entry => entry?.local === true && entry.plugin === 'coda' && LENDABLE.includes(entry.spec?.agent);
 // 桥的四条流；请求方带请求体的两条（write 形状）。
 export const BRIDGE_STREAMS = Object.freeze(['acp-out', 'acp-in', 'project-in', 'project-out']);
 export const WRITES = new Set(['acp-in', 'project-in']);
@@ -32,7 +36,8 @@ const message = e => String(e?.message ?? e);
  * 定向目录或 forget 没做成用 `onError` 报出（默认写到 stderr），目录留待下次补；授予、撤销时没做成的也写进它们的返回。
  */
 export function createLending(coda, { store, signRpc, retractRpc, onAccord, now = Date.now, timers = globalThis, pollMs = POLL_MS, onError = e => console.error(e.message) } = {}) {
-  let stopped = false, bridgeId = null, timer = null, chain = Promise.resolve();
+  // `ready`：桥记录建好、四条流都登记上；`down`：没就绪的那个启动错误。`watched`：已订阅本机 Agent 记录的变化。`lastMachines`：上次看到的好友表里的机器。
+  let stopped = false, bridgeId = null, timer = null, chain = Promise.resolve(), ready = false, down = null, watched = false, lastMachines = null;
   const handles = [];
   const active = new Map(); // 请求带的授权号 → 正在转的流各自的 AbortController
   const connected = new Map(); // 授权号 → 桥上开着的 acp-out 条数
@@ -45,7 +50,13 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     let accord = null;
     try { accord = await coda.get(ACCORD); } catch { /* 没有 Accord：没有身份 */ }
     const friends = Array.isArray(accord?.status?.friends) ? accord.status.friends : [];
-    return { machine: machineOf(accord), bound: new Set(friends.filter(friend => statusOf(friend) === 'bound' && isAuthor(friend.machine)).map(friend => friend.machine)) };
+    return { machine: machineOf(accord), bound: new Set(friends.filter(friend => statusOf(friend) === 'bound' && isAuthor(friend.machine)).map(friend => friend.machine)),
+      listed: machinesOf(accord) };
+  }
+  // 好友表里各通道带着的机器；好友表读不出时是 null，不拿它判撤权。
+  function machinesOf(accord) {
+    const friends = accord?.status?.friends;
+    return Array.isArray(friends) ? new Set(friends.map(friend => friend?.machine).filter(isAuthor)) : null;
   }
   // 本机自己的那条 Agent 记录；没有（或不是本机的）给 null。
   async function agentRecord(id) {
@@ -72,7 +83,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     const agents = [];
     for (const row of rows) {
       const record = await agentRecord(row.agent);
-      if (record) agents.push({ grant: row.id, spec: record.spec });
+      if (lendable(record)) agents.push({ grant: row.id, spec: record.spec });
     }
     const id = agentsId(grantee);
     if (!agents.length) { await retractRpc({ kind: KIND_AGENTS, id, author: machine }); return; }
@@ -88,6 +99,36 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     }
   }
   const retry = () => { for (const grantee of dirty.keys()) syncCatalog(grantee); };
+  // 这些授权里有效的，所在的目录各同步一次。
+  const syncGrantees = rows => { for (const grantee of new Set(rows.filter(row => row.revokedAt === undefined).map(row => row.grantee))) syncCatalog(grantee); };
+
+  // 本机 Agent 记录变了（模型、名字）或没了：指向它的授权所在的目录重发。订阅不上的写日志，定时重试（见 tick）。
+  async function watchAgents() {
+    try {
+      const handle = await coda.watch(AGENT, ({ id }) => { store.listAgentGrants().then(all => syncGrantees(all.filter(row => row.agent === id)), onError); });
+      if (stopped) return void handle?.dispose?.();
+      handles.push(handle);
+      watched = true;
+    } catch (e) { onError(new Error(`没能订阅本机 Agent 记录的变化（${message(e)}），借出 Agent 的目录定时重试订阅`, { cause: e })); }
+  }
+  // 定时兜底：补没跟上的目录；没订阅上 Agent 记录的再试，订阅上了把所有有效授权的目录核对一遍（内容没变的不重发）。
+  async function tick() {
+    retry();
+    if (watched) return;
+    await watchAgents();
+    if (watched) syncGrantees(await store.listAgentGrants());
+  }
+
+  // 本机 Accord 变了：补没跟上的目录；好友表里原来有的机器不见了，授给它的每份授权按撤销撤掉（落盘、断流、forget、撤回目录）。
+  function onAccordChange({ type, entry } = {}) {
+    const listed = machinesOf(type === 'DELETED' ? null : entry);
+    if (listed && lastMachines) for (const gone of lastMachines) if (!listed.has(gone)) dropMachine(gone).catch(onError);
+    if (listed) lastMachines = listed;
+    retry();
+  }
+  async function dropMachine(machine) {
+    for (const row of await store.listAgentGrants()) if (row.revokedAt === undefined && row.grantee === machine) await revoke({ grant: row.id });
+  }
 
   // ---- 授予、撤销与列出 ----
 
@@ -100,11 +141,12 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
 
   async function grant({ machine, agent } = {}) {
     if (stopped) throw fail('interrupted', '好友网关已停止');
+    if (!ready) throw fail('service_unavailable', down ? `好友桥没能启动（${message(down)}），现在不能授出` : '好友桥还在启动，稍后再授');
     if (!isAuthor(machine)) throw fail('invalid_input', 'machine 须是好友那台的机器钥匙（ed25519:…）');
     if (typeof agent !== 'string' || !agent) throw fail('invalid_input', `agent 须是本机一条 ${AGENT} 记录的 ID`);
     const record = await agentRecord(agent);
     if (!record) throw fail('not_found', `本机没有 Agent 记录 ${agent}`);
-    if (!LENDABLE.includes(record.spec?.agent)) throw fail('invalid_input', `现在只能借出 ${LENDABLE.join('、')}，这条是 ${record.spec?.agent ?? '未知 Agent'}`);
+    if (!lendable(record)) throw fail('invalid_input', `现在只能借出 Coda 提供的 ${LENDABLE.join('、')}，这条是 ${record.plugin} 提供的 ${record.spec?.agent ?? '未知 Agent'}`);
     const me = await identity();
     if (!isAuthor(me.machine)) throw fail('invalid_state', '读不出本机的机器钥匙，不能授权');
     if (!me.bound.has(machine)) throw fail('invalid_input', '这不是已互认的好友机器');
@@ -139,7 +181,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
 
   const list = async () => ({ grants: (await store.listAgentGrants()).map(describe) });
   // 授出时能选的：本机能借出的 Agent 记录。
-  const targets = async () => (await coda.list(AGENT, { scope: 'local' })).filter(entry => entry.local === true && LENDABLE.includes(entry.spec?.agent))
+  const targets = async () => (await coda.list(AGENT, { scope: 'local' })).filter(lendable)
     .map(entry => ({ id: entry.id, title: entry.spec.title || entry.spec.agent }));
 
   // ---- 好友桥 ----
@@ -159,7 +201,7 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     };
     try {
       const row = isAuthor(friend) ? await store.getAgentGrant(input.grant) : null;
-      const ok = row && row.revokedAt === undefined && row.grantee === friend && row.holder.machine === (await identity()).machine;
+      const ok = row && row.revokedAt === undefined && row.grantee === friend && row.holder.machine === (await identity()).machine && lendable(await agentRecord(row.agent));
       if (!ok || stopped || controller.signal.aborted) throw refused();
       const { grant, ...rest } = input, both = AbortSignal.any([signal, controller.signal]);
       const upstream = await coda.openStream({ kind: AGENT, id: row.agent }, name, { search: `?${new URLSearchParams({ ...rest, grant: row.id })}`, signal: both,
@@ -180,20 +222,19 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
     // 测试与诊断用：此刻正在转的流有几条。
     streams: () => [...active.values()].reduce((sum, one) => sum + one.size, 0),
     async start() {
-      ({ id: bridgeId } = await coda.put({ kind: BRIDGE, key: BRIDGE_KEY }, { spec: {} }));
-      for (const name of BRIDGE_STREAMS) handles.push(await coda.stream(BRIDGE, name, (request, ctx) => bridge(name, request, ctx)));
+      try {
+        ({ id: bridgeId } = await coda.put({ kind: BRIDGE, key: BRIDGE_KEY }, { spec: {} }));
+        for (const name of BRIDGE_STREAMS) handles.push(await coda.stream(BRIDGE, name, (request, ctx) => bridge(name, request, ctx)));
+      } catch (e) { down = e; throw e; }
+      ready = true;
       if (stopped) return;
+      ({ listed: lastMachines } = await identity());
       const rows = await store.listAgentGrants();
       for (const row of rows) if (row.revokedAt !== undefined) await forget(row);
       for (const grantee of new Set(rows.map(row => row.grantee))) await syncCatalog(grantee);
-      if (onAccord) handles.push(onAccord(retry));
-      // Agent 记录变了（模型、名字）或没了：指向它的授权所在的目录重发。
-      try {
-        handles.push(await coda.watch(AGENT, ({ id }) => {
-          store.listAgentGrants().then(all => { for (const grantee of new Set(all.filter(row => row.agent === id).map(row => row.grantee))) syncCatalog(grantee); }, onError);
-        }));
-      } catch { /* 读不了 Agent 记录：目录只在授出、撤销时跟上 */ }
-      timer = timers.setInterval(retry, pollMs);
+      if (onAccord) handles.push(onAccord(onAccordChange));
+      await watchAgents();
+      timer = timers.setInterval(() => { tick().catch(onError); }, pollMs);
       timer?.unref?.();
     },
     stop() {

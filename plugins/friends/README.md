@@ -195,15 +195,18 @@ coda#3130。出借端：授权、定向目录、好友桥、撤权，在好友�
   每行的状态都取自 `agents.list`，不另存：「使用中」（这份授权在好友桥上此刻有开着的 `acp-out`，行下写「使用中 · Agent · 好友机器」）、「目录待同步」（`catalog_pending`，写原因）、「清理没完成」（撤了而 `forget` 没做成，写原因；重放做成了就不再列）、「可用」。详情开着时每 5 秒重读一次。
 
 - **授权**：`coda self agents.grant '{"machine":"ed25519:…","agent":"<本机 coda/agent@1 记录 ID>"}'` 把本机一条 Agent 记录借给一台已互认的好友机器（受授的是好友那台的机器钥匙，好友表每项的 `machine`；不是好友的作者）。
-  首发只借 Claude（记录的 `spec.agent` 是 `claude-sdk`），别的 Agent、别台的记录、没互认的机器都拒绝。同一台机器、同一条记录已有没撤的授权就原样给回那一份。
+  首发只借 Coda 自己提供的 Claude（条目的 `plugin` 是 `coda`、记录的 `spec.agent` 是 `claude-sdk`；别的插件也能实现 `coda/agent@1`，`spec` 是它自报的，不算），别的 Agent、别台的记录、没互认的机器都拒绝；列出、目录、好友桥按同一条判断。同一台机器、同一条记录已有没撤的授权就原样给回那一份。
+  好友桥没就绪（桥记录没建好或四条流没登记全）时一律 `service_unavailable`，原因里写启动失败的错误，不落盘、不发目录；`agents.list`、`agents.revoke` 照常可用。
   返回的 `status` 是 `available`；受授机器的定向目录还没跟上时是 `catalog_pending`，`catalogError` 写明原因（正文超过网关或 Accord 上限、重试也发不出去的会写明），授权照样已落盘，目录照常补发。
   授权存在 `rpc/grants.json` 里，是 Agent 类的一行（`type: "agent"`）：除了授权号、授予时本机的机器钥匙、授予与撤销时刻，只有受授机器钥匙（`grantee`）与 Agent 记录 ID（`agent`）。`coda self agents.list` 列出全部（撤了的也在），每行的 `status`、`catalogError`、`inUse`、`cleanup`、`cleanupError` 同上面界面的几种状态。
 - **定向目录**：每台受授机器一条 `friends/rpc-agents`，本机机器钥匙签，受众恰是那台的机器钥匙：`{ v: 1, holder, grantee, bridge, agents: [{ grant, spec }] }`，`spec` 是那条 `coda/agent@1` 记录的 spec（与协议包 `coda/agent-gateway@1` 的 `Target.spec` 同形），`bridge` 是本机好友桥记录的 ID。
   授出、撤销、Agent 记录变了（模型、名字）或没了时重发或撤回；发不出去（读不出机器钥匙等）的记下来，Accord 变化与每 15 秒兜底时再补。
+  订阅不上本机 Agent 记录的变化时写日志，每 15 秒的兜底重试订阅，订阅上后把所有有效授权的目录核对一遍（内容没变的不重发）。
 - **好友桥**：本机一条 `friends/agent-bridge@1`（key `local`），只对好友开放四条流 `acp-out`、`acp-in`、`project-in`、`project-out`（`friendStreams`），参数同 `coda/agent@1` 的同名流、另加必填的 `grant`。
   只认宿主给的 `ctx.caller.friend.machine`（请求里自报的身份不算）：`grant` 须是授给这台机器、没撤、由本机此刻的机器钥匙授出的那份，否则 `forbidden`、`effects: none`，什么也不开。
   通过后以本插件身份（`lend`）开那份授权指向的 `coda/agent@1` 记录的同名流，查询串的 `grant` 填这份授权号，`participant`、`connection`、`turn` 照转；请求体与响应体原样双向转，读的一方取消、来访者走了、上游断了，另一头随之放手。整台机器同时只借给一个好友、工作目录按授权分开，由 Coda 判。
 - **撤权**：`coda self agents.revoke '{"grant":"…"}'`。先把授权落盘为已撤（之后的新连接读到就拒），再中止这份授权正在转的流，然后调 `coda/agent@1` 的 `forget({ grant })`（寻址那条 Agent 记录；记录已不在的 `not_found` 当作清过了），最后撤回或重发定向目录。
+  好友表里原来有的机器不见了（移除了它的最后一条通道，或拉黑后通道不再带它的 `machine`；判断同远程执行授权的失效）：授给它的每份授权照这条路径撤掉，同一台还有别的通道就不撤；之后同一把机器钥匙重新互认，旧授权也不再生效，要重新授出。
   `forget` 别的失败时撤销与目录撤回照旧，返回里多 `cleanup: "incomplete"` 与 `cleanupError`（原因，并说明下次启动会重放）；每次启动对所有已撤的 Agent 授权重放一次 `forget`。
 - **借用端网关**：本机一条 `coda/agent-gateway@1`（key `local`，ID 由 Coda 按插件、种类、key 派生，重启不变），`spec` 为 `{}`，`status.catalogRevision` 是当前目录（目标列表）的 sha256 前 32 位，目录变了才换，不含目录正文。
   - `catalog`：读 Accord 里的 `friends/rpc-agents`，只取验得过的（受众恰是本机机器钥匙、正文的 `grantee` 是本机、`holder` 是签它的作者、记录 ID 对得上），且持有方是此刻已互认、没冲突的好友机器（拉黑、移除的不算）。每条的每个 `agents[]` 项一个目标：`id` 是 sha256(`friends/agent-target\0` + 持有机钥匙 + `\0` + 授权号) 排成的小写 UUID（同一份授权总是同一个，换授权就换），`location` 是「好友 · 昵称 · 机器」（昵称同好友页的公钥展示名，机器名同好友详情里那条连接的名字），`spec` 照目录原样。每个目标先按协议包里 `catalog` 结果的 schema（Coda 校验结果用的同一个）单独校验，不合规的跳过、写日志（哪位好友、哪份授权、错在哪），一位好友发来的坏项不会让整个目录被 Coda 拒掉。至多 500 个，超出的截掉、写日志。Accord 变化通知（互认、拉黑、移除）时当场重算，Accord 记录的增删改由每 15 秒的兜底跟上。

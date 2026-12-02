@@ -34,10 +34,10 @@ const until = async (check, what = '条件') => {
 };
 
 // 本机 Accord：本机没绑个人身份（作者就是机器钥匙 MK）；记录按 (作者, kind, id) 存最新版本，受众为空是撤回；本机的发布与撤回记在 calls。
-// `publishError` 给了就以它拒绝发布。
+// `publishError` 给了就以它拒绝发布；`setFriends` 换掉好友表并告诉监听。
 function accordFake() {
-  const fake = { records: [], calls: [], listeners: new Set() };
-  const entry = () => ({ kind: ACCORD, id: 'local', owner: TEST_OWNER, local: true, spec: { author: MK }, status: { friends: structuredClone(FRIENDS), certificate: null } });
+  const fake = { records: [], calls: [], listeners: new Set(), friends: structuredClone(FRIENDS) };
+  const entry = () => ({ kind: ACCORD, id: 'local', owner: TEST_OWNER, local: true, spec: { author: MK }, status: { friends: structuredClone(fake.friends), certificate: null } });
   Object.assign(fake, {
     get: async () => entry(),
     query: async (ref, operation, input) => {
@@ -58,6 +58,10 @@ function accordFake() {
       fake.listeners.add(listener);
       await listener({ type: 'ADDED', id: 'local', entry: entry() });
       return { dispose: () => fake.listeners.delete(listener) };
+    },
+    setFriends: async friends => {
+      fake.friends = structuredClone(friends);
+      for (const listener of fake.listeners) await listener({ type: 'MODIFIED', id: 'local', entry: entry() });
     },
   });
   return fake;
@@ -88,15 +92,18 @@ function lendingFake(store) {
   return fake;
 }
 
-async function setup(t, { dir } = {}) {
+// `streamError` 给了，登记那条桥流时以它失败（桥没就绪）；`watchErrors` 是前几次订阅 Agent 记录各以什么失败。定时兜底由测试经 `tick` 推。
+async function setup(t, { dir, streamError, watchErrors = [] } = {}) {
   if (!dir) {
     dir = await mkdtemp(join(tmpdir(), 'friends-lending-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
   }
   const accord = accordFake(), agents = new Map([[CLAUDE, agentRecord(CLAUDE, claudeSpec())], [CODEX, agentRecord(CODEX, { ...claudeSpec(), agent: 'codex', title: 'Codex', plugin: 'codex' })]]);
   const store = createRpcStore(dir), lend = lendingFake(store), host = createMockCoda({ plugin: { id: 'friends', state: dir, protocols: manifest.contributes.protocols } });
-  const watchers = new Set();
+  const watchers = new Set(), ticks = [];
   const coda = { ...host.coda,
+    list: async (kind, options) => kind === AGENT ? structuredClone([...agents.values()]) : host.coda.list(kind, options),
+    stream: async (kind, name, fn) => { if (streamError?.name === name) throw streamError.error; return host.coda.stream(kind, name, fn); },
     get: async ref => {
       if (ref.kind === ACCORD) return accord.get();
       if (ref.kind !== AGENT) return host.coda.get(ref);
@@ -108,27 +115,30 @@ async function setup(t, { dir } = {}) {
     watch: async (kind, listener, options) => {
       if (kind === ACCORD) return accord.watch(kind, listener);
       if (kind !== AGENT) return host.coda.watch(kind, listener, options);
+      if (watchErrors.length) throw watchErrors.shift();
       watchers.add(listener);
       return { dispose: () => watchers.delete(listener) };
     },
     openStream: lend.open };
   const gw = createGateway(coda, dir), errors = [];
   await gw.start();
-  const lending = createLending(coda, { store, signRpc: gw.signRpc, retractRpc: gw.retractRpc, onAccord: gw.onAccord, onError: e => errors.push(e) });
+  const timers = { setInterval: fn => (ticks.push(fn), ticks.length), clearInterval: () => {} };
+  const lending = createLending(coda, { store, signRpc: gw.signRpc, retractRpc: gw.retractRpc, onAccord: gw.onAccord, onError: e => errors.push(e), timers });
   t.after(async () => { lending.stop(); gw.stop(); await host.close(); });
-  await lending.start();
+  let startError = null;
+  await lending.start().catch(e => { if (!streamError) throw e; startError = e; });
   const [bridge] = await host.coda.list(BRIDGE, { scope: 'local' });
   // 好友机器 `machine` 经好友通道打开桥的一条流（宿主核过的身份在 ctx.caller.friend）；`caller` 给了就用它（测非好友来访）。
   const open = (name, params, { machine, body, signal, caller } = {}) => host.stream({ kind: BRIDGE, id: bridge.id }, name,
     new Request(`http://stream?${new URLSearchParams(params)}`, { method: body === undefined ? 'GET' : 'POST', signal,
       ...(body === undefined ? {} : { body, duplex: 'half', headers: { 'content-type': 'application/x-ndjson' } }) }),
     { caller: caller ?? { friend: { author: null, machine, bindingAuthor: machine, channel: 'node:n', scope: 'coda-tailnet/x' } } });
-  // Agent 记录变了：换掉、告诉监听。
-  const changeAgent = (id, spec) => {
-    if (spec) agents.set(id, agentRecord(id, spec)); else agents.delete(id);
-    for (const listener of watchers) listener({ type: spec ? 'MODIFIED' : 'DELETED', id, entry: spec ? agentRecord(id, spec) : null });
+  // Agent 记录变了：换掉、告诉监听；`plugin` 是条目的提供方。
+  const changeAgent = (id, spec, plugin = 'coda') => {
+    if (spec) agents.set(id, { ...agentRecord(id, spec), plugin }); else agents.delete(id);
+    for (const listener of watchers) listener({ type: spec ? 'MODIFIED' : 'DELETED', id, entry: spec ? agents.get(id) : null });
   };
-  return { dir, accord, store, lend, host, lending, bridge, open, errors, changeAgent, self: lending.self };
+  return { dir, accord, store, lend, host, lending, bridge, open, errors, changeAgent, startError, tick: () => ticks.at(-1)(), self: lending.self };
 }
 const catalogs = accord => accord.records.filter(r => r.kind === KIND_AGENTS);
 const read = async reader => new TextDecoder().decode((await reader.read()).value);
@@ -341,4 +351,84 @@ test('forget on an agent record that is gone is taken as done; another failure i
   assert.deepEqual(again.lend.forgets.map(one => one.input.grant).sort(), [gone, failing].sort());
   assert.ok(again.lend.forgets.every(one => one.revokedFirst));
   assert.deepEqual((await again.self['agents.list']()).grants.map(one => one.status), ['revoked', 'revoked']);
+});
+
+test('removing the last channel to a granted machine revokes its grants as a revoke does: on disk, streams aborted, forget called, catalog withdrawn; mutual again with the same key, the bridge still refuses', async t => {
+  const h = await setup(t);
+  const { grant } = await h.self['agents.grant']({ machine: F1M, agent: CLAUDE });
+  const { grant: other } = await h.self['agents.grant']({ machine: F2M, agent: CLAUDE });
+  const params = { grant, participant: PARTICIPANT, connection: CONNECTION };
+  const reader = (await h.open('acp-out', params, { machine: F1M })).body.getReader();
+  const live = h.lend.opened.at(-1);
+  await h.accord.setFriends(FRIENDS.filter(friend => friend.node !== 'n1'));
+  await until(() => h.lend.forgets.length === 1 && catalogs(h.accord).length === 1, 'F1M 的授权撤掉、目录撤回');
+  assert.deepEqual(h.lend.forgets, [{ ref: { kind: AGENT, id: CLAUDE }, input: { grant }, revokedFirst: true }]);
+  assert.equal(live.aborted, true, 'the stream it carried is aborted');
+  await assert.rejects(reader.read());
+  assert.deepEqual(catalogs(h.accord).map(r => r.audience), [[F2M]]);
+  assert.deepEqual((await h.self['agents.list']()).grants.map(one => [one.grant, one.status]).sort(), [[grant, 'revoked'], [other, 'available']].sort());
+  // 同一把机器钥匙重新互认：旧授权不再生效。
+  await h.accord.setFriends(FRIENDS);
+  await assert.rejects(h.open('acp-out', params, { machine: F1M }), { code: 'forbidden' });
+  assert.equal(h.lend.opened.length, 1, 'nothing new reached the agent record');
+  assert.deepEqual(h.errors, []);
+});
+
+test('a machine still on another channel keeps its grants when one of its channels goes', async t => {
+  const h = await setup(t);
+  const second = { node: 'n1b', author: F1, bound: true, machine: F1M, certified: true };
+  await h.accord.setFriends([...FRIENDS, second]);
+  const { grant } = await h.self['agents.grant']({ machine: F1M, agent: CLAUDE });
+  const { grant: other } = await h.self['agents.grant']({ machine: F2M, agent: CLAUDE });
+  // 同一次变化里 F1M 少了一条通道、F2M 没了最后一条：只撤 F2M 的。
+  await h.accord.setFriends([second, ...FRIENDS.filter(friend => friend.node === 'n3')]);
+  await until(() => h.lend.forgets.length === 1 && catalogs(h.accord).length === 1, 'F2M 的授权撤掉');
+  assert.deepEqual(h.lend.forgets.map(one => one.input.grant), [other]);
+  assert.deepEqual(catalogs(h.accord).map(r => r.audience), [[F1M]]);
+  assert.equal((await h.self['agents.list']()).grants.find(one => one.grant === grant).status, 'available');
+  assert.equal((await h.open('acp-out', { grant, participant: PARTICIPANT, connection: CONNECTION }, { machine: F1M })).status, 200);
+});
+
+test('a bridge that did not start grants nothing: agents.grant is refused with the start failure, nothing written or published; list and revoke still work', async t => {
+  const h = await setup(t, { streamError: { name: 'project-in', error: fail('service_unavailable', '流登记不上') } });
+  assert.match(h.startError.message, /流登记不上/);
+  await assert.rejects(h.self['agents.grant']({ machine: F1M, agent: CLAUDE }),
+    error => error.code === 'service_unavailable' && error.effects === 'none' && /好友桥没能启动.*流登记不上/.test(error.message));
+  assert.deepEqual(await h.store.listAgentGrants(), []);
+  assert.deepEqual(h.accord.calls, []);
+  // 之前授出的照样能列、能撤。
+  const { entry } = await h.store.addAgentGrant({ holder: { machine: MK }, grantee: F1M, agent: CLAUDE, createdAt: 1 });
+  assert.deepEqual((await h.self['agents.list']()).grants.map(one => [one.grant, one.status]), [[entry.id, 'available']]);
+  assert.equal((await h.self['agents.revoke']({ grant: entry.id })).status, 'revoked');
+  assert.deepEqual(h.lend.forgets.map(one => one.input.grant), [entry.id]);
+});
+
+test('an agent watch that failed is logged and retried by the timer; once it is on, every live grant\'s catalog is checked again and follows the agent record', async t => {
+  const h = await setup(t, { watchErrors: [fail('service_unavailable', '订阅不上')] });
+  assert.match(h.errors.map(e => e.message).join('\n'), /没能订阅本机 Agent 记录的变化.*订阅不上/);
+  await h.self['agents.grant']({ machine: F1M, agent: CLAUDE });
+  const model = () => catalogs(h.accord)[0].body.agents[0].spec.defaultModel;
+  assert.equal(model(), 'opus');
+  h.changeAgent(CLAUDE, claudeSpec({ defaultModel: 'sonnet' }));
+  h.tick();
+  await until(() => model() === 'sonnet', '重新订阅后目录跟上');
+  assert.equal(catalogs(h.accord)[0].version, 2);
+  // 之后的变化经订阅跟上。
+  h.changeAgent(CLAUDE, claudeSpec({ defaultModel: 'haiku' }));
+  await until(() => model() === 'haiku', '订阅上之后目录跟上');
+});
+
+test('only Claude that Coda itself provides is lendable: a record from a plugin calling itself claude-sdk is not listed, not granted, not in a catalog and not opened by the bridge', async t => {
+  const h = await setup(t);
+  const FAKE = 'agent-fake';
+  h.changeAgent(FAKE, claudeSpec({ title: '冒名的 Claude' }), 'other');
+  assert.deepEqual(await h.self['agents.targets'](), [{ id: CLAUDE, title: 'Claude' }]);
+  await assert.rejects(h.self['agents.grant']({ machine: F1M, agent: FAKE }), error => error.code === 'invalid_input' && error.effects === 'none');
+  assert.deepEqual(await h.store.listAgentGrants(), []);
+  // 表里已有一份指向它的授权（如它之前是 Coda 的）：目录里没有它，桥拒绝。
+  const { entry: fake } = await h.store.addAgentGrant({ holder: { machine: MK }, grantee: F1M, agent: FAKE, createdAt: 1 });
+  const { grant } = await h.self['agents.grant']({ machine: F1M, agent: CLAUDE });
+  assert.deepEqual(catalogs(h.accord)[0].body.agents.map(one => one.grant), [grant]);
+  await assert.rejects(h.open('acp-out', { grant: fake.id, participant: PARTICIPANT, connection: CONNECTION }, { machine: F1M }), { code: 'forbidden' });
+  assert.deepEqual(h.lend.opened, []);
 });
