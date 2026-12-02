@@ -1,4 +1,4 @@
-// 群管理页：待处理群邀请、我的群聊（新建、改名、成员、邀请、退群）与全局拉黑名单。目录聚合视图（清单 directoryViews）：
+// 群管理页：待处理群邀请、收到的好友申请、我的群聊（新建、改名、成员与群内加好友、邀请、退群）与全局拉黑名单。目录聚合视图（清单 directoryViews）：
 // 页面只显示一台机器的数据，顶部可切到空间里别的机器；读写都发给那台机器上的好友对话模块（postMessage 带 { machine }，
 // 动作见 lib/group-view-bridge.mjs，回复 `{ type: 'reply', rid, ok, value | error }`）。
 // 群名、成员名、公钥、错误信息等外来文字一律用 DOM API / textContent 渲染，从不拼 HTML。
@@ -13,6 +13,8 @@ const NO_IDENTITY = '这台机器还没有绑定个人身份，暂无群聊可�
 const HISTORY_HINT = '接受加入后可见邻居保留的历史消息';
 const LEAVE_HINT = '退群不解散群、不影响已拉入的人；重新加入需要再被邀请一次。';
 const TIMEOUT = '请求已发出但响应超时，结果待确认，请刷新核对';
+const NO_SEAL = '当前客户端版本不支持群内免扫码同意好友申请，请升级 Coda 客户端后再试。';
+const NO_CREDENTIAL = '请在保存该网络管理凭据的 Mac 或 iPhone 上打开同一申请并同意。';
 const BLOCK_HINT = '拉黑将拦截该公钥的全部好友入口、隐藏其发言并不再转发，不代替移除好友。';
 
 const machines = (Array.isArray(coda.machines) && coda.machines.length ? coda.machines : [coda.machine]).filter(m => typeof m?.id === 'string' && m.id);
@@ -74,6 +76,37 @@ async function act(type, input, done) {
   draw();
   return ok;
 }
+// 同意好友申请：向当前这台取最新核验的申请原件，交客户端原生 sealFriendInvite 验签并封邀请（凭据不出客户端），
+// 再把封套回交给同一台后端；中途切了机器也只提交给原机器，不动别台的页面状态。无凭据或取消都不丢申请。
+async function approveFriend(group, requestId) {
+  if (ui.busy) return;
+  if (typeof window.coda?.sealFriendInvite !== 'function') return complain(NO_SEAL);
+  const machine = current;
+  ui.busy = true;
+  ui.notice = null;
+  draw();
+  let notice;
+  try {
+    const { request } = await ask('friend-request-prepare', { group, requestId }, machine);
+    let envelope;
+    try { envelope = await window.coda.sealFriendInvite({ machine, request }); } catch (e) {
+      if (e?.code === 'not_found') notice = { kind: 'error', text: e.message || NO_CREDENTIAL };
+      else if (e?.code === 'canceled') notice = { kind: 'ok', text: '已取消，好友申请仍保留，可稍后再同意。' };
+      else notice = { kind: 'error', text: `${e?.message ?? e}` };
+    }
+    if (envelope) {
+      await ask('friend-request-approve', { group, requestId, envelope }, machine);
+      notice = { kind: 'ok', text: '已发送加密好友邀请，等待对方自动连接' };
+    }
+  } catch (e) { notice = { kind: 'error', text: e?.timeout ? TIMEOUT : `${e?.message ?? e}` }; }
+  ui.busy = false;
+  if (machine === current) {
+    ui.notice = notice;
+    seen = '';
+    await load();
+  }
+  draw();
+}
 function switchMachine(id) {
   if (!machines.some(m => m.id === id) || id === current) return;
   Object.assign(ui, { data: null, error: null, notice: null, loaded: false, open: null, renaming: null, leaving: null });
@@ -125,6 +158,23 @@ function invites(data) {
 }
 
 const LINK = { ready: '直连可达', pending: '查名片中', no_card: '待同步名片', none: '非直连' };
+const FRIEND = { friend: '已互为好友', no_inbox_key: '等待对方同步收件密钥', outgoing: '已发送申请，等待对方同意', connecting: '正在建立直连…',
+  invited: '已同意，等待对方连接', incoming: '对方申请加你', expired: '申请已过期', conflict: '直连通道冲突，没有建立好友' };
+const SENT = { already_friend: '你们已经是好友', incoming_pending: '对方已先申请加你，请在「收到的好友申请」里同意', outgoing: '已有一条申请在等待对方同意' };
+function sendRequest(info, member) {
+  return act('friend-request-send', { group: info.group, targetAuthor: member.author }, value => SENT[value.result.status] ?? '好友申请已发出，等待对方同意');
+}
+function friendLine(data, info, member) {
+  const state = member.friend;
+  if (!info.active || member.self || member.blocked || !state) return null;
+  const off = ui.busy || !data.certActive;
+  return h('div', { class: 'line friend' },
+    FRIEND[state.status] ? h('span', { class: `badge${state.status === 'friend' ? ' ok' : state.status === 'conflict' ? ' off' : ''}` }, FRIEND[state.status]) : null,
+    state.status === 'none' ? button('加好友', () => sendRequest(info, member), { disabled: off }) : null,
+    state.status === 'expired' || state.status === 'conflict' ? button('重新发起', () => sendRequest(info, member), { disabled: off }) : null,
+    state.status === 'incoming' ? button('同意加好友', () => approveFriend(state.group ?? info.group, state.requestId), { disabled: off }) : null,
+    state.status === 'conflict' && state.error ? h('span', { class: 'hint' }, state.error) : null);
+}
 function members(data, info) {
   return info.members.map(member => {
     const peers = info.neighbors[member.author];
@@ -137,8 +187,24 @@ function members(data, info) {
         h('span', { class: 'spacer' }),
         member.self || member.blocked ? null : button('拉黑', () => act('groupBlock', { author: member.author }, '已拉黑'), { kind: 'danger', disabled: ui.busy })),
       h('div', { class: 'hint mono' }, `${shortAuthor(member.author)} · 机器 …${tail(member.machine)}`),
+      friendLine(data, info, member),
       peers ? h('div', { class: 'hint' }, peers.length ? `公布的群内邻居：${names(peers)}` : '没有公布群内邻居') : null);
   });
+}
+
+function requests(data) {
+  const list = data.groups.filter(info => info.active).flatMap(info => (info.incoming ?? []).map(one => ({ info, one })));
+  if (!list.length) return null;
+  return h('section', {},
+    h('h2', { class: 'sec' }, '收到的好友申请', h('span', { class: 'count' }, String(list.length))),
+    h('ul', { class: 'cards' }, list.map(({ info, one }) => h('li', { class: 'card' },
+      h('div', { class: 'name' }, one.name || shortAuthor(one.requester)),
+      h('div', { class: 'hint mono' }, shortAuthor(one.requester)),
+      h('div', { class: 'hint' }, `来自群「${info.title}」· 有效至 ${when(one.expires)}`),
+      h('div', { class: 'line' },
+        button('同意加好友', () => approveFriend(info.group, one.requestId), { disabled: ui.busy || !data.certActive }),
+        button('忽略', () => act('friend-request-dismiss', { group: info.group, requestId: one.requestId },
+          value => (value.result?.dismissed === false ? '这条好友申请已在别处处理，已刷新为最新状态' : '已忽略该好友申请')), { kind: 'quiet', disabled: ui.busy }))))));
 }
 
 function inviting(data, info) {
@@ -220,7 +286,7 @@ function blocklist(data) {
 const page = h('div', { class: 'page' });
 function draw() {
   const data = ui.data, focused = [createInput, renameInput, blockInput].find(node => node === document.activeElement);
-  fill(page, status(data), data ? [invites(data), groups(data), blocklist(data)] : ui.loaded ? null : h('p', { class: 'hint' }, '正在读取…'));
+  fill(page, status(data), data ? [invites(data), requests(data), groups(data), blocklist(data)] : ui.loaded ? null : h('p', { class: 'hint' }, '正在读取…'));
   focused?.focus();
 }
 root.replaceChildren(page);

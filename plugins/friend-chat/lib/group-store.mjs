@@ -5,28 +5,32 @@
 // - state.json：临时文件 + rename 原子替换的易变状态 `{ v: 1, group, root, neighbors, peerCursors, pendingInvites, pendingLeavePeers, headSeq }`。
 // 每个群一条串行队列；一批的事件合成一块追加，追加或随后写 state.json 任一步失败，都把 events.ndjson 截回这批之前的长度、
 // 丢掉该群的内存状态（下次访问从磁盘重建），调用报错就一定没留下这批的任何事件。待决池只在内存，重启后靠重新同步补回。
+// 加好友的私密状态另存 `<stateDir>/roots/<rootHash>/friend-add-secrets.json`（0600，临时文件 + chmod + rename 原子替换，不进事件日志与 state.json）：
+// `{ v: 1, inboxKey, outgoingRequests, incomingRequests }`，inboxKey 是本机持群后端的长期 X25519 收件密钥对，两类申请按 requestId 存；
+// 本机发出的申请带一次性收件私钥 recipientPrivateKey，申请结案、取消、忽略或过期时由 closeOutgoingRequest 立即删掉并落盘。
 import { createHash } from 'node:crypto';
-import { appendFile, mkdir, readFile, readdir, rename, rm, truncate, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, readFile, readdir, rename, rm, truncate, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isAuthor } from '@coda-console/protocol/accord';
 import { invalidInput } from './envelope.mjs';
 import { GROUP_NEIGHBORS_KIND, MEMBERSHIP_TYPES, isGroupId, qualification, signerOf } from './group-events.mjs';
+import { generateX25519KeyPair } from './group-seal.mjs';
 import { createGroupState } from './group-state.mjs';
 
 const digest = text => createHash('sha256').update(text).digest('hex').slice(0, 24);
-const EVENTS = 'events.ndjson', STATE = 'state.json', NONE = new Set(), MEMBERSHIP = new Set(MEMBERSHIP_TYPES);
+const EVENTS = 'events.ndjson', STATE = 'state.json', SECRETS = 'friend-add-secrets.json', NONE = new Set(), MEMBERSHIP = new Set(MEMBERSHIP_TYPES);
 
 const corrupt = (line, reason) => new Error(`events.ndjson 第 ${line} 行损坏：${reason}`);
 const readOrNull = async path => {
   try { return await readFile(path); } catch (e) { if (e?.code === 'ENOENT') return null; throw e; }
 };
 
-/** 本机 selfRoot 在 stateDir 下的群组存储。同一群的操作按调用顺序串行。 */
-export function createGroupStore(stateDir, selfRoot) {
+/** 本机 selfRoot 在 stateDir 下的群组存储。同一群的操作按调用顺序串行，加好友的私密状态另一条串行。`now` 给私密状态的时间戳，测试注入。 */
+export function createGroupStore(stateDir, selfRoot, { now = Date.now } = {}) {
   if (!isAuthor(selfRoot)) throw new TypeError('selfRoot 不是合法的 Accord 公钥');
-  const base = join(stateDir, 'roots', digest(selfRoot), 'groups');
+  const rootDir = join(stateDir, 'roots', digest(selfRoot)), base = join(rootDir, 'groups');
   const loaded = new Map(), queues = new Map();
-  let counter = 0;
+  let counter = 0, secrets = null, secretQueue = Promise.resolve();
   const dirOf = group => join(base, digest(group));
 
   function serial(group, run) {
@@ -107,7 +111,72 @@ export function createGroupStore(stateDir, selfRoot) {
     return results;
   }
 
+  // 读私密状态；先删掉上次写入中断、没来得及 rename 的临时副本（其中可能有已销毁的私钥）。
+  async function loadSecrets() {
+    let names = [];
+    try { names = await readdir(rootDir); } catch (e) { if (e?.code !== 'ENOENT') throw e; }
+    for (const name of names) if (name.startsWith(`${SECRETS}.`) && name.endsWith('.tmp')) await rm(join(rootDir, name), { force: true });
+    return JSON.parse((await readOrNull(join(rootDir, SECRETS))) ?? 'null') ?? { v: 1, inboxKey: null, outgoingRequests: {}, incomingRequests: {} };
+  }
+
+  // 加好友私密状态的串行读改写：`change(state)` 返回 `{ result, dirty? }`，dirty 才落盘；落盘失败丢掉内存副本（下次从磁盘重读）再抛出。给的结果都是拷贝。
+  function secretly(change) {
+    const run = secretQueue.then(async () => {
+      secrets ??= await loadSecrets();
+      const { result, dirty } = change(secrets);
+      if (dirty) {
+        const target = join(rootDir, SECRETS), temporary = `${target}.${process.pid}.${++counter}.tmp`;
+        try {
+          await mkdir(rootDir, { recursive: true, mode: 0o700 });
+          await writeFile(temporary, `${JSON.stringify(secrets)}\n`, { mode: 0o600 });
+          await chmod(temporary, 0o600);
+          await rename(temporary, target);
+        } catch (e) { secrets = null; await rm(temporary, { force: true }).catch(() => {}); throw e; }
+      }
+      return structuredClone(result);
+    });
+    secretQueue = run.catch(() => {});
+    return run;
+  }
+  const saveRequest = (table, request, created) => secretly(state => {
+    if (typeof request?.requestId !== 'string') throw invalidInput('申请须带 requestId');
+    const at = now(), known = state[table][request.requestId];
+    // 已结案的出站申请（私钥已由 closeOutgoingRequest 销毁）不能再写回私钥或恢复状态。
+    if (table === 'outgoingRequests' && known && !Object.hasOwn(known, 'recipientPrivateKey')) {
+      throw Object.assign(new Error('这条申请已结案，不能再改'), { code: 'invalid_state', effects: 'none' });
+    }
+    state[table][request.requestId] = { ...known, ...request, [created]: known?.[created] ?? at, updatedAt: at };
+    return { dirty: true, result: state[table][request.requestId] };
+  });
+
   return {
+    /** 本机的长期 X25519 收件密钥对 `{ publicKey, privateKey }`：第一次用时生成并落盘，重启复用。 */
+    inboxKey: () => secretly(state => (state.inboxKey ? { result: state.inboxKey } : { dirty: true, result: state.inboxKey = generateX25519KeyPair() })),
+
+    /** 换一对新的收件密钥并落盘，给新的。 */
+    rotateInboxKey: () => secretly(state => ({ dirty: true, result: state.inboxKey = generateX25519KeyPair() })),
+
+    /**
+     * 存本机发出的申请（按 requestId 与已存的合并）：`{ requestId, group, targetAuthor, targetMachineKey, recipientPublicKey, recipientPrivateKey,
+     * expires, status, linkId?, certUntil?（签申请原件的证书到期时刻）, inviteExpires?（接入的邀请到期时刻）, ... }`，createdAt 首存时记、updatedAt 每次记。给存后的。已经 closeOutgoingRequest 结案的再存报 invalid_state。
+     */
+    saveOutgoingRequest: request => saveRequest('outgoingRequests', request, 'createdAt'),
+
+    /** 存本机收到并核验过的申请（同上合并）：`{ requestId, group, requester, requesterMachineKey, requestRecord, expires, status, ... }`，receivedAt 首存时记。 */
+    saveIncomingRequest: request => saveRequest('incomingRequests', request, 'receivedAt'),
+
+    /** 本机发出的、收到的申请：`{ [requestId]: request }`（拷贝）。 */
+    outgoingRequests: () => secretly(state => ({ result: state.outgoingRequests })),
+    incomingRequests: () => secretly(state => ({ result: state.incomingRequests })),
+
+    /** 本机发出的申请结案、取消、忽略或过期：记下 `status`，立即删掉一次性收件私钥并落盘。没有这条给 null。 */
+    closeOutgoingRequest: (requestId, status) => secretly(state => {
+      const known = state.outgoingRequests[requestId];
+      if (!known) return { result: null };
+      const { recipientPrivateKey, ...rest } = known;
+      return { dirty: true, result: state.outgoingRequests[requestId] = { ...rest, status, updatedAt: now() } };
+    }),
+
     /**
      * 一批已验签的 `{ record, signer }` 依次验收并落盘：各自的 `{ status, reason? }`（status 见 createGroupState）。
      * `blocked`：此刻拉黑的公钥；这批里新入账的 text 只有作者与签名机器都不在其中，才推进会话 head。
@@ -145,6 +214,15 @@ export function createGroupStore(stateDir, selfRoot) {
       title: state.title(), revision: state.profile()?.revision ?? 0, members: state.members(), neighbors: state.neighbors(), conflicts: state.conflicts(),
       pending: state.pendingCount(), size: state.size(), texts: state.textCount(),
     })),
+
+    /** 成员当前邻居快照里的收件公钥，见 createGroupState 的 inboxPublicKey。 */
+    inboxPublicKey: (group, author) => serial(group, ({ state }) => state.inboxPublicKey(author)),
+
+    /** 成员当前邻居快照里的 Coda 机器 ID，见 createGroupState 的 machineId。 */
+    machineId: (group, author) => serial(group, ({ state }) => state.machineId(author)),
+
+    /** 加好友事件的只读索引，见 createGroupState 的 friendEvents。 */
+    friendEvents: (group, options) => serial(group, ({ state }) => state.friendEvents(options)),
 
     /** 作者在群里已入账链的最后一条 `{ seq, hash }`，没有为 null。 */
     tip: (group, author) => serial(group, ({ state }) => state.tip(author)),

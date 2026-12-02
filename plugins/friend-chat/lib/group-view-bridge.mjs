@@ -23,6 +23,15 @@ export function createGroupViewBridge(coda, groups) {
     return input.author;
   };
 
+  // 页面只拿到状态、申请 ID、期限与冲突原因。
+  const friendState = one => (one ? { status: one.status, ...(one.requestId ? { requestId: one.requestId, expires: one.expires } : {}), ...(one.group ? { group: one.group } : {}),
+    ...(one.error ? { error: one.error } : {}) } : null);
+
+  // 写已成功后再附刷新快照：快照读失败不能把已提交的操作报成失败，带 snapshotError 让页面照成功处理并重读核对。
+  async function committed(result) {
+    try { return { result, snapshot: await groupSnapshot() }; } catch (e) { return { result, snapshotError: String(e?.message ?? e) }; }
+  }
+
   async function groupSnapshot() {
     const entry = await coda.get(ACCORD), view = accordView(entry), certificate = entry?.status?.certificate ?? null;
     const root = groups.selfRoot();
@@ -30,20 +39,27 @@ export function createGroupViewBridge(coda, groups) {
     const certActive = resolveAccordPeers(entry).canSign;
     const listed = (await groups.listGroups()).filter(info => info.active || info.history);
     const invites = new Map((await groups.listPendingInvites()).map(one => [one.group, one]));
+    // 在籍群的加好友摘要（只读，引擎已不含私钥与邀请凭据）；下面逐字段取，不整体转交页面。
+    const adds = new Map(await Promise.all(listed.filter(info => info.active).map(async info => [info.group, await groups.getFriendAddSummary(info.group)])));
     const friends = invitees(view), blocked = entry?.status?.blocked ?? [];
     const titles = identityTitles([...new Set([...(root ? [root] : []), ...friends.map(one => one.author), ...blocked.map(one => one.author),
-      ...[...invites.values()].map(one => one.from.author),
+      ...[...invites.values()].map(one => one.from.author), ...[...adds.values()].flatMap(add => add.pending.map(one => one.requester)),
       ...listed.flatMap(info => [...info.members.map(member => member.author), ...Object.entries(info.neighbors).flat(2)])])]);
     return {
       root, machine: view.selfMachine, certActive,
       ...(Number.isFinite(certificate?.until) ? { certUntil: certificate.until } : {}),
       provideSessions: (await coda.settings?.get())?.[PROVIDE] !== false,
-      groups: listed.map(info => ({
-        group: info.group, title: info.title, active: info.active,
-        members: info.members.map(member => ({ author: member.author, name: titles.get(member.author), machine: member.machine,
-          self: member.author === root, link: member.author === root ? null : groups.reachability(info.group, member), blocked: view.blocked.has(member.author) })),
-        neighbors: Object.fromEntries(Object.entries(info.neighbors).map(([author, peers]) => [author, peers.map(peer => ({ author: peer, name: titles.get(peer) }))])),
-      })),
+      groups: listed.map(info => {
+        const add = adds.get(info.group), statusOf = author => add?.members.find(one => one.author === author);
+        return {
+          group: info.group, title: info.title, active: info.active,
+          members: info.members.map(member => ({ author: member.author, name: titles.get(member.author), machine: member.machine,
+            self: member.author === root, link: member.author === root ? null : groups.reachability(info.group, member), blocked: view.blocked.has(member.author) || view.blocked.has(member.machine),
+            friend: friendState(statusOf(member.author)) })),
+          neighbors: Object.fromEntries(Object.entries(info.neighbors).map(([author, peers]) => [author, peers.map(peer => ({ author: peer, name: titles.get(peer) }))])),
+          incoming: (add?.pending ?? []).map(one => ({ requestId: one.requestId, requester: one.requester, name: titles.get(one.requester), expires: one.expires, receivedAt: one.receivedAt })),
+        };
+      }),
       pendingInvites: [...invites.values()].map(one => ({ group: one.group, title: one.title,
         inviter: { author: one.from.author, name: titles.get(one.from.author), machine: one.from.machine } })),
       friends: friends.map(one => ({ ...one, name: titles.get(one.author) })),
@@ -72,5 +88,23 @@ export function createGroupViewBridge(coda, groups) {
       return {};
     },
     async groupUnblock(input) { await groups.unblockAuthor(authorOf(input)); return {}; },
+    // 群内免扫码加好友：写动作回 `{ result, snapshot | snapshotError }`；prepare 只读，回已复验的申请原件，交页面的 window.coda.sealFriendInvite 封邀请。
+    async 'friend-request-send'(input) {
+      const group = groupId(input), target = authorOf({ author: input?.targetAuthor });
+      return committed(await groups.requestFriend(group, target));
+    },
+    async 'friend-request-prepare'(input) {
+      const { request, group, requestId, requester, expires } = await groups.prepareFriendApproval(groupId(input), text(input?.requestId, '申请 ID'));
+      return { request, group, requestId, requester, expires };
+    },
+    async 'friend-request-approve'(input) {
+      const group = groupId(input), requestId = text(input?.requestId, '申请 ID');
+      if (input.envelope === null || typeof input.envelope !== 'object') throw fail('invalid_input', '邀请封套不能为空');
+      return committed(await groups.submitFriendInvite(group, requestId, input.envelope));
+    },
+    async 'friend-request-dismiss'(input) {
+      const group = groupId(input);
+      return committed(await groups.dismissFriendRequest(group, text(input?.requestId, '申请 ID')));
+    },
   };
 }

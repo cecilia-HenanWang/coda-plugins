@@ -2,20 +2,25 @@
 // 永久事件分两类，都是 kind GROUP_EVENT_KIND：
 // - 资格事件（create/admit/join/leave）：每个作者一条只含资格事件的自签链，id `${group}/m/${seq}`，
 //   body `{ v: 1, group, seq, prevHash, type, sentAt, ... }`，seq 从 1 起连续、prevHash 串起本人上一条；
-// - 内容事件（text/profile）：不进资格链，id `${group}/e/${termSeq}/${seq}`，body `{ v: 1, group, seq, termHash, type, sentAt, ... }`，
+// - 内容事件（text/profile，及加好友的 friend-request/friend-invite）：不进资格链，id `${group}/e/${termSeq}/${seq}`，body `{ v: 1, group, seq, termHash, type, sentAt, ... }`，
 //   termHash 是签发者这一任期的 create/join 的 eventHash，termSeq 是它在资格链上的 seq，seq 是任期内递增的正整数。
-// 所以拉黑过滤掉任何 text，都不会让资格链或其他事件断开。易变邻居快照：kind GROUP_NEIGHBORS_KIND、id `${group}/neighbors`。
+//   friend-request 是封给目标收件公钥的申请原件，friend-invite 是回给申请人的 EnvelopeV1 邀请，都不是聊天内容，不进消息投影。
+// 所以拉黑过滤掉任何 text，都不会让资格链或其他事件断开。易变邻居快照：kind GROUP_NEIGHBORS_KIND、id `${group}/neighbors`，可带本人的收件公钥 inboxPublicKey 与本机 Coda 机器 ID machineId。
 import { createHash } from 'node:crypto';
 import { isAuthor } from '@coda-console/protocol/accord';
+import { canonicalJson } from './canonical-json.mjs';
+import { REQUEST_LIFETIME_MS, friendInviteEnvelopeProblem, hasExactKeys, isExpiry, isRequestId, isX25519PublicKey, sealedRequestProblem } from './group-seal.mjs';
 
 export const GROUP_EVENT_KIND = 'friend-chat/group-event';
 export const GROUP_NEIGHBORS_KIND = 'friend-chat/group-neighbors';
-export const MEMBERSHIP_TYPES = ['create', 'admit', 'join', 'leave'], CONTENT_TYPES = ['profile', 'text'];
+export const MEMBERSHIP_TYPES = ['create', 'admit', 'join', 'leave'], CONTENT_TYPES = ['profile', 'text', 'friend-request', 'friend-invite'];
 export const MAX_TITLE = 128, MAX_TEXT_BYTES = 16 * 1024, MAX_BODY_BYTES = 60000;
 
 const GROUP = /^grp:[0-9a-f]{32}$/, NONCE = /^[0-9a-f]{16,64}$/, HASH = /^[0-9a-f]{64}$/, MAX_DATE = 8.64e15;
 const MEMBERSHIP = new Set(MEMBERSHIP_TYPES), CONTENT = new Set(CONTENT_TYPES);
 const isHash = value => typeof value === 'string' && HASH.test(value);
+const COMMON_KEYS = ['v', 'group', 'seq', 'termHash', 'type', 'sentAt'];
+const REQUEST_KEYS = [...COMMON_KEYS, 'to', 'toMachineKey', 'requestId', 'expires', 'sealedRequest'], INVITE_KEYS = [...COMMON_KEYS, 'to', 'requestId', 'expires', 'envelope'];
 
 const sha256 = text => createHash('sha256').update(text).digest('hex');
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -25,13 +30,7 @@ const isTitle = value => typeof value === 'string' && value.length > 0 && value.
   && (value.length <= MAX_TITLE || (value.length <= MAX_TITLE * 2 && [...value].length <= MAX_TITLE));
 export const isGroupId = value => typeof value === 'string' && GROUP.test(value);
 
-/** 规范化 JSON：对象键按码元序排列、递归，数组保序；同一值跨重启、跨端得到同一串。 */
-export function canonicalJson(value) {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  if (isObject(value)) return `{${Object.keys(value).sort().filter(key => value[key] !== undefined)
-    .map(key => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`;
-  return JSON.stringify(value);
-}
+export { canonicalJson };
 
 /** 群 ID：`grp:` 加 SHA-256(`friend-chat:group:1\n` + 规范化 `{ author, machine, nonce }`) 的前 32 位。 */
 export function deriveGroupId(author, machine, nonce) {
@@ -70,6 +69,8 @@ export function groupEventProblem(record, group) {
     const [, t, seq] = (record.id.startsWith(`${group}/`) && /^e\/([1-9]\d{0,15})\/([1-9]\d{0,15})$/.exec(record.id.slice(group.length + 1))) || [];
     if (!isHash(body.termHash) || Number(seq) !== body.seq || !isCount(Number(t))) return '内容事件的记录 ID 或 termHash 不合法';
     if (body.type === 'profile') return isTitle(body.title) && isCount(body.revision) ? null : '群名或 revision 不合法';
+    if (body.type === 'friend-request') return friendRequestProblem(record);
+    if (body.type === 'friend-invite') return friendInviteProblem(record);
     return typeof body.text === 'string' && body.text.length > 0 && body.text.isWellFormed()
       && Buffer.byteLength(body.text) <= MAX_TEXT_BYTES ? null : '正文不合法';
   }
@@ -89,7 +90,32 @@ export function groupEventProblem(record, group) {
   }
 }
 
-/** 校验邻居快照原件的格式：`body: { v: 1, group, type: 'neighbors', termHash, seq, updatedAt, peers }`，peers 去重且不含自己。 */
+// friend-request：申请人把签好的 friend-invite-request 原件封给 `to` 的收件公钥，有效期不超过签发后 24 小时。
+function friendRequestProblem({ author, version, body }) {
+  if (!hasExactKeys(body, REQUEST_KEYS)) return 'friend-request 的字段不合规';
+  if (!isAuthor(body.to) || !isAuthor(body.toMachineKey) || body.to === author) return 'friend-request 的 to 或 toMachineKey 不合法';
+  if (!isRequestId(body.requestId)) return 'requestId 须为小写规范的 UUIDv4';
+  if (!isExpiry(body.expires) || body.expires > version + REQUEST_LIFETIME_MS) return 'friend-request 的 expires 不合法或超过 24 小时';
+  return sealedRequestProblem(body.sealedRequest);
+}
+
+// friend-invite：签发人把 EnvelopeV1 邀请回给申请人 `to`，封套 header 须与事件的申请人、签发人、requestId、expires 一致。
+function friendInviteProblem({ author, body }) {
+  if (!hasExactKeys(body, INVITE_KEYS)) return 'friend-invite 的字段不合规';
+  if (!isAuthor(body.to) || body.to === author) return 'friend-invite 的 to 不合法';
+  if (!isRequestId(body.requestId)) return 'requestId 须为小写规范的 UUIDv4';
+  if (!isExpiry(body.expires)) return 'friend-invite 的 expires 不合法';
+  const problem = friendInviteEnvelopeProblem(body.envelope);
+  if (problem) return problem;
+  const { header } = body.envelope;
+  return header.requestId === body.requestId && header.expectedAuthor === body.to && header.issuerAuthor === author && header.expires === body.expires
+    ? null : '邀请封套的 header 与事件不符';
+}
+
+/**
+ * 校验邻居快照原件的格式：`body: { v: 1, group, type: 'neighbors', termHash, seq, updatedAt, peers, inboxPublicKey?, machineId? }`，peers 去重且不含自己；
+ * inboxPublicKey（可无，旧快照没有）是签发者本机持群后端的 X25519 收件公钥，machineId（可无）是这台后端的 Coda 机器 ID（好友邀请 header 的 issuerMachine）。
+ */
 export function neighborsProblem(record, group) {
   if (record?.kind !== GROUP_NEIGHBORS_KIND || !isAuthor(record.author)) return '不是邻居快照';
   const body = record.body;
@@ -98,6 +124,8 @@ export function neighborsProblem(record, group) {
   if (!isHash(body.termHash) || !isCount(body.seq) || !isTime(body.updatedAt)) return 'termHash、seq 或 updatedAt 不合法';
   if (!Array.isArray(body.peers) || !body.peers.every(isAuthor) || new Set(body.peers).size !== body.peers.length
     || body.peers.includes(record.author)) return 'peers 不合法';
+  if (Object.hasOwn(body, 'inboxPublicKey') && !isX25519PublicKey(body.inboxPublicKey)) return 'inboxPublicKey 不合法';
+  if (Object.hasOwn(body, 'machineId') && !(typeof body.machineId === 'string' && body.machineId.length > 0 && body.machineId.length <= MAX_TITLE)) return 'machineId 不合法';
   return Buffer.byteLength(JSON.stringify(body)) > MAX_BODY_BYTES ? '快照太大' : null;
 }
 

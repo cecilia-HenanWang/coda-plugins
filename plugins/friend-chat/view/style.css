@@ -47,6 +47,7 @@ input:focus, select:focus { border-color: var(--accent); }
 .badge { flex: none; padding: 1px 7px; border-radius: 6px; font-size: .85em; font-weight: 550; white-space: nowrap; background: var(--fill); color: var(--fg2); }
 .badge.ok { background: color-mix(in srgb, var(--green) 16%, transparent); color: var(--green); }
 .badge.off { background: color-mix(in srgb, var(--red) 16%, transparent); color: var(--red); }
+.friend .hint { flex: 1 1 100%; }
 .member { display: flex; flex-direction: column; gap: 4px; padding: 8px 0; border-top: 1px solid var(--line); }
 
 .btn { padding: 7px 14px; border-radius: var(--coda-radius, 9px); border: 0; font-weight: 600; background: var(--accent); color: #fff; white-space: nowrap; }

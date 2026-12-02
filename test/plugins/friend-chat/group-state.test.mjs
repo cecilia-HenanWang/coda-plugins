@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { GROUP_EVENT_KIND, canonicalJson, deriveGroupId, eventHash } from '../../../plugins/friend-chat/lib/group-events.mjs';
 import { MAX_PENDING, createGroupState } from '../../../plugins/friend-chat/lib/group-state.mjs';
+import { generateX25519KeyPair, sealFriendInviteEnvelope, sealFriendRequest } from '../../../plugins/friend-chat/lib/group-seal.mjs';
 import { isConversationId } from '../../../plugins/friend-chat/lib/identity.mjs';
 import { GROUP, KA, KB, KC, KD, KX, MA, MB, MB2, MC, MX, NONCE, actor, chain, feed } from './group-fixtures.mjs';
 
@@ -416,4 +417,105 @@ test('读与导出的参数：游标、limit 不合法抛 invalid_input', () => 
   }
   assert.throws(() => state.exportEvents({ after: '01' }), { code: 'invalid_input' });
   assert.throws(() => state.exportEvents({ limit: 1.5 }), { code: 'invalid_input' });
+});
+
+// 加好友事件：fixtures 的 version 是 1，有效期上限即 1 + 24h。
+const EXPIRES = 1 + 86_400_000, REQUEST_ID = 'aaaaaaaa-2222-4333-8444-555555555555';
+const INVITE = { control: 'https://control.invalid', authKey: 'k', scope: 'coda-tailnet/https://test.invalid', peerNode: 'n', bindingToken: 't' };
+const requestFields = (from, to, toMachineKey, inbox = generateX25519KeyPair()) => ({
+  to, toMachineKey, requestId: REQUEST_ID, expires: EXPIRES,
+  sealedRequest: sealFriendRequest({ id: REQUEST_ID, author: from.author }, { group: GROUP, termHash: from.term.hash, requester: from.author, target: to, requestId: REQUEST_ID, inboxPublicKey: inbox.publicKey }),
+});
+const inviteFields = (from, to, header = {}) => ({
+  to, requestId: REQUEST_ID, expires: EXPIRES,
+  envelope: sealFriendInviteEnvelope(INVITE, { requestId: REQUEST_ID, expectedAuthor: to, issuerAuthor: from.author, issuerMachine: 'machine-1', scope: INVITE.scope,
+    expires: EXPIRES, recipientPublicKey: generateX25519KeyPair().publicKey, ...header }),
+});
+const types = list => list.map(one => one.record.body.type);
+
+test('neighbors.inboxPublicKey：合规才收、按当前任期最新快照给出；旧快照不带也照收；换机器签、非法公钥、退群后都不认', () => {
+  const { state, b } = withB(), first = generateX25519KeyPair().publicKey, second = generateX25519KeyPair().publicKey;
+  const withKey = (record, inboxPublicKey) => ({ ...record, body: { ...record.body, inboxPublicKey } });
+  assert.deepEqual(feed(state, b.neighbors([KA])), ['accepted'], '历史快照不带 inboxPublicKey');
+  assert.equal(state.inboxPublicKey(KB), null);
+  assert.deepEqual(feed(state, withKey(b.neighbors([KA]), first)), ['accepted']);
+  assert.equal(state.inboxPublicKey(KB), first);
+  const zero = Buffer.alloc(32).toString('base64url');
+  assert.deepEqual(feed(state, withKey(b.neighbors([KA]), zero), withKey(b.neighbors([KA]), `${first}=`), withKey(b.neighbors([KA]), first.slice(1)),
+    withKey(b.neighbors([KA]), 7), withKey(b.neighbors([KA], { by: MB2 }), second)), ['rejected', 'rejected', 'rejected', 'rejected', 'rejected']);
+  assert.equal(state.inboxPublicKey(KB), first);
+  assert.deepEqual(feed(state, withKey(b.neighbors([KA]), second)), ['accepted'], '轮换后的新公钥');
+  assert.equal(state.inboxPublicKey(KB), second);
+  assert.equal(state.inboxPublicKey(KA), null);
+  feed(state, b.sign('leave'));
+  assert.equal(state.inboxPublicKey(KB), null);
+});
+
+test('friend-request / friend-invite：合规的入账进只读索引，绝不进消息、localSeq 与 text 计数；同步页照常转发', () => {
+  const { state, a, b } = withB();
+  feed(state, a.sign('text', { text: 'hi' }));
+  const request = b.sign('friend-request', requestFields(b, KA, MA)), invite = a.sign('friend-invite', inviteFields(a, KB));
+  const results = [request, invite].map(record => state.accept(record, MB === record.cert.key ? MB : MA));
+  assert.deepEqual(results.map(r => r.status), ['accepted', 'accepted']);
+  assert.deepEqual(results.flatMap(r => r.appended.map(one => one.record.body.type)), ['friend-request', 'friend-invite']);
+  assert.deepEqual(texts(state), ['hi']);
+  assert.equal(state.textCount(), 1);
+  assert.equal(state.localSeqOf(eventHash(request)), null);
+  assert.equal(state.localSeqOf(eventHash(invite)), null);
+  assert.deepEqual(state.friendEvents(), [{ record: request, hash: eventHash(request) }, { record: invite, hash: eventHash(invite) }]);
+  assert.deepEqual(feed(state, request), ['duplicate']);
+  assert.deepEqual(types(state.exportEvents({ limit: 100 }).events.map(record => ({ record }))).slice(-3), ['text', 'friend-request', 'friend-invite']);
+  // 拉黑签发人：索引与同步页都不出，消息不受影响；解除立即可见。
+  const blocked = new Set([MB]);
+  assert.deepEqual(types(state.friendEvents({ blocked })), ['friend-invite']);
+  assert.ok(!state.exportEvents({ limit: 100, blocked }).events.some(e => e.body.type === 'friend-request'));
+  assert.deepEqual(texts(state, { blocked }), ['hi']);
+  assert.deepEqual(types(state.friendEvents()), ['friend-request', 'friend-invite']);
+  // 拿到的是拷贝。
+  state.friendEvents()[0].record.body.to = KX;
+  assert.equal(state.friendEvents()[0].record.body.to, KA);
+});
+
+test('friend-request / friend-invite：字段多少、目标、requestId、有效期、密封件、封套 header 不合规一律拒收，不落入 text/profile 校验', () => {
+  const { state, a, b } = withB(), good = requestFields(b, KA, MA), invite = inviteFields(a, KB);
+  const header = invite.envelope.header;
+  const bad = [
+    b.draft('friend-request', { ...good, extra: 1 }),
+    b.draft('friend-request', { ...good, text: 'x' }),
+    (({ sealedRequest, ...rest }) => b.draft('friend-request', rest))(good),
+    b.draft('friend-request', { ...good, to: KB }),
+    b.draft('friend-request', { ...good, to: 'x' }),
+    b.draft('friend-request', { ...good, toMachineKey: 'x' }),
+    b.draft('friend-request', { ...good, requestId: REQUEST_ID.toUpperCase() }),
+    b.draft('friend-request', { ...good, expires: EXPIRES + 1 }),
+    b.draft('friend-request', { ...good, expires: 0 }),
+    b.draft('friend-request', { ...good, sealedRequest: { ...good.sealedRequest, v: 2 } }),
+    b.draft('friend-request', { ...good, sealedRequest: { ...good.sealedRequest, extra: 1 } }),
+    b.draft('friend-request', { ...good, sealedRequest: { ...good.sealedRequest, tag: `${good.sealedRequest.tag}=` } }),
+    a.draft('friend-invite', { ...invite, extra: 1 }),
+    a.draft('friend-invite', { ...invite, toMachineKey: MB }),
+    a.draft('friend-invite', { ...invite, to: KA }),
+    a.draft('friend-invite', { ...invite, requestId: 'aaaaaaaa-2222-4333-8444-666666666666' }),
+    a.draft('friend-invite', { ...invite, expires: EXPIRES - 1 }),
+    a.draft('friend-invite', inviteFields(a, KB, { issuerAuthor: KC })),
+    a.draft('friend-invite', inviteFields(a, KB, { expectedAuthor: KC })),
+    a.draft('friend-invite', { ...invite, envelope: { ...invite.envelope, header: { ...header, extra: 1 } } }),
+    a.draft('friend-invite', { ...invite, envelope: { ...invite.envelope, tag: invite.envelope.tag.slice(1) } }),
+    a.draft('friend-invite', { ...invite, envelope: { ...invite.envelope, header: { ...header, requestId: REQUEST_ID.toUpperCase() } }, requestId: REQUEST_ID.toUpperCase() }),
+  ];
+  assert.deepEqual(feed(state, ...bad), bad.map(() => 'rejected'));
+  assert.deepEqual(state.friendEvents(), []);
+  // 别人代发（作者是 B、却以 A 的身份做 issuer）同样被拒：issuerAuthor 须是事件作者。
+  assert.deepEqual(feed(state, b.draft('friend-invite', inviteFields(a, KA))), ['rejected']);
+  assert.deepEqual(feed(state, b.sign('friend-request', good), a.sign('friend-invite', invite)), ['accepted', 'accepted']);
+});
+
+test('friend-request：退群封存上限之外的作废，不进只读索引', () => {
+  const { state, b } = withB();
+  const kept = b.sign('friend-request', requestFields(b, KA, MA)), beyond = b.draft('friend-request', requestFields(b, KA, MA), { at: 2 });
+  const leave = b.sign('leave');
+  assert.equal(leave.body.lastEventSeq, 1);
+  assert.deepEqual(feed(state, kept, beyond, leave), ['accepted', 'accepted', 'accepted']);
+  assert.deepEqual(state.friendEvents().map(one => one.hash), [eventHash(kept)]);
+  assert.ok(!state.exportEvents({ limit: 100 }).events.some(e => eventHash(e) === eventHash(beyond)));
 });
