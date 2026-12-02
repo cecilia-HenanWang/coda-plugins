@@ -125,6 +125,16 @@ test('只有归属 Helper 且父链连回 Safari 窗口的唯一密码框才是 
   assert.equal(state(fake), 'unknown');
 });
 
+test('passkey-password-ready：密码框属于 Helper 但弹窗文案明确登录别的站点时 unknown；无站点文案或明确是 npmjs.com 照常放行', () => {
+  const ready = texts => passkeyPage({ texts, secureFields: [helperPassword()] });
+  assert.equal(state(ready(['通过“Safari”的通行密钥登录“example.org”？'])), 'unknown');
+  assert.equal(state(ready(['Sign in to “⁦example.org⁩” with your passkey?'])), 'unknown');
+  assert.match(classifySnapshot(ready(['Sign in to example.org?']), ID).reason, /example\.org/);
+  assert.equal(state(ready(['通过“Safari”的通行密钥登录“npmjs.com”？'])), 'passkey-password-ready');
+  assert.equal(state(ready(['leavan@example.com', '请输入密码'])), 'passkey-password-ready', '真机密码框页只显示账号、不重复域名');
+  assert.equal(state(ready([])), 'passkey-password-ready');
+});
+
 test('非 Safari、HTTP、其他域名与异常快照都是 unknown 并带中文原因', () => {
   const cases = [
     loginPage({ frontBundle: 'com.google.Chrome' }),

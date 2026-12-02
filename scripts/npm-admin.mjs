@@ -97,13 +97,16 @@ export function unpackSecretHandles(text) {
   return handles;
 }
 
-// PTY 里行首可能带 script 回显的 ^D 与退格，npm 也会上色：去掉控制符再找标题，标题不要求在行首。
-const AUTH_TITLE = /(?:Login at|Authenticate your account at):?\s*(.*)$/;
+// PTY 里行首可能带 script 回显的 ^D 与退格，npm 也会上色：去掉它们与控制符、首尾空白后，整行只能是标题，或标题加 npmjs.com 链接。
+// 夹在 npm notice 等日志或回显里的 Login at: 不算。
+const AUTH_TITLE = /^(?:Login at|Authenticate your account at):?(?:\s+(https:\/\/www\.npmjs\.com\/\S*))?$/;
 const CONTROL = /\x1b\[[0-9;?]*[ -\/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f]/g;
+const ECHO_EOF = /^\^D\x08*/;
+const clean = line => line.replace(ECHO_EOF, '').replace(CONTROL, '').trim();
 
 // npm 打印「<标题>:\n<链接>」；链接也可能和标题同一行。返回是否还在等标题后的链接。
 function scanLine(line, pending, onUrl) {
-  const text = line.replace(CONTROL, '').trim();
+  const text = clean(line);
   if (pending) {
     if (!text) return true;
     onUrl(text.split(/\s+/)[0]);
@@ -112,7 +115,7 @@ function scanLine(line, pending, onUrl) {
   const match = AUTH_TITLE.exec(text);
   if (!match) return false;
   if (!match[1]) return true;
-  onUrl(match[1].split(/\s+/)[0]);
+  onUrl(match[1]);
   return false;
 }
 
@@ -126,7 +129,7 @@ export function ptyCommand(cmd, args, platform = process.platform) {
 }
 
 // 子进程自成进程组，中止时整组 TERM，宽限后 KILL；输出实时转到本步骤日志并逐行扫描授权链接。
-function runChild(cmd, args, what, { env, signal, onUrl = () => {}, killGrace, pty = false }) {
+function runChild(cmd, args, what, { env, signal, onUrl = () => {}, onMarker, marker, killGrace, pty = false }) {
   return new Promise((resolvePromise, reject) => {
     if (signal.aborted) return reject(signal.reason);
     const [file, argv] = pty ? ptyCommand(cmd, args) : [cmd, args];
@@ -138,7 +141,12 @@ function runChild(cmd, args, what, { env, signal, onUrl = () => {}, killGrace, p
     signal.addEventListener('abort', onAbort, { once: true });
     for (const [stream, out] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
       let buffer = '', pending = false;
-      const scan = lines => { for (const line of lines) pending = scanLine(line, pending, onUrl); };
+      const scan = lines => {
+        for (const line of lines) {
+          if (marker && clean(line) === marker) onMarker();
+          else pending = scanLine(line, pending, onUrl);
+        }
+      };
       stream.setEncoding('utf8');
       stream.on('data', chunk => {
         out.write(chunk);
@@ -177,7 +185,8 @@ export async function runCli({ mode, name, version, message }, {
     if (abort) stop(`浏览器侧中止：${abort.reason}`);
   }, watchMs);
   const userconfig = [...REGISTRY_FLAGS, `--userconfig=${npmrc}`];
-  const childEnv = { ...env, npm_config_userconfig: npmrc, npm_config_browser: 'false' };
+  const marker = `coda-npm-auth-settled-${randomUUID()}`;
+  const childEnv = { ...env, npm_config_userconfig: npmrc, npm_config_browser: 'false', CODA_NPM_AUTH_SETTLE_MARKER: marker };
   let seq = 0, phase = 'login', result, loggedIn = false;
   const onUrl = raw => {
     let url;
@@ -186,7 +195,7 @@ export async function runCli({ mode, name, version, message }, {
     writeState(dir, FILES.auth, { seq: ++seq, url, phase: phase === 'login' ? 'login' : 'write' });
   };
   const settle = () => { if (seq) writeState(dir, FILES.settled, { seq, phase }); };
-  const exec = (cmd, args, what, pty) => runChild(cmd, args, what, { env: childEnv, signal: controller.signal, onUrl, killGrace, pty });
+  const exec = (cmd, args, what, pty, onMarker) => runChild(cmd, args, what, { env: childEnv, signal: controller.signal, onUrl, marker: onMarker && marker, onMarker, killGrace, pty });
   try {
     await exec(npm, ['login', '--auth-type=web', '--browser=false', ...userconfig], 'npm login ', true);
     loggedIn = true;
@@ -199,7 +208,8 @@ export async function runCli({ mode, name, version, message }, {
     // 一项一个 argv 元素：以 - 开头的废弃说明也不会被 parseArgs 当成选项。
     const args = mode === 'bootstrap' ? ['--bootstrap', `--package=${name}`]
       : ['--deprecate', `--package=${name}`, `--version=${version}`, `--message=${message}`];
-    await exec(publish[0], [...publish.slice(1), ...args], `publish-npm.mjs --${mode} `, true);
+    // bootstrap 占位发布一结束，publish-npm.mjs 就打印标记行：立刻结算已打开的授权，后面较慢的 trust 请求不再被当成还在等浏览器。
+    await exec(publish[0], [...publish.slice(1), ...args], `publish-npm.mjs --${mode} `, true, settle);
     settle();
     result = { ok: true, exitCode: 0, error: null, phase };
   } catch (error) {
@@ -385,6 +395,7 @@ function notReady(data, version) {
 
 const SLSA = 'https://slsa.dev/provenance/v1';
 const WORKFLOW_PATH = `.github/workflows/${WORKFLOW}`;
+const MAIN_REF = 'refs/heads/main';
 
 // 读 registry 上的 attestation bundle：带签名的 SLSA provenance 声明（DSSE 信封里的 in-toto Statement）须以实际下载的 tarball 的 SHA-512
 // 指向本包本版本，且由本仓的 publish.yml 构建。这里不做 Sigstore 证书链的密码学校验。
@@ -407,8 +418,8 @@ async function checkProvenance({ name, version, url, bytes }, fetch) {
   const sha512 = createHash('sha512').update(bytes).digest('hex');
   if (subject.digest?.sha512 !== sha512) throw new Error(`provenance 记的 SHA-512 ${subject.digest?.sha512} 与下载的 tarball ${sha512} 不符`);
   const workflow = statement.predicate?.buildDefinition?.externalParameters?.workflow;
-  if (workflow?.repository !== `https://github.com/${REPO}` || workflow?.path !== WORKFLOW_PATH)
-    throw new Error(`provenance 的构建工作流是 ${workflow?.repository} 的 ${workflow?.path}，预期 https://github.com/${REPO} 的 ${WORKFLOW_PATH}`);
+  if (workflow?.repository !== `https://github.com/${REPO}` || workflow?.path !== WORKFLOW_PATH || workflow?.ref !== MAIN_REF)
+    throw new Error(`provenance 的构建工作流是 ${workflow?.repository} 的 ${workflow?.path}，预期 https://github.com/${REPO} 的 ${WORKFLOW_PATH}；ref 是 ${workflow?.ref}，预期 ${MAIN_REF}`);
 }
 
 function npmInstall(name, version) {
@@ -423,7 +434,7 @@ function npmInstall(name, version) {
 export const VERIFY_LIMITS = Object.freeze({ interval: 15_000, total: 20 * 60_000, dispatch: 12 });
 
 // 首发之后：目标版本没上线就经 publish.yml 发布，再等 registry 给出 tarball、shasum 与 provenance，下载核对 SHA-1、
-// 核对 provenance 声明（SHA-512、本仓 publish.yml）并试装。
+// 核对 provenance 声明（SHA-512、本仓 main 上的 publish.yml）并试装。
 export async function verifyBootstrap({ name, version }, {
   fetch = globalThis.fetch, run = spawnSync, sleep = delay, now = Date.now, install = npmInstall, limits = VERIFY_LIMITS,
 } = {}) {

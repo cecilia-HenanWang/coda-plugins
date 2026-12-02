@@ -126,6 +126,8 @@ export function bootstrap({ dir, manifest: { name, repository } }, run = spawnSy
       writeFileSync(join(stage, 'LICENSE'), readFileSync(join(ROOT, 'LICENSE')));
       npm(run, ['publish', '--access=public', '--tag=bootstrap', '--ignore-scripts'], stage, `发布 ${name}@0.0.0 占位`);
     } finally { rmSync(stage, { recursive: true, force: true }); }
+    // npm-admin.mjs run-cli names a marker line: the placeholder's authorization is used up, so it settles that seq before the slow trust calls.
+    if (process.env.CODA_NPM_AUTH_SETTLE_MARKER) console.log(process.env.CODA_NPM_AUTH_SETTLE_MARKER);
   }
   const listed = run('npm', ['trust', 'list', name, '--json', ...TRUST_FLAGS], { encoding: 'utf8' });
   if (listed.status !== 0) throw new Error(`读取 ${name} 可信发布配置失败：${listed.error?.message ?? listed.stderr ?? listed.stdout}`);
@@ -147,13 +149,12 @@ export async function registryVersion(name, version, fetch) {
   return response.status === 200 ? await response.json() : { status: response.status };
 }
 
-// The input rules of --deprecate (also npm-admin.mjs preflight): returns the trimmed message.
+// The input rules of --deprecate (also npm-admin.mjs preflight): the message only has to be non-blank and is used verbatim.
 export function deprecateInput({ name, version, message }) {
   if (!NAME.test(name ?? '')) throw new Error(`--deprecate 需要 @coda-console/* 的 --package：${name}`);
   if (!EXACT_VERSION.test(version ?? '')) throw new Error(`--deprecate 需要精确的单个 semver --version（不含 +build），不接受范围、通配符或 dist-tag：${version}`);
-  const text = message?.trim();
-  if (!text) throw new Error('--deprecate 需要非空的 --message');
-  return text;
+  if (typeof message !== 'string' || message.trim().length === 0) throw new Error('--deprecate 需要非空的 --message');
+  return message;
 }
 
 // The `repository` of a package.json or registry document names this repo: an npm shorthand, a github.com URL or an scp-style git address.

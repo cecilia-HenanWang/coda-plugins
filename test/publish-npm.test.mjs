@@ -90,6 +90,22 @@ test('bootstrap: a registry E404 publishes the 0.0.0 placeholder, then creates t
   assert.equal(npm.calls[3].options.cwd, '/plugins/foo');
 });
 
+test('bootstrap: prints the settle marker right after the placeholder publish, only when run-cli asked for it', t => {
+  const run = (marker, view) => {
+    const lines = [];
+    t.mock.method(console, 'log', line => lines.push(line));
+    const saved = process.env.CODA_NPM_AUTH_SETTLE_MARKER;
+    if (marker) process.env.CODA_NPM_AUTH_SETTLE_MARKER = marker; else delete process.env.CODA_NPM_AUTH_SETTLE_MARKER;
+    const npm = fakeNpm({ view, 'trust list': { status: 0, stdout: '' }, 'trust github': () => { lines.push('trust'); return { status: 0 }; } });
+    try { bootstrap(pkg, npm.run); } finally { if (saved === undefined) delete process.env.CODA_NPM_AUTH_SETTLE_MARKER; else process.env.CODA_NPM_AUTH_SETTLE_MARKER = saved; }
+    t.mock.restoreAll();
+    return lines;
+  };
+  assert.deepEqual(run('settle-me', E404), ['settle-me', 'trust'], 'before the slow trust calls');
+  assert.deepEqual(run(undefined, E404), ['trust']);
+  assert.deepEqual(run('settle-me', { status: 0 }), ['trust'], 'no placeholder, no marker');
+});
+
 // Parsing only: --offline keeps trust list from the network (ENOTCACHED) and --dry-run keeps trust github from writing; a proxy to a closed port backs both up.
 // npm before 11.10 has no trust command (engines allow npm 11.3 with Node 24.0), so the check is skipped there.
 test('bootstrap: the real npm parses the trust list and trust github arguments without EUSAGE / Unknown flag', t => {
@@ -212,20 +228,20 @@ test('deprecate: only an exact SemVer version, a non-empty message and an @coda-
 test('deprecate: accepts exact and prerelease versions, and a message that starts with a hyphen goes after --', async t => {
   t.mock.method(console, 'log', () => {});
   for (const v of ['0.4.0', '0.0.0-stage', '1.0.0-rc.1', '1.0.0-0', '1.0.0-0a.x-y']) {
-    const npm = fakeNpm({}), registry = fakeFetch(version(v, '--use 1.0 instead'));
+    const npm = fakeNpm({}), registry = fakeFetch(version(v, '  --use 1.0 instead '));
     await deprecate({ name: NAME, version: v, message: '  --use 1.0 instead ' }, npm.run, undefined, registry.fetch);
-    assert.deepEqual(npm.calls.map(({ args }) => args), [['deprecate', ...REG, '--', `${NAME}@${v}`, '--use 1.0 instead']]);
+    assert.deepEqual(npm.calls.map(({ args }) => args), [['deprecate', ...REG, '--', `${NAME}@${v}`, '  --use 1.0 instead ']], 'the message is written verbatim, whitespace included');
   }
 });
 
 test('deprecate: for a package already removed from plugins/, reads the raw registry document before and after writing', async t => {
   t.mock.method(console, 'log', () => {});
-  const npm = fakeNpm({}), registry = fakeFetch(version('0.0.0-stage'), version('0.0.0-stage', 'use 1.0 instead'));
+  const npm = fakeNpm({}), registry = fakeFetch(version('0.0.0-stage'), version('0.0.0-stage', '  use 1.0 instead  '));
   const calls = [];
   await main(['--deprecate', '--package', '@coda-console/relay', '--version', '0.0.0-stage', '--message', '  use 1.0 instead  '], {
     run: (...args) => { calls.push(registry.urls.length); return npm.run(...args); },
     fetch: registry.fetch, list: () => [pkg], sleep: () => assert.fail('no wait needed') });
-  assert.deepEqual(npm.calls.map(({ args }) => args), [['deprecate', ...REG, '--', '@coda-console/relay@0.0.0-stage', 'use 1.0 instead']]);
+  assert.deepEqual(npm.calls.map(({ args }) => args), [['deprecate', ...REG, '--', '@coda-console/relay@0.0.0-stage', '  use 1.0 instead  ']]);
   assert.deepEqual(registry.urls, Array(2).fill('https://registry.npmjs.org/@coda-console%2Frelay/0.0.0-stage'));
   assert.deepEqual(calls, [1], 'the version is looked up exactly once before npm deprecate runs');
 });
@@ -252,6 +268,9 @@ test('deprecate: from the CLI entry, a message starting with -- passes as one --
   const npm = fakeNpm({}), registry = fakeFetch(version('0.4.0'), version('0.4.0', '--use 1.0 instead'));
   await main(['--deprecate', `--package=${NAME}`, '--version=0.4.0', '--message=--use 1.0 instead'], { run: npm.run, fetch: registry.fetch, list: () => [pkg] });
   assert.deepEqual(npm.calls.map(({ args }) => args), [['deprecate', ...REG, '--', `${NAME}@0.4.0`, '--use 1.0 instead']]);
+  const trimmed = fakeFetch(version('0.4.0'), version('0.4.0', 'retired'));
+  await assert.rejects(deprecate({ name: NAME, version: '0.4.0', message: ' retired ' }, fakeNpm({}).run, async () => {}, trimmed.fetch, () => [pkg]), /废弃核验失败：预期 " retired "/,
+    'the read-back compares the original message exactly, not a trimmed one');
   await assert.rejects(main(['--deprecate', '--package', NAME, '--version', '0.4.0', '--message', '--use 1.0 instead'], { run: () => assert.fail() }),
     { code: 'ERR_PARSE_ARGS_INVALID_OPTION_VALUE' }, 'the split form is what npm-admin.mjs must not send');
 });

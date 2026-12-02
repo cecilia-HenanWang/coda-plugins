@@ -72,6 +72,9 @@ test('preflight：bootstrap 只认本仓公开包；deprecate 校验规则与 re
     { needs_write: true, version: '1.2.3', registry: 'published' });
   const done = fakeFetch({ [VERSION_URL]: [json({ version: '1.2.3', deprecated: '请升级' })] });
   assert.deepEqual(await preflight({ mode: 'deprecate', name: NAME, version: '1.2.3', message: ' 请升级 ' }, { fetch: done.fetch, list }),
+    { needs_write: true, version: '1.2.3', registry: 'published' }, '带首尾空白的说明按原文比对，不裁剪');
+  const padded = fakeFetch({ [VERSION_URL]: [json({ version: '1.2.3', deprecated: ' 请升级 ' })] });
+  assert.deepEqual(await preflight({ mode: 'deprecate', name: NAME, version: '1.2.3', message: ' 请升级 ' }, { fetch: padded.fetch, list }),
     { needs_write: false, version: '1.2.3', registry: 'deprecated' });
   await assert.rejects(preflight({ mode: 'deprecate', name: NAME, version: '1.2.3', message: '请升级' }, { fetch: missing.fetch, list }), /不存在/);
   for (const [name, version, message, error] of [['foo', '1.2.3', 'm', /package/], [NAME, '^1.2.3', 'm', /semver/], [NAME, '1.2.3+b', 'm', /semver/], [NAME, '1.2.3', '  ', /message/]])
@@ -237,6 +240,41 @@ test('注销较慢时 cli-done.json 先写出：浏览器分支照常结束，�
   assert.deepEqual(finish(h.dir), done);
   assert.match(h.calls().at(-1), /^logout /);
   assert.deepEqual(readdirSync(h.tmpRoot), [], 'logout 之后临时目录已删除');
+});
+
+test('run-cli：npm notice 等普通日志里夹带的 Login at: 链接不触发授权链接采集或中止', async () => {
+  const h = cliHarness('notice');
+  const running = runCli({ mode: 'bootstrap', name: NAME }, h.options);
+  await until(() => existsSync(`${h.log}.pid`), '假 npm login 启动');
+  await delay(300);
+  assert.equal(readState(h.dir, FILES.auth), null, '整行不是授权提示行，不采集');
+  assert.equal(readState(h.dir, FILES.abort), null);
+  writeAbort(h.dir, '测试结束');
+  assert.match((await running).error, /浏览器侧中止：测试结束/, '没有因不可信链接而提前中止，直到测试自己中止');
+});
+
+test('bootstrap 占位发布一结束就结算该授权 seq：之后很慢的 trust 请求不让浏览器分支观测旧页面或写 browser-abort.json', async () => {
+  const h = cliHarness('slow-trust');
+  const running = runCli({ mode: 'bootstrap', name: NAME }, h.options);
+  await until(() => readState(h.dir, FILES.auth), 'auth-url.json');
+  writeFileSync(`${h.log}.release`, '');
+  await until(() => readState(h.dir, FILES.auth)?.seq === 2, '占位发布的授权链接');
+  assert.equal(readState(h.dir, FILES.settled)?.seq, 1, '占位授权还没结束');
+  writeFileSync(`${h.log}.placeholder`, '');
+  assert.deepEqual(await until(() => readState(h.dir, FILES.settled)?.seq === 2 && readState(h.dir, FILES.settled), '占位授权结算'), { seq: 2, phase: 'bootstrap' });
+  assert.equal(readState(h.dir, FILES.done), null, 'trust 还在跑');
+
+  // 浏览器分支已开过 seq 2、点过按钮：trust 慢到远超 30 秒宽限，页面停在无法识别，也不观测、不放弃。
+  writeState(h.dir, FILES.state, { startedAt: 0, steps: 1, seq: 2, authId: 'write-1', credentials: false, acted: true, asks: {} });
+  let time = 0, released = false;
+  const browser = { observe: async () => assert.fail('占位授权已结算，不再观测旧页面'), open: async () => assert.fail('不重开链接') };
+  const result = await pollStep({ dir: h.dir, browser, now: () => time, sleep: async ms => {
+    time += 60_000 + ms;
+    if (!released) { released = true; writeFileSync(`${h.log}.write`, ''); await until(() => readState(h.dir, FILES.done), 'cli-done.json'); }
+  } });
+  assert.deepEqual(result, { action: 'done', reason: 'npm CLI 已结束' });
+  assert.equal(readState(h.dir, FILES.abort), null);
+  assert.deepEqual(await running, { ok: true, exitCode: 0, error: null, phase: 'bootstrap' });
 });
 
 test('run-cli 拒绝不是 www.npmjs.com 的授权链接', async () => {
@@ -547,7 +585,7 @@ const tarball = { status: 200, arrayBuffer: async () => BYTES };
 
 const HEAD = 'a'.repeat(40);
 // publish.yml 经 npm publish --provenance 留下的 SLSA v1 in-toto Statement（结构同 registry 上的真实样本）。
-const statement = ({ sha512 = createHash('sha512').update(BYTES).digest('hex'), repository = 'https://github.com/coda-console/coda-plugins',
+const statement = ({ sha512 = createHash('sha512').update(BYTES).digest('hex'), ref = 'refs/heads/main', repository = 'https://github.com/coda-console/coda-plugins',
   path = '.github/workflows/publish.yml', subject = 'pkg:npm/%40coda-console/foo@1.2.3' } = {}) => ({
   _type: 'https://in-toto.io/Statement/v1',
   subject: [{ name: subject, digest: { sha512 } }],
@@ -555,7 +593,7 @@ const statement = ({ sha512 = createHash('sha512').update(BYTES).digest('hex'), 
   predicate: {
     buildDefinition: {
       buildType: 'https://slsa-framework.github.io/github-actions-buildtypes/workflow/v1',
-      externalParameters: { workflow: { ref: 'refs/heads/main', repository, path } },
+      externalParameters: { workflow: { ref, repository, path } },
       internalParameters: { github: { event_name: 'workflow_dispatch', repository_id: '900000001', repository_owner_id: '200000001', runner_environment: 'github-hosted' } },
       resolvedDependencies: [{ uri: 'git+https://github.com/coda-console/coda-plugins@refs/heads/main', digest: { gitCommit: HEAD } }],
     },
@@ -629,6 +667,7 @@ test('verify-bootstrap：provenance 的仓库、工作流、tarball SHA-512、�
   const cases = [
     [{ provenance: statement({ repository: 'https://github.com/someone/else' }) }, /构建工作流是 https:\/\/github\.com\/someone\/else 的 \.github\/workflows\/publish\.yml，预期 https:\/\/github\.com\/coda-console\/coda-plugins/],
     [{ provenance: statement({ path: '.github/workflows/release.yml' }) }, /构建工作流是 .*\/release\.yml，预期 .* \.github\/workflows\/publish\.yml/],
+    [{ provenance: statement({ ref: 'refs/heads/feat-x' }) }, /ref 是 refs\/heads\/feat-x，预期 refs\/heads\/main/],
     [{ provenance: statement({ sha512: createHash('sha512').update('other bytes').digest('hex') }) }, /SHA-512 .* 与下载的 tarball .* 不符/],
     [{ provenance: statement({ subject: 'pkg:npm/%40coda-console/foo@1.2.4' }) }, /subject 里没有 pkg:npm\/%40coda-console\/foo@1\.2\.3/],
     [{ signatures: [] }, /没有签名/],
@@ -660,5 +699,13 @@ test('npm-admin.bpmn 只运行已合并提交，只调专用能力，不调 oper
   assert.match(bpmn, /<coda:output name="auth_seq" \/>\s*<coda:output name="auth_id" \/>\s*<\/extensionElements>\s*<script>node scripts\/npm-admin\.mjs poll-step/);
   assert.deepEqual([...bpmn.matchAll(/sourceRef="(\w+)" targetRef="fillSystemRetry"/g)].map(match => match[1]), ['systemRechecked']);
   assert.match(bpmn, /targetRef="fillSystemRetry">\s*<conditionExpression[^>]*>=recheckSystem\.action = "system_auth"</);
+  // 35 秒重试也失败：放弃原因取重试那次调用的 result / reason，不再是第一次的 desktop_busy。
+  for (const [retry, abort] of [['fillUserRetry', 'abortUserRetry'], ['fillPassRetry', 'abortPassRetry'], ['fillSystemRetry', 'abortSystemRetry']]) {
+    assert.match(bpmn, new RegExp(`<scriptTask id="${abort}"[^]*?name="REASON" value="[^"]*\\{\\{${retry}\\.result\\}\\}[^"]*\\{\\{${retry}\\.reason\\}\\}`));
+    assert.doesNotMatch(bpmn.match(new RegExp(`<scriptTask id="${abort}"[^]*?</scriptTask>`))[0], /desktop_busy|fill(User|Pass|System)\./);
+  }
+  assert.match(bpmn, /id="user-retry-failed" sourceRef="userRetried" targetRef="abortUserRetry"/);
+  assert.match(bpmn, /id="pass-retry-failed" sourceRef="passRetried" targetRef="abortPassRetry"/);
+  assert.match(bpmn, /id="system-retry-failed" sourceRef="systemRetried" targetRef="abortSystemRetry"/);
   assert.ok(existsSync(FAKE));
 });

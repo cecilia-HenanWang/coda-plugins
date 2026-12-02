@@ -49,10 +49,17 @@ export function cliAuthId(raw) {
   return CLI_PATH.exec(url.pathname)?.[1] ?? CLI_PATH.exec(url.searchParams.get('next') ?? '')?.[1] ?? null;
 }
 
-// 去掉双向隔离符后：登录目标站点必须恰好是 npmjs.com，且文本里不能出现其他带点的域名。
+// 去掉双向隔离符后，文案里明确写出的登录目标站点。
+function signInTargets(text) {
+  return SIGN_IN_TARGETS.flatMap(pattern => [...text.matchAll(pattern)].map(match => (match[1] ?? match[2].replace(/[?.!]+$/, '')).trim().toLowerCase()));
+}
+
+const joinTexts = texts => texts.join(' ').replace(BIDI, '');
+
+// 登录目标站点必须恰好是 npmjs.com，且文本里不能出现其他带点的域名。
 function mentionsOnlyNpmjs(texts) {
-  const text = texts.join(' ').replace(BIDI, '');
-  const targets = SIGN_IN_TARGETS.flatMap(pattern => [...text.matchAll(pattern)].map(match => (match[1] ?? match[2].replace(/[?.!]+$/, '')).trim().toLowerCase()));
+  const text = joinTexts(texts);
+  const targets = signInTargets(text);
   const dotted = text.match(TOKEN)?.map(t => t.toLowerCase()).filter(t => t.includes('.')) ?? [];
   return targets.length > 0 && targets.every(t => t === 'npmjs.com') && dotted.length > 0 && dotted.every(t => t === 'npmjs.com');
 }
@@ -72,6 +79,9 @@ function classifySheet(snapshot) {
     const [field] = enabled;
     if (field.helperOwned !== true || field.bundleId !== HELPER) return ['unknown', 'Sheet 里的密码框不归属 AuthenticationServices.Helper'];
     if (field.linkedToSafariWindow !== true) return ['unknown', 'Sheet 里的密码框的父链没有连回 Safari 窗口'];
+    // 真机密码框页通常只显示账号、不重复域名：没有站点文案照常放行，文案明确写了别的站点才拒绝。
+    const other = signInTargets(joinTexts(list(sheet.texts))).find(target => target !== 'npmjs.com');
+    if (other) return ['unknown', `Sheet 文案明确是登录 ${other}，不是 npmjs.com`];
     return ['passkey-password-ready', 'Passkey 弹窗已出现归属系统 Helper 的唯一密码框，等待本人输入'];
   }
   if (list(sheet.secureFields).length > 0) return ['unknown', 'Sheet 里的密码框未启用'];

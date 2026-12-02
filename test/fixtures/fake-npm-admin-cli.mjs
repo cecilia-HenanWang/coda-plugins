@@ -1,7 +1,8 @@
 // npm-admin.test.mjs 的假 npm 与假 publish-npm.mjs：argv 为 npm|publish <原参数…>，行为由 FAKE_SCENARIO 决定，调用记进 FAKE_LOG。
 // 假写操作照 npm otplease 的规矩：stdin 与 stdout 不都是 TTY 就不给授权链接，直接以 EOTP 失败。
 // 场景（登录都等 .release 放行）：ok；slow（注销等 .logout）；logout-fail（注销失败）；slow-write（写操作不要授权，等 .write 才结束）。
-// 另有 hang（登录挂住）与 evil / noid（登录给出不可信的授权链接）。
+// slow-trust（bootstrap）：占位发布要授权，等 .placeholder 放行后按 CODA_NPM_AUTH_SETTLE_MARKER 打印标记行，再等 .write 才结束（模拟很慢的 trust 请求）。
+// 另有 hang（登录挂住）、notice（登录只打印夹在 npm notice 里的 Login at:，不是授权提示行）与 evil / noid（登录给出不可信的授权链接）。
 import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
 
 const [cmd, ...args] = process.argv.slice(2);
@@ -17,7 +18,16 @@ if (cmd === 'publish') {
     console.error('npm error code EOTP\nnpm error This operation requires a one-time password from your authenticator.');
     process.exit(1);
   }
-  if (scenario === 'slow-write') {
+  if (scenario === 'slow-trust') {
+    console.log('Authenticate your account at:\nhttps://www.npmjs.com/auth/cli/write-1\nPress ENTER to open in the browser...');
+    const wait = setInterval(() => {
+      if (existsSync(`${process.env.FAKE_LOG}.placeholder`)) {
+        clearInterval(wait);
+        if (process.env.CODA_NPM_AUTH_SETTLE_MARKER) console.log(process.env.CODA_NPM_AUTH_SETTLE_MARKER);
+        const trust = setInterval(() => { if (existsSync(`${process.env.FAKE_LOG}.write`)) clearInterval(trust); }, 20);
+      }
+    }, 20);
+  } else if (scenario === 'slow-write') {
     const wait = setInterval(() => { if (existsSync(`${process.env.FAKE_LOG}.write`)) clearInterval(wait); }, 20);
   } else console.log('Authenticate your account at:\nhttps://www.npmjs.com/auth/cli/write-1\nPress ENTER to open in the browser...');
 } else if (args[0] === 'login') {
@@ -25,10 +35,11 @@ if (cmd === 'publish') {
   writeFileSync(`${process.env.FAKE_LOG}.pid`, String(process.pid));
   writeFileSync(userconfig, '//registry.npmjs.org/:_authToken=npm_FAKETOKEN123\n');
   const url = { evil: 'https://www.npmjs.com.evil.test/login', noid: 'https://www.npmjs.com/login' }[scenario] ?? 'https://www.npmjs.com/login?next=/login/cli/login-1';
-  console.log(`Login at:\n${url}`);
-  if (['ok', 'slow', 'logout-fail', 'slow-write'].includes(scenario)) {
+  if (scenario === 'notice') console.log('npm notice Login at: https://www.npmjs.com/login/cli/notice-noise');
+  else console.log(`Login at:\n${url}`);
+  if (['ok', 'slow', 'logout-fail', 'slow-write', 'slow-trust'].includes(scenario)) {
     const wait = setInterval(() => { if (existsSync(`${process.env.FAKE_LOG}.release`)) clearInterval(wait); }, 20);
-  } else if (scenario === 'hang') hang();
+  } else if (scenario === 'hang' || scenario === 'notice') hang();
 } else if (args[0] === 'whoami') console.log('coda-bot');
 else if (args[0] === 'logout' && scenario === 'logout-fail') {
   log(`logout ${userconfig}`);

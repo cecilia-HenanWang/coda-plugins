@@ -4,6 +4,7 @@
      分支 1 在隔离 npmrc 下跑 npm CLI；分支 2 在 Safari 打开授权链接，按页面状态要人机验证（verify-human）、npm 凭据（secret-request + secret-fill）
      或系统密码（secret-fill system），安全密钥与 Passkey 继续按钮由脚本自己点，观测与点击都绑定本次 CLI 授权链接的标识。
      CLI 每完成一步授权写 auth-settled.json，分支 2 随即停止观测旧页面。任何一方放弃都写 browser-abort.json，CLI 随即 logout 退出。
+     bootstrap 的占位发布一结束，publish-npm.mjs 打印标记行，run-cli 立即写 auth-settled.json，之后慢的 trust 请求不再被当成还在等浏览器。
      「核对结果」在写入成功但 cleanup.json 未确认 npm logout 时报错：写入已完成，提示勿重复执行、去 npmjs.com 撤销本次 CLI 会话。 -->
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="npm-admin-definitions" targetNamespace="https://coda.pub/workflows/coda-plugins">
@@ -168,7 +169,7 @@
     <sequenceFlow id="user-retry-ok" sourceRef="userRetried" targetRef="fillPass">
       <conditionExpression xsi:type="tFormalExpression">=fillUserRetry.result = "filled"</conditionExpression>
     </sequenceFlow>
-    <sequenceFlow id="user-retry-failed" sourceRef="userRetried" targetRef="abortWeb" />
+    <sequenceFlow id="user-retry-failed" sourceRef="userRetried" targetRef="abortUserRetry" />
 
     <callActivity id="fillPass" name="代填密码" calledElement="secret-fill">
       <extensionElements>
@@ -202,12 +203,23 @@
     <sequenceFlow id="pass-retry-ok" sourceRef="passRetried" targetRef="signIn">
       <conditionExpression xsi:type="tFormalExpression">=fillPassRetry.result = "filled"</conditionExpression>
     </sequenceFlow>
-    <sequenceFlow id="pass-retry-failed" sourceRef="passRetried" targetRef="abortWeb" />
+    <sequenceFlow id="pass-retry-failed" sourceRef="passRetried" targetRef="abortPassRetry" />
     <scriptTask id="abortWeb" name="放弃：网页代填" scriptFormat="bash" coda:timeout="2">
       <extensionElements><coda:env name="REASON" value="npm 登录代填没有完成（用户名 {{fillUser.result}}，密码 {{fillPass.result}}）：{{fillUser.reason}} {{fillPass.reason}}" /></extensionElements>
       <script>node scripts/npm-admin.mjs abort-browser</script>
     </scriptTask>
     <sequenceFlow id="abort-web-ended" sourceRef="abortWeb" targetRef="browserEnded" />
+    <!-- 35 秒后的重试也失败：原因取重试那次调用的结果，不再带第一次的 desktop_busy -->
+    <scriptTask id="abortUserRetry" name="放弃：重试代填用户名" scriptFormat="bash" coda:timeout="2">
+      <extensionElements><coda:env name="REASON" value="npm 登录重试代填用户名没有完成（{{fillUserRetry.result}}）：{{fillUserRetry.reason}}" /></extensionElements>
+      <script>node scripts/npm-admin.mjs abort-browser</script>
+    </scriptTask>
+    <sequenceFlow id="abort-user-retry-ended" sourceRef="abortUserRetry" targetRef="browserEnded" />
+    <scriptTask id="abortPassRetry" name="放弃：重试代填密码" scriptFormat="bash" coda:timeout="2">
+      <extensionElements><coda:env name="REASON" value="npm 登录重试代填密码没有完成（{{fillPassRetry.result}}）：{{fillPassRetry.reason}}" /></extensionElements>
+      <script>node scripts/npm-admin.mjs abort-browser</script>
+    </scriptTask>
+    <sequenceFlow id="abort-pass-retry-ended" sourceRef="abortPassRetry" targetRef="browserEnded" />
 
     <scriptTask id="signIn" name="点击 Sign In" scriptFormat="bash" coda:timeout="3" coda:runsOn="darwin">
       <script>node scripts/npm-admin.mjs post-web-login</script>
@@ -271,12 +283,17 @@
     <sequenceFlow id="system-retry-ok" sourceRef="systemRetried" targetRef="toPoll">
       <conditionExpression xsi:type="tFormalExpression">=fillSystemRetry.result = "submitted"</conditionExpression>
     </sequenceFlow>
-    <sequenceFlow id="system-retry-failed" sourceRef="systemRetried" targetRef="abortSystem" />
+    <sequenceFlow id="system-retry-failed" sourceRef="systemRetried" targetRef="abortSystemRetry" />
     <scriptTask id="abortSystem" name="放弃：系统密码" scriptFormat="bash" coda:timeout="2">
       <extensionElements><coda:env name="REASON" value="系统密码没有提交（{{fillSystem.result}}）：{{fillSystem.reason}}" /></extensionElements>
       <script>node scripts/npm-admin.mjs abort-browser</script>
     </scriptTask>
     <sequenceFlow id="abort-system-ended" sourceRef="abortSystem" targetRef="browserEnded" />
+    <scriptTask id="abortSystemRetry" name="放弃：重试系统密码" scriptFormat="bash" coda:timeout="2">
+      <extensionElements><coda:env name="REASON" value="系统密码重试没有提交（{{fillSystemRetry.result}}）：{{fillSystemRetry.reason}}" /></extensionElements>
+      <script>node scripts/npm-admin.mjs abort-browser</script>
+    </scriptTask>
+    <sequenceFlow id="abort-system-retry-ended" sourceRef="abortSystemRetry" targetRef="browserEnded" />
 
     <exclusiveGateway id="browserEnded" />
     <sequenceFlow id="browser-to-join" sourceRef="browserEnded" targetRef="join" />
