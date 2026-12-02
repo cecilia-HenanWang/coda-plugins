@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // 经 macOS 原生 Safari 的无障碍树观测 npm 登录页，并只点两个白名单按钮。
 // 不接触任何密码或密钥，不提供点击 Cloudflare / 人机验证复选框或任意按钮的入口。
-//   node scripts/npm-browser.mjs observe
+// 观测与点击都绑定一次 CLI 授权：<id> 是授权链接里 /login/cli/<id> 或 /auth/cli/<id> 的标识，焦点 Safari 窗口的网页必须属于它。
+//   node scripts/npm-browser.mjs observe <id>
 //   node scripts/npm-browser.mjs open <https://www.npmjs.com/...>
-//   node scripts/npm-browser.mjs press-web-button <Sign In|Use security key>
-//   node scripts/npm-browser.mjs press-passkey-continue
+//   node scripts/npm-browser.mjs press-web-button <Sign In|Use security key> <id>
+//   node scripts/npm-browser.mjs press-passkey-continue <id>
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { accessSync, constants, readFileSync, renameSync, rmSync } from 'node:fs';
@@ -39,6 +40,15 @@ function npmUrl(raw) {
   try { return new URL(validateNpmAuthUrl(raw)); } catch { return null; }
 }
 
+const CLI_PATH = /^\/(?:login|auth)\/cli\/([A-Za-z0-9-]+)\/?$/;
+
+// npmjs.com 地址所属的 CLI 授权标识：路径 /auth/cli/<id> 或 /login/cli/<id>，或登录页 next 参数解码后的 /login/cli/<id>；没有则为 null。
+export function cliAuthId(raw) {
+  const url = npmUrl(raw);
+  if (!url) return null;
+  return CLI_PATH.exec(url.pathname)?.[1] ?? CLI_PATH.exec(url.searchParams.get('next') ?? '')?.[1] ?? null;
+}
+
 // 去掉双向隔离符后：登录目标站点必须恰好是 npmjs.com，且文本里不能出现其他带点的域名。
 function mentionsOnlyNpmjs(texts) {
   const text = texts.join(' ').replace(BIDI, '');
@@ -55,6 +65,7 @@ function classifySheet(snapshot) {
   const sheet = snapshot.sheet;
   if (list(snapshot.helperPids).length === 0) return ['unknown', '存在附属 Sheet，但 AuthenticationServices.Helper 没有运行'];
   if (sheet.sheets !== 1) return ['unknown', '焦点窗口的附属 Sheet 不止一个'];
+  if (sheet.attachedToWindow !== true) return ['unknown', 'Sheet 的父链没有连回已核实的 Safari 窗口'];
   const enabled = list(sheet.secureFields).filter(field => field?.enabled);
   if (enabled.length > 1) return ['unknown', 'Sheet 里有多个启用的密码框'];
   if (enabled.length === 1) {
@@ -71,18 +82,20 @@ function classifySheet(snapshot) {
   return ['passkey-confirm', 'Passkey 确认弹窗指向 npmjs.com，且有唯一的继续按钮'];
 }
 
-export function classifySnapshot(snapshot) {
-  const [state, reason] = classify(snapshot);
+// expectedId 是本次 CLI 授权的标识；网页属于别的授权（另一个 npm 窗口或标签页）时一律 unknown。
+export function classifySnapshot(snapshot, expectedId) {
+  const [state, reason] = classify(snapshot, expectedId);
   return { state, reason };
 }
 
-function classify(snapshot) {
+function classify(snapshot, expectedId) {
   if (!snapshot || typeof snapshot !== 'object') return ['unknown', '快照不是对象'];
   if (snapshot.axTrusted === false) return ['unknown', '没有辅助功能权限'];
   if (snapshot.incomplete === true) return ['unknown', `无障碍树扫描不完整（${snapshot.incompleteReason ?? '原因未知'}）`];
   if (snapshot.frontBundle !== SAFARI) return ['unknown', '前台应用不是 Safari'];
   const url = npmUrl(snapshot.url);
   if (!url) return ['unknown', '活动网页不是 https://www.npmjs.com'];
+  if (!expectedId || cliAuthId(snapshot.url) !== expectedId) return ['unknown', '活动网页不属于本次 CLI 授权（可能切到了别的 npm 窗口或标签页）'];
   const web = snapshot.web ?? {};
   const checkboxes = list(web.checkboxes), fields = list(web.textFields), buttons = list(web.buttons);
 
@@ -167,34 +180,34 @@ export async function openAuthUrl(url, runner) {
   return { ok: true, url: href };
 }
 
-export async function observeSafari(runner) {
+export async function observeSafari(runner, expectedId) {
   const snapshot = parseJson(await runner('safari-ax', ['snapshot']), '读取 Safari 快照');
-  return { ...classifySnapshot(snapshot), snapshot };
+  return { ...classifySnapshot(snapshot, expectedId), snapshot };
 }
 
 const REQUIRED_STATE = { 'Sign In': 'npm-login', 'Use security key': 'npm-security-key' };
 
-export async function pressWebButton(button, runner) {
+// 点击前 JS 先按 expectedId 观测分类，safari-ax 点击时再对当前焦点窗口重核一次同一标识。
+export async function pressWebButton(button, runner, expectedId) {
   if (!WEB_BUTTONS.includes(button)) throw new Error(`只允许点击 ${WEB_BUTTONS.join(' / ')}`);
-  const { state, reason } = await observeSafari(runner);
+  const { state, reason } = await observeSafari(runner, expectedId);
   if (state !== REQUIRED_STATE[button]) throw new Error(`当前状态是 ${state}，不点击 ${button}：${reason}`);
-  return parseJson(await runner('safari-ax', ['press-web-button', button]), `点击 ${button}`);
+  return parseJson(await runner('safari-ax', ['press-web-button', button, expectedId]), `点击 ${button}`);
 }
 
-export async function pressPasskeyContinue(runner) {
-  const { state, reason } = await observeSafari(runner);
+export async function pressPasskeyContinue(runner, expectedId) {
+  const { state, reason } = await observeSafari(runner, expectedId);
   if (state !== 'passkey-confirm') throw new Error(`当前状态是 ${state}，不点击继续：${reason}`);
-  return parseJson(await runner('safari-ax', ['press-passkey-continue']), '点击 Passkey 继续');
+  return parseJson(await runner('safari-ax', ['press-passkey-continue', expectedId]), '点击 Passkey 继续');
 }
 
 export async function main(argv = process.argv.slice(2), runner = createRunner()) {
-  const [command, arg, ...rest] = argv;
-  const usage = () => { throw new Error('用法：observe | open <url> | press-web-button <Sign In|Use security key> | press-passkey-continue'); };
-  if (rest.length) usage();
-  if (command === 'observe' && arg === undefined) return observeSafari(runner);
-  if (command === 'open' && arg !== undefined) return openAuthUrl(arg, runner);
-  if (command === 'press-web-button' && arg !== undefined) return pressWebButton(arg, runner);
-  if (command === 'press-passkey-continue' && arg === undefined) return pressPasskeyContinue(runner);
+  const [command, ...args] = argv;
+  const usage = () => { throw new Error('用法：observe <id> | open <url> | press-web-button <Sign In|Use security key> <id> | press-passkey-continue <id>'); };
+  if (command === 'observe' && args.length === 1) return observeSafari(runner, args[0]);
+  if (command === 'open' && args.length === 1) return openAuthUrl(args[0], runner);
+  if (command === 'press-web-button' && args.length === 2) return pressWebButton(args[0], runner, args[1]);
+  if (command === 'press-passkey-continue' && args.length === 1) return pressPasskeyContinue(runner, args[0]);
   return usage();
 }
 

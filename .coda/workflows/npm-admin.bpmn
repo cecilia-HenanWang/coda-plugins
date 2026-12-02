@@ -2,7 +2,9 @@
 <!-- npm 兜底操作：新包首发（mode=bootstrap：占位、可信发布配置，再由 publish.yml 发首个版本）与单版本废弃（mode=deprecate）。
      常规发版走 .github/workflows/publish.yml。两个并行分支只经 $CODA_ARTIFACTS/npm-admin/ 的非密文状态文件交流（scripts/npm-admin.mjs）：
      分支 1 在隔离 npmrc 下跑 npm CLI；分支 2 在 Safari 打开授权链接，按页面状态要人机验证（verify-human）、npm 凭据（secret-request + secret-fill）
-     或系统密码（secret-fill system），安全密钥与 Passkey 继续按钮由脚本自己点。任何一方放弃都写 browser-abort.json，CLI 随即 logout 退出。 -->
+     或系统密码（secret-fill system），安全密钥与 Passkey 继续按钮由脚本自己点，观测与点击都绑定本次 CLI 授权链接的标识。
+     CLI 每完成一步授权写 auth-settled.json，分支 2 随即停止观测旧页面。任何一方放弃都写 browser-abort.json，CLI 随即 logout 退出。
+     「核对结果」在写入成功但 cleanup.json 未确认 npm logout 时报错：写入已完成，提示勿重复执行、去 npmjs.com 撤销本次 CLI 会话。 -->
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="npm-admin-definitions" targetNamespace="https://coda.pub/workflows/coda-plugins">
   <process id="npm-admin" name="npm 首发与废弃" isExecutable="true" coda:mergedOnly="true" coda:concurrency="npm-admin"
@@ -63,6 +65,8 @@
       <extensionElements>
         <coda:output name="action" />
         <coda:output name="reason" />
+        <coda:output name="auth_seq" />
+        <coda:output name="auth_id" />
       </extensionElements>
       <script>node scripts/npm-admin.mjs poll-step</script>
     </scriptTask>
@@ -210,7 +214,7 @@
     </scriptTask>
     <sequenceFlow id="sign-in-to-poll" sourceRef="signIn" targetRef="toPoll" />
 
-    <!-- Passkey 的系统密码：同样桌面忙时重试一次 -->
+    <!-- Passkey 的系统密码：桌面忙时等 35 秒，先只读核验仍是给出 system_auth 的那次授权（同 seq、同标识）的 Passkey 密码框，才重试一次 -->
     <callActivity id="fillSystem" name="系统密码" calledElement="secret-fill">
       <extensionElements>
         <coda:param name="target" value="system" />
@@ -229,7 +233,33 @@
     <intermediateCatchEvent id="waitSystem" name="桌面忙，等 35 秒">
       <timerEventDefinition><timeDuration xsi:type="tFormalExpression">PT35S</timeDuration></timerEventDefinition>
     </intermediateCatchEvent>
-    <sequenceFlow id="to-system-retry" sourceRef="waitSystem" targetRef="fillSystemRetry" />
+    <sequenceFlow id="to-system-recheck" sourceRef="waitSystem" targetRef="recheckSystem" />
+    <scriptTask id="recheckSystem" name="重试前核验 Safari" scriptFormat="bash" coda:timeout="3" coda:runsOn="darwin">
+      <extensionElements>
+        <coda:env name="SEQ" value="=poll.auth_seq" />
+        <coda:env name="AUTH_ID" value="=poll.auth_id" />
+        <coda:output name="action" />
+        <coda:output name="reason" />
+      </extensionElements>
+      <script>node scripts/npm-admin.mjs verify-system-auth --seq="$SEQ" --auth-id="$AUTH_ID"</script>
+    </scriptTask>
+    <sequenceFlow id="to-system-rechecked" sourceRef="recheckSystem" targetRef="systemRechecked" />
+    <exclusiveGateway id="systemRechecked" default="recheck-other" />
+    <sequenceFlow id="to-system-retry" sourceRef="systemRechecked" targetRef="fillSystemRetry">
+      <conditionExpression xsi:type="tFormalExpression">=recheckSystem.action = "system_auth"</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="recheck-continue" sourceRef="systemRechecked" targetRef="toPoll">
+      <conditionExpression xsi:type="tFormalExpression">=recheckSystem.action = "continue"</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="recheck-ended" sourceRef="systemRechecked" targetRef="browserEnded">
+      <conditionExpression xsi:type="tFormalExpression">=recheckSystem.action = "done"</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="recheck-other" sourceRef="systemRechecked" targetRef="abortRecheck" />
+    <scriptTask id="abortRecheck" name="放弃：重试前核验没通过" scriptFormat="bash" coda:timeout="2">
+      <extensionElements><coda:env name="REASON" value="重试系统密码前核验没有通过（{{recheckSystem.action}}）：{{recheckSystem.reason}}" /></extensionElements>
+      <script>node scripts/npm-admin.mjs abort-browser</script>
+    </scriptTask>
+    <sequenceFlow id="abort-recheck-ended" sourceRef="abortRecheck" targetRef="browserEnded" />
     <callActivity id="fillSystemRetry" name="重试系统密码" calledElement="secret-fill">
       <extensionElements>
         <coda:param name="target" value="system" />
@@ -279,7 +309,7 @@
     <endEvent id="finished" name="完成" coda:status="npm {{inputs.mode}} {{inputs.package}} 已完成">
       <extensionElements>
         <coda:output name="result" value="done" />
-        <coda:output name="message" value="{{if inputs.mode = &quot;bootstrap&quot; then inputs.package + &quot;@&quot; + preflight.version + &quot; 已首发：占位与可信发布已配置，publish.yml 发布的版本已核对 SHA-1 与 provenance。&quot; else inputs.package + &quot;@&quot; + preflight.version + &quot; 已废弃。&quot;}}" />
+        <coda:output name="message" value="{{if inputs.mode = &quot;bootstrap&quot; then inputs.package + &quot;@&quot; + preflight.version + &quot; 已首发：占位与可信发布已配置，publish.yml 发布的版本已核对 SHA-1，provenance 的 SHA-512 与构建工作流（本仓 publish.yml）一致。&quot; else inputs.package + &quot;@&quot; + preflight.version + &quot; 已废弃。&quot;}}" />
       </extensionElements>
     </endEvent>
   </process>

@@ -2,7 +2,7 @@
 // Default: publish versions not on npm yet. --bootstrap: reserve missing names at 0.0.0 and configure trusted publishing.
 // Run bootstrap only after publish.yml is on main, then dispatch it within npm's two-day validation window.
 // --package <name> narrows any mode to one package of this repo. --deprecate --package <name> --version <v> --message <m>
-// deprecates exactly one version and verifies it; the package may already be gone from plugins/.
+// deprecates exactly one version and verifies it; the package may already be gone from plugins/ if its registry repository is this repo.
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,6 +18,8 @@ export const WORKFLOW = 'publish.yml';
 const NAME = /^@coda-console\/[a-z][a-z0-9-]*$/;
 // A user or isolated .npmrc may point the @coda-console scope elsewhere; the scope flag wins over it and keeps the npmrc credentials.
 export const REGISTRY_FLAGS = [`--registry=${REGISTRY}`, `--@coda-console:registry=${REGISTRY}`];
+// npm trust rejects any flag it does not define (EUSAGE Unknown flag), the scope flag included.
+export const TRUST_FLAGS = [`--registry=${REGISTRY}`];
 
 export function packages(root = ROOT) {
   return readdirSync(join(root, 'plugins')).sort().map(id => `plugins/${id}`).map(path => {
@@ -63,8 +65,8 @@ export function selectPackages(all, name) {
 }
 
 // Runs npm with the caller's environment (npm_config_* included) and output; a non-zero exit stops the run.
-const npm = (run, args, cwd, what, positionals = []) => {
-  const result = run('npm', [...args, ...REGISTRY_FLAGS, ...positionals], { cwd, stdio: 'inherit', encoding: 'utf8' });
+const npm = (run, args, cwd, what, positionals = [], flags = REGISTRY_FLAGS) => {
+  const result = run('npm', [...args, ...flags, ...positionals], { cwd, stdio: 'inherit', encoding: 'utf8' });
   if (result.status !== 0) throw new Error(`${what} 失败：${result.error?.message ?? `npm 退出码 ${result.status}`}`);
 };
 
@@ -93,9 +95,12 @@ export function parseTrust(output) {
     repository: value.repository ?? value.claims?.repository,
     file: value.file ?? value.claims?.workflow_ref?.file,
     environment: value.environment ?? value.claims?.environment,
-    permissions: [...(value.permissions ?? []), ...(value.allowPublish === true ? ['createPackage'] : [])],
+    permissions: [...new Set([...(value.permissions ?? []), ...(value.allowPublish === true ? ['createPackage'] : [])])],
   }));
 }
+
+// `npm trust github --allow-publish` grants createPackage; npm 11 reads it back together with createStagedPackage.
+const PERMISSIONS = ['createPackage', 'createStagedPackage'];
 
 function trustDifferences(trust) {
   const differences = [];
@@ -103,7 +108,10 @@ function trustDifferences(trust) {
   if (trust.repository !== REPO) differences.push(`repository：预期 ${REPO}，实际 ${trust.repository}`);
   if (trust.file !== WORKFLOW) differences.push(`workflow file：预期 ${WORKFLOW}，实际 ${trust.file}`);
   if (trust.environment) differences.push(`environment：预期 无，实际 ${trust.environment}`);
-  if (!trust.permissions.includes('createPackage')) differences.push(`permissions：预期含 createPackage，实际 ${trust.permissions.join(',') || '无'}`);
+  const missing = trust.permissions.includes('createPackage') ? [] : ['createPackage'];
+  const extra = trust.permissions.filter(permission => !PERMISSIONS.includes(permission));
+  if (missing.length || extra.length) differences.push(`permissions：预期含 createPackage、只在 ${PERMISSIONS.join(',')} 之内，`
+    + `缺少 ${missing.join(',') || '无'}，多出 ${extra.join(',') || '无'}，实际 ${trust.permissions.join(',') || '无'}`);
   return differences;
 }
 
@@ -119,10 +127,10 @@ export function bootstrap({ dir, manifest: { name, repository } }, run = spawnSy
       npm(run, ['publish', '--access=public', '--tag=bootstrap', '--ignore-scripts'], stage, `发布 ${name}@0.0.0 占位`);
     } finally { rmSync(stage, { recursive: true, force: true }); }
   }
-  const listed = run('npm', ['trust', 'list', name, '--json', ...REGISTRY_FLAGS], { encoding: 'utf8' });
+  const listed = run('npm', ['trust', 'list', name, '--json', ...TRUST_FLAGS], { encoding: 'utf8' });
   if (listed.status !== 0) throw new Error(`读取 ${name} 可信发布配置失败：${listed.error?.message ?? listed.stderr ?? listed.stdout}`);
   const trusts = parseTrust(listed.stdout ?? '');
-  if (!trusts.length) return npm(run, ['trust', 'github', name, '--repo', REPO, '--file', WORKFLOW, '--allow-publish', '--yes'], dir, `配置 ${name} 可信发布`);
+  if (!trusts.length) return npm(run, ['trust', 'github', name, '--repo', REPO, '--file', WORKFLOW, '--allow-publish', '--yes'], dir, `配置 ${name} 可信发布`, [], TRUST_FLAGS);
   const differences = trusts.flatMap(trustDifferences);
   if (differences.length) throw new Error(`${name} 已有的可信发布配置与预期不符（预期 GitHub ${REPO} 的 ${WORKFLOW}，允许发布）：\n${differences.map(line => `  ${line}`).join('\n')}`);
   console.log(`${name} 已有匹配的可信发布配置（GitHub ${REPO} ${WORKFLOW}），复用`);
@@ -148,11 +156,26 @@ export function deprecateInput({ name, version, message }) {
   return text;
 }
 
+// The `repository` of a package.json or registry document names this repo: an npm shorthand, a github.com URL or an scp-style git address.
+export function ownRepository(repository) {
+  const raw = typeof repository === 'string' ? repository : repository?.url;
+  const match = typeof raw !== 'string' ? null
+    : /^(?:github:|(?:git\+)?(?:https?|ssh|git):\/\/(?:git@)?github\.com\/|git@github\.com:)?([^/:\s]+\/[^/\s]+?)(?:\.git)?\/?$/i.exec(raw.trim());
+  return match?.[1].toLowerCase() === REPO;
+}
+
+// --deprecate only touches this repo's packages: one listed in plugins/, or one retired from plugins/ whose registry version names this repo.
+export function assertOwned(name, doc, all) {
+  if (all.some(({ manifest }) => manifest.name === name) || ownRepository(doc.repository)) return;
+  throw new Error(`${name} 不在本仓公开包清单里，registry 上该版本的 repository 也不指向 github.com/${REPO}（${JSON.stringify(doc.repository ?? null)}），不废弃`);
+}
+
 // Deprecate exactly one version that exists, then read it back; the registry may take a moment to show it. The package may be retired from plugins/.
-export async function deprecate({ name, version, message }, run = spawnSync, sleep = delay, fetch = globalThis.fetch) {
+export async function deprecate({ name, version, message }, run = spawnSync, sleep = delay, fetch = globalThis.fetch, list = packages) {
   const text = deprecateInput({ name, version, message });
   const existing = await registryVersion(name, version, fetch);
   if (existing.version !== version) throw new Error(`${name}@${version} 在 npm 上不存在（registry 返回 ${existing.status ?? JSON.stringify(existing.version)}）`);
+  assertOwned(name, existing, list());
   npm(run, ['deprecate'], undefined, `废弃 ${name}@${version}`, ['--', `${name}@${version}`, text]);
   let problem;
   for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
@@ -171,7 +194,7 @@ export async function main(argv = process.argv.slice(2), { run = spawnSync, slee
     deprecate: { type: 'boolean' }, version: { type: 'string' }, message: { type: 'string' } } });
   if (values.deprecate) {
     if (values.bootstrap || values['dry-run']) throw new Error('--deprecate 不能与 --bootstrap、--dry-run 同用');
-    return deprecate({ name: values.package, version: values.version, message: values.message }, run, sleep, fetch);
+    return deprecate({ name: values.package, version: values.version, message: values.message }, run, sleep, fetch, list);
   }
   if (values.version !== undefined || values.message !== undefined) throw new Error('--version、--message 只用于 --deprecate');
   for (const { dir, manifest } of selectPackages(list(), values.package)) {

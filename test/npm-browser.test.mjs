@@ -5,28 +5,31 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
-  classifySnapshot, compileHelper, createRunner, main, observeSafari, openAuthUrl, pressPasskeyContinue,
+  classifySnapshot, cliAuthId, compileHelper, createRunner, main, observeSafari, openAuthUrl, pressPasskeyContinue,
   pressWebButton, validateNpmAuthUrl, WEB_BUTTONS,
 } from '../scripts/npm-browser.mjs';
 
+// 本次 CLI 授权的标识，以及同站点另一个授权（别的窗口或标签页）的标识。
+const ID = '0f6e2c1a-8b9d-4e3f-a1b2-c3d4e5f6a7b8', OTHER = '9a8b7c6d-5e4f-4a3b-b2c1-d0e9f8a7b6c5';
+const NEXT = `?next=%2Flogin%2Fcli%2F${ID}`;
 const HELPER = 'com.apple.AuthenticationServices.Helper';
 const secureField = (extra = {}) => ({ role: 'AXTextField', subrole: 'AXSecureTextField', id: 'password', placeholder: null, label: 'Password', enabled: true, ...extra });
 const userField = { role: 'AXTextField', subrole: null, id: 'username', placeholder: null, label: 'Username', enabled: true };
 const button = title => ({ title, description: null });
 
-function snapshot({ url = 'https://www.npmjs.com/login', web = {}, sheet = null, ...rest } = {}) {
+function snapshot({ url = `https://www.npmjs.com/login${NEXT}`, web = {}, sheet = null, ...rest } = {}) {
   return {
     axTrusted: true, frontBundle: 'com.apple.Safari', safariRunning: true, windowTitle: 'npm | Sign In', url, webTitle: null,
     web: { embeddedAreas: [], checkboxes: [], textFields: [], buttons: [], ...web }, sheet, helperPids: [], ...rest,
   };
 }
 const loginPage = (over = {}) => snapshot({ web: { textFields: [userField, secureField()], buttons: [button('Sign In')] }, ...over });
-const keyPage = (url = 'https://www.npmjs.com/login/webauthn?next=%2Flogin%2Fcli%2Fx') =>
+const keyPage = (url = `https://www.npmjs.com/login/webauthn${NEXT}`) =>
   snapshot({ url, web: { buttons: [button('Close notification'), button('Use security key')] } });
-const sheet = (over = {}) => ({ sheets: 1, texts: ['通过“Safari”的通行密钥登录“⁦npmjs.com⁩”？'], buttons: ['继续', '取消'], secureFields: [], choiceControls: 0, ...over });
-const passkeyPage = (over = {}, page = {}) => snapshot({ url: 'https://www.npmjs.com/login/webauthn', helperPids: [123], sheet: sheet(over), ...page });
+const sheet = (over = {}) => ({ sheets: 1, texts: ['通过“Safari”的通行密钥登录“⁦npmjs.com⁩”？'], buttons: ['继续', '取消'], secureFields: [], choiceControls: 0, attachedToWindow: true, ...over });
+const passkeyPage = (over = {}, page = {}) => snapshot({ url: `https://www.npmjs.com/login/webauthn${NEXT}`, helperPids: [123], sheet: sheet(over), ...page });
 const helperPassword = (extra = {}) => ({ bundleId: HELPER, helperOwned: true, linkedToSafariWindow: true, enabled: true, ...extra });
-const state = value => classifySnapshot(value).state;
+const state = (value, id = ID) => classifySnapshot(value, id).state;
 
 test('中英文 Cloudflare Turnstile 识别为 cloudflare-turnstile', () => {
   const zh = snapshot({ windowTitle: '请稍候…', web: { embeddedAreas: [{ description: '包含 Cloudflare 安全质询的小组件', title: null, rect: null }] } });
@@ -41,23 +44,23 @@ test('中英文 Cloudflare Turnstile 识别为 cloudflare-turnstile', () => {
 
 test('npm 登录页要求唯一用户名框、密码框与 Sign In', () => {
   assert.equal(state(loginPage()), 'npm-login');
-  assert.equal(state(loginPage({ url: 'https://www.npmjs.com/login?next=%2Flogin%2Fcli%2Fx' })), 'npm-login');
+  assert.equal(state(loginPage({ url: `https://www.npmjs.com/login?next=/login/cli/${ID}` })), 'npm-login');
   const twoSignIn = loginPage();
   twoSignIn.web.buttons.push({ title: null, description: 'Sign In' });
   assert.equal(state(twoSignIn), 'unknown');
   assert.equal(state(snapshot({ web: { textFields: [userField], buttons: [button('Sign In')] } })), 'unknown');
   assert.equal(state(snapshot({ web: { textFields: [userField, secureField({ id: 'a' }), secureField({ id: 'b' })], buttons: [button('Sign In')] } })), 'unknown');
-  assert.equal(state(snapshot({ url: 'https://www.npmjs.com/', web: { textFields: [userField, secureField()], buttons: [button('Sign In')] } })), 'unknown');
+  assert.equal(state(snapshot({ url: `https://www.npmjs.com/${NEXT}`, web: { textFields: [userField, secureField()], buttons: [button('Sign In')] } })), 'unknown');
 });
 
 test('npm 安全密钥页覆盖 /login/webauthn 与 /auth/cli/', () => {
   assert.equal(state(keyPage()), 'npm-security-key');
-  assert.equal(state(keyPage('https://www.npmjs.com/auth/cli/0a1b')), 'npm-security-key');
-  assert.equal(state(keyPage('https://www.npmjs.com/login/cli/0a1b')), 'unknown');
+  assert.equal(state(keyPage(`https://www.npmjs.com/auth/cli/${ID}`)), 'npm-security-key');
+  assert.equal(state(keyPage(`https://www.npmjs.com/login/cli/${ID}`)), 'unknown');
   const two = keyPage();
   two.web.buttons.push(button('Use security key'));
   assert.equal(state(two), 'unknown');
-  assert.equal(state(snapshot({ url: 'https://www.npmjs.com/login/webauthn' })), 'unknown');
+  assert.equal(state(snapshot({ url: `https://www.npmjs.com/login/webauthn${NEXT}` })), 'unknown');
 });
 
 test('带 U+2066/U+2069 的 Passkey 确认弹窗识别为 passkey-confirm', () => {
@@ -77,6 +80,8 @@ test('仿冒域名、歧义与缺失条件的 Passkey 弹窗都是 unknown', () 
   assert.equal(state(passkeyPage({ buttons: ['继续', '继续'] })), 'unknown');
   assert.equal(state(passkeyPage({ choiceControls: 2 })), 'unknown');
   assert.equal(state(passkeyPage({ sheets: 2 })), 'unknown');
+  assert.equal(state(passkeyPage({ attachedToWindow: false })), 'unknown');
+  assert.equal(state(passkeyPage({ attachedToWindow: undefined })), 'unknown');
   assert.equal(state(passkeyPage({}, { helperPids: [] })), 'unknown');
   assert.equal(state(passkeyPage({}, { url: 'https://evil.test/' })), 'unknown');
 });
@@ -116,7 +121,7 @@ test('只有归属 Helper 且父链连回 Safari 窗口的唯一密码框才是 
   assert.equal(state(ready([helperPassword(), helperPassword({ bundleId: 'com.apple.Safari', helperOwned: false })])), 'unknown');
   assert.equal(state(passkeyPage({ secureFields: [helperPassword()] }, { helperPids: [] })), 'unknown');
   // 网页伪造的密码框只出现在网页里，没有 Sheet：既不是 passkey 状态，也不是已知登录页
-  const fake = snapshot({ url: 'https://www.npmjs.com/login/webauthn', helperPids: [123], web: { textFields: [secureField()], buttons: [] } });
+  const fake = snapshot({ url: `https://www.npmjs.com/login/webauthn${NEXT}`, helperPids: [123], web: { textFields: [secureField()], buttons: [] } });
   assert.equal(state(fake), 'unknown');
 });
 
@@ -139,6 +144,34 @@ test('非 Safari、HTTP、其他域名与异常快照都是 unknown 并带中文
   }
 });
 
+test('cliAuthId 取路径 /auth/cli/<id>、/login/cli/<id> 或 next 解码后的 /login/cli/<id>', () => {
+  for (const url of [`https://www.npmjs.com/auth/cli/${ID}`, `https://www.npmjs.com/login/cli/${ID}`, `https://www.npmjs.com/login${NEXT}`,
+    `https://www.npmjs.com/login?next=/login/cli/${ID}`, `https://www.npmjs.com/login/webauthn${NEXT}&x=1`, `https://www.npmjs.com:443/auth/cli/${ID}/`])
+    assert.equal(cliAuthId(url), ID, url);
+  for (const url of ['https://www.npmjs.com/login', 'https://www.npmjs.com/auth/cli/', `https://www.npmjs.com/auth/cli/${ID}/x`, `https://www.npmjs.com/login?next=https://evil.test/login/cli/${ID}`,
+    `https://www.npmjs.com/x/login/cli/${ID}`, `https://evil.test/auth/cli/${ID}`, `http://www.npmjs.com/auth/cli/${ID}`, `https://www.npmjs.com/auth/cli/${ID}%2Fx`, null])
+    assert.equal(cliAuthId(url), null, String(url));
+});
+
+test('同站点双窗口：焦点切到另一个 npm 登录页或另一个授权标识时一律 unknown，不点继续、不进系统密码', async () => {
+  const other = `https://www.npmjs.com/login/webauthn?next=%2Flogin%2Fcli%2F${OTHER}`;
+  for (const url of [other, `https://www.npmjs.com/auth/cli/${OTHER}`, 'https://www.npmjs.com/login', 'https://www.npmjs.com/login/webauthn']) {
+    assert.equal(state(passkeyPage({}, { url })), 'unknown', url);
+    assert.equal(state(passkeyPage({ secureFields: [helperPassword()] }, { url })), 'unknown', url);
+    assert.equal(state(loginPage({ url })), 'unknown', url);
+    assert.equal(state(keyPage(url)), 'unknown', url);
+  }
+  assert.match(classifySnapshot(passkeyPage({}, { url: other }), ID).reason, /不属于本次 CLI 授权/);
+  for (const id of [undefined, '', null]) assert.equal(classifySnapshot(passkeyPage(), id).state, 'unknown');
+  assert.equal(state(passkeyPage({}, { url: other }), OTHER), 'passkey-confirm', '对那个授权自己而言它是已知页面');
+
+  const log = [];
+  await assert.rejects(pressPasskeyContinue(fakeRunner(passkeyPage({}, { url: other }), log), ID), /当前状态是 unknown，不点击继续：.*不属于本次 CLI 授权/);
+  await assert.rejects(pressWebButton('Use security key', fakeRunner(keyPage(other), log), ID), /unknown/);
+  await assert.rejects(pressWebButton('Sign In', fakeRunner(loginPage({ url: 'https://www.npmjs.com/login' }), log), ID), /unknown/);
+  assert.deepEqual(log, Array(3).fill(['safari-ax', 'snapshot']), '只观测，没有点击');
+});
+
 test('validateNpmAuthUrl 只放行 https://www.npmjs.com', () => {
   assert.equal(validateNpmAuthUrl('https://www.npmjs.com/login?next=%2Flogin%2Fcli%2Fx'), 'https://www.npmjs.com/login?next=%2Flogin%2Fcli%2Fx');
   assert.equal(validateNpmAuthUrl('https://www.npmjs.com:443/auth/cli/x'), 'https://www.npmjs.com/auth/cli/x');
@@ -153,7 +186,7 @@ function fakeRunner(snap, log = []) {
     log.push([command, ...args]);
     if (command === 'open') return { status: 0, stdout: '', stderr: '' };
     if (args[0] === 'snapshot') return { status: 0, stdout: JSON.stringify(snap), stderr: '' };
-    return { status: 0, stdout: JSON.stringify({ ok: true, pressed: args[1] ?? '继续' }), stderr: '' };
+    return { status: 0, stdout: JSON.stringify({ ok: true, pressed: args[0] === 'press-web-button' ? args[1] : '继续' }), stderr: '' };
   };
 }
 
@@ -164,28 +197,29 @@ test('操作接口：观测、打开地址与只点白名单按钮', async () =>
   await assert.rejects(openAuthUrl('http://www.npmjs.com/', fakeRunner(null, log)));
   assert.equal(log.length, 1);
 
-  const observed = await observeSafari(fakeRunner(loginPage()));
+  const observed = await observeSafari(fakeRunner(loginPage()), ID);
   assert.equal(observed.state, 'npm-login');
-  assert.equal(observed.snapshot.url, 'https://www.npmjs.com/login');
+  assert.equal(observed.snapshot.url, `https://www.npmjs.com/login${NEXT}`);
 
   assert.deepEqual(WEB_BUTTONS, ['Sign In', 'Use security key']);
   const pressed = [];
-  assert.deepEqual(await pressWebButton('Sign In', fakeRunner(loginPage(), pressed)), { ok: true, pressed: 'Sign In' });
-  assert.deepEqual(pressed.at(-1), ['safari-ax', 'press-web-button', 'Sign In']);
-  assert.deepEqual(await pressWebButton('Use security key', fakeRunner(keyPage())), { ok: true, pressed: 'Use security key' });
-  assert.deepEqual(await pressPasskeyContinue(fakeRunner(passkeyPage())), { ok: true, pressed: '继续' });
+  assert.deepEqual(await pressWebButton('Sign In', fakeRunner(loginPage(), pressed), ID), { ok: true, pressed: 'Sign In' });
+  assert.deepEqual(pressed.at(-1), ['safari-ax', 'press-web-button', 'Sign In', ID], 'safari-ax 点击时再核一次授权标识');
+  assert.deepEqual(await pressWebButton('Use security key', fakeRunner(keyPage()), ID), { ok: true, pressed: 'Use security key' });
+  assert.deepEqual(await pressPasskeyContinue(fakeRunner(passkeyPage(), pressed), ID), { ok: true, pressed: '继续' });
+  assert.deepEqual(pressed.at(-1), ['safari-ax', 'press-passkey-continue', ID]);
 });
 
 test('白名单拒绝任意按钮名与 Turnstile 复选框，且不会调用任何 runner', async () => {
   const log = [];
   for (const name of ['Verify you are human', '请验证您是真人', 'Sign in', 'sign in', 'Cancel', '', undefined]) {
-    await assert.rejects(pressWebButton(name, fakeRunner(loginPage(), log)), /只允许点击/);
+    await assert.rejects(pressWebButton(name, fakeRunner(loginPage(), log), ID), /只允许点击/);
   }
   assert.deepEqual(log, []);
   const turnstile = snapshot({ web: { checkboxes: [{ title: null, description: 'Verify you are human' }], buttons: [button('Sign In')] } });
-  await assert.rejects(pressWebButton('Sign In', fakeRunner(turnstile, log)), /cloudflare-turnstile/);
-  await assert.rejects(pressWebButton('Use security key', fakeRunner(loginPage(), log)), /npm-login/);
-  await assert.rejects(pressPasskeyContinue(fakeRunner(passkeyPage({ texts: ['登录“evil-npmjs.com”？'] }), log)), /unknown/);
+  await assert.rejects(pressWebButton('Sign In', fakeRunner(turnstile, log), ID), /cloudflare-turnstile/);
+  await assert.rejects(pressWebButton('Use security key', fakeRunner(loginPage(), log), ID), /npm-login/);
+  await assert.rejects(pressPasskeyContinue(fakeRunner(passkeyPage({ texts: ['登录“evil-npmjs.com”？'] }), log), ID), /unknown/);
   assert.ok(log.every(entry => entry[1] === 'snapshot'));
 });
 
@@ -197,11 +231,13 @@ test('runner 失败与非 JSON 输出会明确报错', async () => {
 });
 
 test('CLI 子命令分派与未知子命令', async () => {
-  assert.equal((await main(['observe'], fakeRunner(loginPage()))).state, 'npm-login');
+  assert.equal((await main(['observe', ID], fakeRunner(loginPage()))).state, 'npm-login');
+  assert.equal((await main(['observe', OTHER], fakeRunner(loginPage()))).state, 'unknown');
   assert.equal((await main(['open', 'https://www.npmjs.com/login'], fakeRunner(null))).ok, true);
-  assert.equal((await main(['press-web-button', 'Sign In'], fakeRunner(loginPage()))).pressed, 'Sign In');
-  assert.equal((await main(['press-passkey-continue'], fakeRunner(passkeyPage()))).ok, true);
-  for (const argv of [[], ['click'], ['observe', 'x'], ['press-web-button'], ['open'], ['press-passkey-continue', 'x'], ['press-web-button', 'Sign In', 'x']]) {
+  assert.equal((await main(['press-web-button', 'Sign In', ID], fakeRunner(loginPage()))).pressed, 'Sign In');
+  assert.equal((await main(['press-passkey-continue', ID], fakeRunner(passkeyPage()))).ok, true);
+  for (const argv of [[], ['click'], ['observe'], ['observe', ID, 'x'], ['press-web-button'], ['press-web-button', 'Sign In'], ['open'],
+    ['press-passkey-continue'], ['press-passkey-continue', ID, 'x'], ['press-web-button', 'Sign In', ID, 'x']]) {
     await assert.rejects(main(argv, fakeRunner(loginPage())), /用法/);
   }
 });
@@ -251,8 +287,9 @@ test('macOS：safari-ax.swift 能编译，非法子命令与非白名单按钮�
   const root = mkdtempSync(join(tmpdir(), 'npm-browser-swift-'));
   try {
     const helper = await compileHelper({ cacheRoot: root });
-    for (const args of [[], ['bogus'], ['snapshot', 'x'], ['press-web-button'], ['press-web-button', 'Verify you are human'],
-      ['press-web-button', '请验证您是真人'], ['press-web-button', 'sign in'], ['press-web-button', 'Sign In', 'x'], ['press-passkey-continue', 'x']]) {
+    for (const args of [[], ['bogus'], ['snapshot', 'x'], ['press-web-button'], ['press-web-button', 'Verify you are human', ID],
+      ['press-web-button', '请验证您是真人', ID], ['press-web-button', 'sign in', ID], ['press-web-button', 'Sign In'], ['press-web-button', 'Sign In', ID, 'x'],
+      ['press-web-button', 'Sign In', 'a/b'], ['press-web-button', 'Sign In', ''], ['press-passkey-continue'], ['press-passkey-continue', ID, 'x'], ['press-passkey-continue', '../x']]) {
       const result = spawnSync(helper, args, { encoding: 'utf8' });
       assert.equal(result.status, 2, args.join(' '));
       assert.equal(result.stdout, '');

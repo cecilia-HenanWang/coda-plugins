@@ -1,7 +1,8 @@
 // Safari 27+ 的无障碍树观测与受限按钮点击。只在 macOS 运行；由 scripts/npm-browser.mjs 按源码哈希编译缓存。
 //   snapshot                         只读，输出 JSON
-//   press-web-button <按钮名>        仅 "Sign In" / "Use security key"
-//   press-passkey-continue           仅 npmjs.com 的 Passkey 确认弹窗里的「继续 / Continue」
+//   press-web-button <按钮名> <id>   仅 "Sign In" / "Use security key"
+//   press-passkey-continue <id>      仅 npmjs.com 的 Passkey 确认弹窗里的「继续 / Continue」
+// <id> 是本次 CLI 授权的标识：点击时焦点窗口活动网页的 AXURL 必须属于它（路径 /auth/cli/<id>、/login/cli/<id> 或 next=/login/cli/<id>）。
 // 点击一律走 AXPress，不合成鼠标事件；绝不读取任何输入框的值（密码框只报告存在与归属）。
 import AppKit
 import ApplicationServices
@@ -148,10 +149,12 @@ struct SheetScan {
     var buttonElements: [(name: String, element: AXUIElement)] = []
     var secure: [[String: Any]] = []
     var choiceControls = 0
+    var attachedToWindow = false
 }
 
 func scanSheets(_ sheets: [AXUIElement], window: AXUIElement, gaps: Gaps) -> SheetScan {
     var scan = SheetScan(count: sheets.count)
+    scan.attachedToWindow = sheets.allSatisfy { hasParentChain($0, to: window) }
     var nodes = 0
     func walk(_ e: AXUIElement, _ depth: Int) {
         guard withinLimits(depth, nodes, gaps) else { return }
@@ -193,7 +196,7 @@ struct Observation {
         var sheetValue: Any = NSNull()
         if let s = sheet {
             sheetValue = ["sheets": s.count, "texts": s.texts, "buttons": s.buttons,
-                          "secureFields": s.secure, "choiceControls": s.choiceControls]
+                          "secureFields": s.secure, "choiceControls": s.choiceControls, "attachedToWindow": s.attachedToWindow]
         }
         return ["axTrusted": trusted, "frontBundle": json(front), "safariRunning": safariRunning,
                 "windowTitle": json(windowTitle), "url": json(page.url), "webTitle": json(page.title),
@@ -226,6 +229,21 @@ func observe() -> Observation {
 func isNpmURL(_ raw: String?) -> Bool {
     guard let raw, let c = URLComponents(string: raw) else { return false }
     return c.scheme == "https" && c.host == "www.npmjs.com" && c.user == nil && c.password == nil && c.port == nil
+}
+
+let cliPath = try! NSRegularExpression(pattern: #"^/(?:login|auth)/cli/([A-Za-z0-9-]+)/?$"#)
+
+func cliPathId(_ path: String) -> String? {
+    let ns = path as NSString
+    guard let m = cliPath.firstMatch(in: path, range: NSRange(location: 0, length: ns.length)) else { return nil }
+    return ns.substring(with: m.range(at: 1))
+}
+
+// 与 npm-browser.mjs 的 cliAuthId 一致：路径优先，其次是 next 参数解码后的路径。
+func cliAuthId(_ raw: String?) -> String? {
+    guard isNpmURL(raw), let c = URLComponents(string: raw!) else { return nil }
+    if let id = cliPathId(c.percentEncodedPath) { return id }
+    return c.queryItems?.first(where: { $0.name == "next" })?.value.flatMap(cliPathId)
 }
 
 // 去掉双向隔离/嵌入符后：登录目标站点必须恰好是 npmjs.com，且文本里不能出现其他带点的域名。
@@ -262,26 +280,28 @@ func press(_ element: AXUIElement, _ label: String) -> Never {
     exit(0)
 }
 
-func requireSafariFront(_ o: Observation) {
+func requireSafariFront(_ o: Observation, _ expected: String) {
     if !o.trusted { fail("没有辅助功能权限") }
     if let reason = o.page.gaps.reason { fail("无障碍树扫描不完整：\(reason)") }
     if o.front != K.safari { fail("前台应用不是 Safari") }
     if !isNpmURL(o.page.url) { fail("活动网页不是 https://www.npmjs.com") }
+    if cliAuthId(o.page.url) != expected { fail("活动网页不属于本次 CLI 授权") }
 }
 
-func pressWebButton(_ name: String) -> Never {
+func pressWebButton(_ name: String, _ expected: String) -> Never {
     let o = observe()
-    requireSafariFront(o)
+    requireSafariFront(o, expected)
     let matches = o.page.buttons.filter { $0.title == name || $0.description == name }
     guard matches.count == 1 else { fail("网页内匹配的 \(name) 按钮有 \(matches.count) 个，需要恰好 1 个") }
     press(matches[0].element, name)
 }
 
-func pressPasskeyContinue() -> Never {
+func pressPasskeyContinue(_ expected: String) -> Never {
     let o = observe()
-    requireSafariFront(o)
+    requireSafariFront(o, expected)
     if o.helperPids.isEmpty { fail("AuthenticationServices.Helper 没有运行") }
     guard let sheet = o.sheet, sheet.count == 1 else { fail("焦点窗口没有唯一的附属 Sheet") }
+    if !sheet.attachedToWindow { fail("Sheet 的父链没有连回已核实的 Safari 窗口") }
     if !sheet.secure.isEmpty { fail("Sheet 已出现密码框") }
     if sheet.choiceControls > 0 { fail("Sheet 含多凭据选择控件") }
     if !mentionsOnlyNpmjs(sheet.texts) { fail("Sheet 文本没有精确指向 npmjs.com") }
@@ -291,14 +311,15 @@ func pressPasskeyContinue() -> Never {
 }
 
 let args = Array(CommandLine.arguments.dropFirst())
+func isId(_ s: String) -> Bool { cliPathId("/auth/cli/\(s)") == s }
 switch (args.first, args.count) {
 case ("snapshot", 1):
     emit(observe().report())
-case ("press-web-button", 2) where K.webButtons.contains(args[1]):
-    pressWebButton(args[1])
-case ("press-passkey-continue", 1):
-    pressPasskeyContinue()
+case ("press-web-button", 3) where K.webButtons.contains(args[1]) && isId(args[2]):
+    pressWebButton(args[1], args[2])
+case ("press-passkey-continue", 2) where isId(args[1]):
+    pressPasskeyContinue(args[1])
 default:
-    FileHandle.standardError.write(Data("用法：snapshot | press-web-button <Sign In|Use security key> | press-passkey-continue\n".utf8))
+    FileHandle.standardError.write(Data("用法：snapshot | press-web-button <Sign In|Use security key> <id> | press-passkey-continue <id>\n".utf8))
     exit(2)
 }

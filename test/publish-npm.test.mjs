@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { bootstrap, deprecate, main, packages, publish, published, selectPackages } from '../scripts/publish-npm.mjs';
@@ -36,6 +38,8 @@ test('npm saying the version already exists counts as published; any other publi
 
 // The scope flag keeps an npmrc `@coda-console:registry` from redirecting what we write; credentials stay in the npmrc.
 const REG = ['--registry=https://registry.npmjs.org', '--@coda-console:registry=https://registry.npmjs.org'];
+// npm trust defines no scoped registry flag and refuses it.
+const TRUST = ['--registry=https://registry.npmjs.org'];
 const NAME = '@coda-console/foo';
 const pkg = { dir: '/plugins/foo', manifest: { name: NAME, version: '1.2.3', repository: { type: 'git', url: 'git+https://github.com/coda-console/coda-plugins.git' } } };
 const E404 = { status: 1, stdout: '{"error":{"code":"E404"}}' };
@@ -81,9 +85,37 @@ test('bootstrap: a registry E404 publishes the 0.0.0 placeholder, then creates t
   assert.equal(staged.manifest.version, '0.0.0');
   assert.equal(staged.manifest.name, NAME);
   assert.equal(existsSync(staged.cwd), false, 'the staging directory is removed');
-  assert.deepEqual(npm.calls[2].args, ['trust', 'list', NAME, '--json', ...REG]);
-  assert.deepEqual(npm.calls[3].args, ['trust', 'github', NAME, '--repo', 'coda-console/coda-plugins', '--file', 'publish.yml', '--allow-publish', '--yes', ...REG]);
+  assert.deepEqual(npm.calls[2].args, ['trust', 'list', NAME, '--json', ...TRUST]);
+  assert.deepEqual(npm.calls[3].args, ['trust', 'github', NAME, '--repo', 'coda-console/coda-plugins', '--file', 'publish.yml', '--allow-publish', '--yes', ...TRUST]);
   assert.equal(npm.calls[3].options.cwd, '/plugins/foo');
+});
+
+// Parsing only: --offline keeps trust list from the network (ENOTCACHED) and --dry-run keeps trust github from writing; a proxy to a closed port backs both up.
+// npm before 11.10 has no trust command (engines allow npm 11.3 with Node 24.0), so the check is skipped there.
+test('bootstrap: the real npm parses the trust list and trust github arguments without EUSAGE / Unknown flag', t => {
+  if (spawnSync('npm', ['trust', '--help'], { stdio: 'ignore', timeout: 60_000 }).status !== 0) return t.skip('本机 npm 没有 trust 子命令');
+  const npm = fakeNpm({ view: { status: 0, stdout: '"0.0.0"' }, 'trust list': { status: 0, stdout: '' } });
+  bootstrap(pkg, npm.run);
+  const [list, github] = npm.calls.slice(1).map(({ args }) => args);
+  const home = mkdtempSync(join(tmpdir(), 'publish-npm-trust-'));
+  try {
+    writeFileSync(join(home, 'npmrc'), '');
+    const real = args => {
+      const result = spawnSync('npm', [...args, '--offline', '--dry-run', `--userconfig=${join(home, 'npmrc')}`, `--cache=${join(home, 'cache')}`, '--logs-max=0'], {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000,
+        env: { ...process.env, npm_config_proxy: 'http://127.0.0.1:9', npm_config_https_proxy: 'http://127.0.0.1:9' } });
+      return { status: result.status, output: `${result.stdout}\n${result.stderr}` };
+    };
+    const control = real([...list.slice(0, -1), ...REG]);
+    assert.match(control.output, /EUSAGE[\s\S]*Unknown flag: --@coda-console:registry/, 'the check does catch a refused flag');
+    const listed = real(list);
+    assert.doesNotMatch(listed.output, /EUSAGE|Unknown flag/);
+    assert.match(listed.output, /ENOTCACHED/, 'trust list got past argument parsing to the request');
+    const created = real(github);
+    assert.doesNotMatch(created.output, /EUSAGE|Unknown flag/);
+    assert.equal(created.status, 0, created.output);
+    assert.match(created.output, /repository: coda-console\/coda-plugins/);
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
 test('bootstrap: no spawn option replaces the environment, so the caller\'s npm_config_* isolation reaches npm', () => {
@@ -95,7 +127,9 @@ test('bootstrap: no spawn option replaces the environment, so the caller\'s npm_
 test('bootstrap: an existing package with matching trust is reused without creating anything', t => {
   const log = t.mock.method(console, 'log', () => {});
   for (const stdout of [trustJson(), `[${trustJson()}]`, `${trustJson()}\n${trustJson({ id: 'def' })}`, JSON.stringify({ type: 'github', claims: { repository: 'coda-console/coda-plugins', workflow_ref: { file: 'publish.yml' } }, permissions: ['createPackage'] }),
-    JSON.stringify({ type: 'github', file: 'publish.yml', repository: 'coda-console/coda-plugins', allowPublish: true })]) {
+    JSON.stringify({ type: 'github', file: 'publish.yml', repository: 'coda-console/coda-plugins', allowPublish: true }),
+    trustJson({ permissions: ['createPackage', 'createStagedPackage'] }), trustJson({ permissions: ['createPackage', 'createPackage'] }),
+    JSON.stringify({ type: 'github', file: 'publish.yml', repository: 'coda-console/coda-plugins', permissions: ['createPackage'], allowPublish: true })]) {
     const npm = fakeNpm({ view: { status: 0, stdout: '"0.0.0"' }, 'trust list': { status: 0, stdout } });
     bootstrap(pkg, npm.run);
     assert.deepEqual(npm.verbs(), ['view', 'trust list']);
@@ -107,8 +141,11 @@ test('bootstrap: conflicting trust fails with expected-versus-actual differences
   const cases = [
     [{ repository: 'someone/else' }, /repository：预期 coda-console\/coda-plugins，实际 someone\/else/],
     [{ file: 'release.yml' }, /workflow file：预期 publish\.yml，实际 release\.yml/],
-    [{ permissions: ['createStagedPackage'] }, /permissions：预期含 createPackage，实际 createStagedPackage/],
-    [{ permissions: undefined }, /permissions：预期含 createPackage，实际 无/],
+    [{ permissions: ['createStagedPackage'] }, /permissions：.*缺少 createPackage，多出 无，实际 createStagedPackage/],
+    [{ permissions: undefined }, /permissions：.*缺少 createPackage，多出 无，实际 无/],
+    [{ permissions: ['createPackage', 'deletePackage'] }, /permissions：.*缺少 无，多出 deletePackage，实际 createPackage,deletePackage/],
+    [{ permissions: ['createPackage', 'createStagedPackage', 'modifyPackage'] }, /缺少 无，多出 modifyPackage/],
+    [{ permissions: ['deletePackage'] }, /缺少 createPackage，多出 deletePackage/],
     [{ type: 'gitlab' }, /provider：预期 github，实际 gitlab/],
     [{ environment: 'prod' }, /environment：预期 无，实际 prod/],
   ];
@@ -154,7 +191,8 @@ function fakeFetch(...responses) {
   };
   return { fetch, urls };
 }
-const version = (v, deprecated) => ({ body: { name: NAME, version: v, ...(deprecated && { deprecated }) } });
+const OWN = { type: 'git', url: 'git+https://github.com/coda-console/coda-plugins.git' };
+const version = (v, deprecated, repository = OWN) => ({ body: { name: NAME, version: v, repository, ...(deprecated && { deprecated }) } });
 
 test('deprecate: only an exact SemVer version, a non-empty message and an @coda-console name are accepted', async () => {
   const valid = { name: NAME, version: '0.4.0', message: 'retired' };
@@ -186,10 +224,36 @@ test('deprecate: for a package already removed from plugins/, reads the raw regi
   const calls = [];
   await main(['--deprecate', '--package', '@coda-console/relay', '--version', '0.0.0-stage', '--message', '  use 1.0 instead  '], {
     run: (...args) => { calls.push(registry.urls.length); return npm.run(...args); },
-    fetch: registry.fetch, list: () => assert.fail('plugins/ is not consulted'), sleep: () => assert.fail('no wait needed') });
+    fetch: registry.fetch, list: () => [pkg], sleep: () => assert.fail('no wait needed') });
   assert.deepEqual(npm.calls.map(({ args }) => args), [['deprecate', ...REG, '--', '@coda-console/relay@0.0.0-stage', 'use 1.0 instead']]);
   assert.deepEqual(registry.urls, Array(2).fill('https://registry.npmjs.org/@coda-console%2Frelay/0.0.0-stage'));
   assert.deepEqual(calls, [1], 'the version is looked up exactly once before npm deprecate runs');
+});
+
+test('deprecate: a package outside plugins/ needs its registry repository to be this repo, or nothing is written', async t => {
+  t.mock.method(console, 'log', () => {});
+  const write = async (name, repository) => {
+    const npm = fakeNpm({}), body = { name, version: '0.4.0', ...(repository !== undefined && { repository }) };
+    const registry = fakeFetch({ body }, { body: { ...body, deprecated: 'retired' } });
+    await deprecate({ name, version: '0.4.0', message: 'retired' }, npm.run, async () => {}, registry.fetch, () => [pkg]);
+    return npm.calls.map(({ args }) => args.at(-2));
+  };
+  assert.deepEqual(await write(NAME, undefined), [`${NAME}@0.4.0`], 'a listed package needs no repository');
+  for (const repository of [OWN, 'github:coda-console/coda-plugins', 'https://github.com/coda-console/coda-plugins', { url: 'git+ssh://git@github.com/coda-console/coda-plugins.git' }])
+    assert.deepEqual(await write('@coda-console/relay', repository), ['@coda-console/relay@0.4.0'], JSON.stringify(repository));
+  for (const [name, repository] of [['@coda-console/coda', { type: 'git', url: 'git+https://github.com/coda-console/coda.git' }],
+    ['@coda-console/remote-desktop', 'https://github.com/coda-console/remote-desktop'], ['@coda-console/relay', undefined], ['@coda-console/relay', { type: 'git' }],
+    ['@coda-console/relay', 'https://evil.test/coda-console/coda-plugins'], ['@coda-console/relay', 'gitlab:coda-console/coda-plugins']])
+    await assert.rejects(write(name, repository), /不在本仓公开包清单里，registry 上该版本的 repository 也不指向 github\.com\/coda-console\/coda-plugins/);
+});
+
+test('deprecate: from the CLI entry, a message starting with -- passes as one --message=<text> argument', async t => {
+  t.mock.method(console, 'log', () => {});
+  const npm = fakeNpm({}), registry = fakeFetch(version('0.4.0'), version('0.4.0', '--use 1.0 instead'));
+  await main(['--deprecate', `--package=${NAME}`, '--version=0.4.0', '--message=--use 1.0 instead'], { run: npm.run, fetch: registry.fetch, list: () => [pkg] });
+  assert.deepEqual(npm.calls.map(({ args }) => args), [['deprecate', ...REG, '--', `${NAME}@0.4.0`, '--use 1.0 instead']]);
+  await assert.rejects(main(['--deprecate', '--package', NAME, '--version', '0.4.0', '--message', '--use 1.0 instead'], { run: () => assert.fail() }),
+    { code: 'ERR_PARSE_ARGS_INVALID_OPTION_VALUE' }, 'the split form is what npm-admin.mjs must not send');
 });
 
 test('deprecate: a version that does not exist on npm is never written', async () => {

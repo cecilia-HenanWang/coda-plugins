@@ -1,24 +1,29 @@
 #!/usr/bin/env node
 // .coda/workflows/npm-admin.bpmn 的各步骤：新包首发（bootstrap）与单版本废弃（deprecate）时在本机登录 npm。
-// 两个并行分支只经 $CODA_ARTIFACTS/npm-admin/ 里的非密文状态文件交流：run-cli 跑 npm CLI，写 auth-url.json / cli-done.json；
-// poll-step 在 Safari 打开授权链接、观测页面，告诉流程下一步要人机验证、凭据还是系统密码；放弃时写 browser-abort.json，run-cli 随即停下。
-// 隔离的 npmrc 与 token 只在 run-cli 的私有临时目录里，用完 logout 并删除。每个子命令的参数取自环境变量：
+// 两个并行分支只经 $CODA_ARTIFACTS/npm-admin/ 里的非密文状态文件交流：run-cli 跑 npm CLI，写 auth-url.json / auth-settled.json / cli-done.json /
+// cleanup.json；poll-step 在 Safari 打开授权链接、只在授权未完成时观测页面，告诉流程下一步要人机验证、凭据还是系统密码；
+// 放弃时写 browser-abort.json，run-cli 随即停下。隔离的 npmrc 与 token 只在 run-cli 的私有临时目录里，用完 logout 并删除。
+// 每个子命令的参数取自环境变量：
 //   MODE PACKAGE VERSION MESSAGE  preflight | run-cli | verify-bootstrap
 //   SECRETS                       unpack-secrets（secret-request 的 secrets JSON 字符串）
 //   REASON                        abort-browser
 //   poll-step | post-web-login | finish
+// 唯一带命令行参数的是 verify-system-auth --seq=<n> --auth-id=<id>（poll-step 给出 system_auth 时输出的 auth_seq 与 auth_id）。
 import { spawn as spawnChild, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createRunner, observeSafari, openAuthUrl, pressPasskeyContinue, pressWebButton, validateNpmAuthUrl } from './npm-browser.mjs';
-import { REGISTRY, REGISTRY_FLAGS, REPO, WORKFLOW, deprecateInput, packages, registryVersion, selectPackages } from './publish-npm.mjs';
+import { cliAuthId, createRunner, observeSafari, openAuthUrl, pressPasskeyContinue, pressWebButton, validateNpmAuthUrl } from './npm-browser.mjs';
+import { REGISTRY, REGISTRY_FLAGS, REPO, WORKFLOW, assertOwned, deprecateInput, packages, registryVersion, selectPackages } from './publish-npm.mjs';
 
 const PUBLISH = fileURLToPath(new URL('./publish-npm.mjs', import.meta.url));
-export const FILES = Object.freeze({ auth: 'auth-url.json', done: 'cli-done.json', abort: 'browser-abort.json', state: 'browser-state.json' });
+export const FILES = Object.freeze({
+  auth: 'auth-url.json', settled: 'auth-settled.json', done: 'cli-done.json', cleanup: 'cleanup.json', abort: 'browser-abort.json', state: 'browser-state.json',
+});
 
 export function stateDir(artifacts) {
   if (!artifacts) throw new Error('缺少 CODA_ARTIFACTS');
@@ -54,7 +59,8 @@ async function versionDoc(name, version, fetch) {
 }
 
 // bootstrap：包须在本仓公开清单里，目标版本就是本仓 package.json 的版本（publish.yml 发的就是它）。
-// deprecate：沿用 publish-npm.mjs --deprecate 的输入规则与单版本读取；版本须已在 npm 上，已带同样的废弃说明时不必再写。
+// deprecate：沿用 publish-npm.mjs --deprecate 的输入规则、单版本读取与仓库归属（本仓清单内，或 registry repository 指向本仓）；
+// 版本须已在 npm 上，已带同样的废弃说明时不必再写。
 export async function preflight({ mode, name, version = '', message = '' }, { fetch = globalThis.fetch, list = packages } = {}) {
   if (mode === 'bootstrap') {
     if (message) throw new Error('bootstrap 不接受 message');
@@ -67,6 +73,7 @@ export async function preflight({ mode, name, version = '', message = '' }, { fe
     const text = deprecateInput({ name, version, message });
     const data = await versionDoc(name, version, fetch);
     if (data?.version !== version) throw new Error(`${name}@${version} 在 npm 上不存在`);
+    assertOwned(name, data, list());
     const done = data.deprecated === text;
     return { needs_write: !done, version, registry: done ? 'deprecated' : 'published' };
   }
@@ -153,7 +160,8 @@ function runChild(cmd, args, what, { env, signal, onUrl = () => {}, killGrace, p
   });
 }
 
-// 在同一个隔离 npmrc 下登录、核验、执行 publish-npm.mjs 的写操作，最后 logout 并删掉临时目录，写 cli-done.json。
+// 在同一个隔离 npmrc 下登录、核验、执行 publish-npm.mjs 的写操作，写 cli-done.json，最后 logout、删掉临时目录并写 cleanup.json。
+// 登录或写操作一结束就写 auth-settled.json：此前的授权链接都已用完，浏览器分支不再观测旧页面。
 // browser-abort.json 出现或 signal 中止时立刻结束活跃子进程。
 export async function runCli({ mode, name, version, message }, {
   dir, npm = 'npm', publish = [process.execPath, PUBLISH], env = process.env, tmpRoot = env.RUNNER_TEMP || tmpdir(), signal, killGrace = 5000, watchMs = 500,
@@ -170,35 +178,49 @@ export async function runCli({ mode, name, version, message }, {
   }, watchMs);
   const userconfig = [...REGISTRY_FLAGS, `--userconfig=${npmrc}`];
   const childEnv = { ...env, npm_config_userconfig: npmrc, npm_config_browser: 'false' };
-  let seq = 0, phase = 'login', result;
+  let seq = 0, phase = 'login', result, loggedIn = false;
   const onUrl = raw => {
     let url;
     try { url = validateNpmAuthUrl(raw); } catch (error) { return stop(`CLI 给出的授权链接不可信：${error.message}`); }
+    if (!cliAuthId(url)) return stop('CLI 给出的授权链接里没有 /login/cli/<id> 或 /auth/cli/<id>');
     writeState(dir, FILES.auth, { seq: ++seq, url, phase: phase === 'login' ? 'login' : 'write' });
   };
+  const settle = () => { if (seq) writeState(dir, FILES.settled, { seq, phase }); };
   const exec = (cmd, args, what, pty) => runChild(cmd, args, what, { env: childEnv, signal: controller.signal, onUrl, killGrace, pty });
   try {
     await exec(npm, ['login', '--auth-type=web', '--browser=false', ...userconfig], 'npm login ', true);
+    loggedIn = true;
+    settle();
     phase = 'whoami';
     const user = (await exec(npm, ['whoami', ...userconfig], 'npm whoami ')).stdout.trim();
     if (!user) throw new Error('npm whoami 没有返回用户名');
     console.log(`已登录 npm：${user}`);
     phase = mode;
-    const args = mode === 'bootstrap' ? ['--bootstrap', '--package', name]
-      : ['--deprecate', '--package', name, '--version', version, '--message', message];
+    // 一项一个 argv 元素：以 - 开头的废弃说明也不会被 parseArgs 当成选项。
+    const args = mode === 'bootstrap' ? ['--bootstrap', `--package=${name}`]
+      : ['--deprecate', `--package=${name}`, `--version=${version}`, `--message=${message}`];
     await exec(publish[0], [...publish.slice(1), ...args], `publish-npm.mjs --${mode} `, true);
+    settle();
     result = { ok: true, exitCode: 0, error: null, phase };
   } catch (error) {
     result = { ok: false, exitCode: error.exitCode ?? null, error: error.message, phase };
   }
-  // 结果一出就写 cli-done.json，浏览器分支不必等较慢的 logout；本步骤仍等清理完才结束，汇合也就等到清理之后。
+  // 结果一出就写 cli-done.json，浏览器分支不必等较慢的 logout；本步骤仍等清理完才结束，汇合也就等到清理之后，finish 据 cleanup.json 报告撤销结果。
   try {
     writeState(dir, FILES.done, result);
   } finally {
     clearInterval(watch);
-    await runChild(npm, ['logout', ...userconfig], 'npm logout ', { env: childEnv, signal: AbortSignal.timeout(30_000), killGrace })
-      .catch(error => console.error(`npm logout 没有完成（忽略）：${error.message}`));
-    rmSync(temp, { recursive: true, force: true });
+    const cleanup = { loggedIn, logoutAttempted: true, logoutOk: false, logoutError: null };
+    try {
+      await runChild(npm, ['logout', ...userconfig], 'npm logout ', { env: childEnv, signal: AbortSignal.timeout(30_000), killGrace });
+      cleanup.logoutOk = true;
+    } catch (error) {
+      cleanup.logoutError = oneLine(error.message);
+      console.error(`npm logout 没有完成：${error.message}`);
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+    writeState(dir, FILES.cleanup, cleanup);
   }
   return result;
 }
@@ -207,19 +229,21 @@ export function writeAbort(dir, reason) {
   writeState(dir, FILES.abort, { reason: oneLine(reason), at: new Date().toISOString() });
 }
 
+// 除打开外都带本次 CLI 授权的标识：焦点 Safari 窗口切到别的 npm 授权页时观测为 unknown、点击被拒。
 export function safariBrowser(runner = createRunner()) {
   return {
     open: url => openAuthUrl(url, runner),
-    observe: () => observeSafari(runner),
-    press: button => pressWebButton(button, runner),
-    continuePasskey: () => pressPasskeyContinue(runner),
+    observe: id => observeSafari(runner, id),
+    press: (button, id) => pressWebButton(button, runner, id),
+    continuePasskey: id => pressPasskeyContinue(runner, id),
   };
 }
 
 export const POLL_LIMITS = Object.freeze({ interval: 1000, settle: 3000, grace: 10_000, actedGrace: 30_000, total: 45 * 60_000, steps: 80, repeats: 3 });
 
 // 一次调用推进到流程要做的下一件事：done / verify_human / need_credentials / fill_login / system_auth / abort。
-// browser-state.json 记已打开的 seq、本 seq 各动作的次数、是否已动手。页面无法识别时每一轮仍先看 cli-done 与新链接；
+// browser-state.json 记已打开的 seq 与其授权标识、本 seq 各动作的次数、是否已动手。只在已打开的 seq 还没被 auth-settled.json 标成完成时观测页面；
+// 完成后旧页面停在哪里都不管，只等新链接或 cli-done。页面无法识别时每一轮仍先看 cli-done 与新链接；
 // 持续无法识别超过宽限（动手前 grace，动手后授权页多半已跳到结果页，给 CLI 稍长的 actedGrace）就放弃。
 export async function pollStep({ dir, browser, now = Date.now, sleep = delay, limits = POLL_LIMITS }) {
   const state = readState(dir, FILES.state) ?? { startedAt: now(), steps: 0, seq: 0, credentials: false, acted: false, asks: {} };
@@ -238,14 +262,17 @@ export async function pollStep({ dir, browser, now = Date.now, sleep = delay, li
       const auth = readState(dir, FILES.auth);
       if (auth && auth.seq > state.seq) {
         await browser.open(auth.url);
-        Object.assign(state, { seq: auth.seq, acted: false, asks: {} });
+        Object.assign(state, { seq: auth.seq, authId: cliAuthId(auth.url), acted: false, asks: {} });
         save();
         unknownSince = null;
         await sleep(limits.settle);
         continue;
       }
-      if (state.seq) {
-        const page = await browser.observe();
+      if (state.seq && !(readState(dir, FILES.settled)?.seq >= state.seq)) {
+        const page = await browser.observe(state.authId);
+        // 观测要一点时间：其间 CLI 结束、这次授权完成或来了新链接，快照就过时了，不据它做任何决定。
+        if (readState(dir, FILES.done)) return reply('done', 'npm CLI 已结束');
+        if (readState(dir, FILES.auth)?.seq > state.seq || readState(dir, FILES.settled)?.seq >= state.seq) continue;
         if (page.state !== 'unknown') unknownSince = null;
         switch (page.state) {
           case 'cloudflare-turnstile':
@@ -257,8 +284,8 @@ export async function pollStep({ dir, browser, now = Date.now, sleep = delay, li
           case 'npm-security-key':
           case 'passkey-confirm':
             if (over(page.state)) return abort(`多次点击后仍停在 ${page.state}：${page.reason}`);
-            if (page.state === 'npm-security-key') await browser.press('Use security key');
-            else await browser.continuePasskey();
+            if (page.state === 'npm-security-key') await browser.press('Use security key', state.authId);
+            else await browser.continuePasskey(state.authId);
             state.acted = true;
             save();
             await sleep(limits.settle);
@@ -266,7 +293,7 @@ export async function pollStep({ dir, browser, now = Date.now, sleep = delay, li
           case 'passkey-password-ready':
             if (over('system_auth')) return abort(`系统密码提交后仍停在 Passkey 密码框：${page.reason}`);
             state.acted = true;
-            return reply('system_auth', page.reason);
+            return { ...reply('system_auth', page.reason), auth_seq: state.seq, auth_id: state.authId };
           default: {
             unknownSince ??= now();
             const grace = state.acted ? limits.actedGrace : limits.grace;
@@ -284,10 +311,34 @@ export async function pollStep({ dir, browser, now = Date.now, sleep = delay, li
   }
 }
 
-// CLI 已成功就以它为准：浏览器分支此后才写的 browser-abort.json 不改变结果。
+// 系统密码桌面忙、等待之后重试代填前的只读核验：锁定 poll-step 给出 system_auth 时的 seq 与授权标识，只观测，不打开链接、不点击。
+// 观测前后 CLI 状态都没变、且页面仍是这次授权的 Passkey 密码框才放行；CLI 已结束为 done；这次授权已完成或已有新链接，CLI 在正常推进，
+// 为 continue（流程回到 poll-step）；其他一律 abort，由流程写 browser-abort.json。
+export async function verifySystemAuth({ dir, browser, seq, authId }) {
+  const moved = () => {
+    if (readState(dir, FILES.done)) return { action: 'done', reason: 'npm CLI 已结束' };
+    const auth = readState(dir, FILES.auth);
+    if (auth?.seq > seq || readState(dir, FILES.settled)?.seq >= seq) return { action: 'continue', reason: `seq ${seq} 的授权已完成，CLI 仍在执行` };
+    if (auth?.seq !== seq || cliAuthId(auth.url) !== authId) return { action: 'abort', reason: `当前授权已不是 seq ${seq}（${authId}）` };
+    return null;
+  };
+  const before = moved();
+  if (before) return before;
+  let page;
+  try { page = await browser.observe(authId); } catch (error) { return { action: 'abort', reason: `Safari 观测出错：${error.message}` }; }
+  return moved() ?? (page.state === 'passkey-password-ready' ? { action: 'system_auth', reason: page.reason }
+    : { action: 'abort', reason: `Safari 已不在这次授权的 Passkey 密码框（${page.state}）：${page.reason}` });
+}
+
+// CLI 已成功就以它为准：浏览器分支此后才写的 browser-abort.json 不改变结果；但临时会话的注销没有确认时不报成功。
 export function finish(dir) {
-  const abort = readState(dir, FILES.abort), done = readState(dir, FILES.done);
-  if (done?.ok) return done;
+  const abort = readState(dir, FILES.abort), done = readState(dir, FILES.done), cleanup = readState(dir, FILES.cleanup);
+  if (done?.ok) {
+    if (!cleanup || (cleanup.loggedIn && !cleanup.logoutOk))
+      throw new Error(`npm ${done.phase} 写入已完成，但临时 npm 会话撤销未确认（请勿重复执行写操作，请前往 npmjs.com 撤销本次 CLI 会话）：`
+        + `${cleanup ? cleanup.logoutError : 'run-cli 没有写出 cleanup.json'}`);
+    return done;
+  }
   if (abort) throw new Error(`浏览器侧中止：${abort.reason}`);
   if (!done) throw new Error('npm CLI 没有写出 cli-done.json');
   if (!done.ok) throw new Error(`npm 操作没有完成（${done.phase}）：${done.error}`);
@@ -328,8 +379,36 @@ function notReady(data, version) {
   if (!data) return '版本还没有出现（404）';
   if (data.version !== version) return `registry 返回的版本是 ${data.version}`;
   if (!data.dist?.tarball || !data.dist?.shasum) return '缺少 dist.tarball 或 dist.shasum';
-  if (!data.dist.attestations?.provenance) return '缺少 provenance（dist.attestations）';
+  if (!data.dist.attestations?.provenance || !data.dist.attestations.url) return '缺少 provenance 或 attestations 地址（dist.attestations）';
   return null;
+}
+
+const SLSA = 'https://slsa.dev/provenance/v1';
+const WORKFLOW_PATH = `.github/workflows/${WORKFLOW}`;
+
+// 读 registry 上的 attestation bundle：带签名的 SLSA provenance 声明（DSSE 信封里的 in-toto Statement）须以实际下载的 tarball 的 SHA-512
+// 指向本包本版本，且由本仓的 publish.yml 构建。这里不做 Sigstore 证书链的密码学校验。
+async function checkProvenance({ name, version, url, bytes }, fetch) {
+  if (!url.startsWith(`${REGISTRY}/`)) throw new Error(`dist.attestations.url 不在 ${REGISTRY}：${url}`);
+  const response = await fetch(url);
+  if (response.status !== 200) throw new Error(`读取 ${url} 失败：${response.status}`);
+  const entry = (await response.json())?.attestations?.find?.(attestation => attestation?.predicateType === SLSA);
+  if (!entry) throw new Error(`${name}@${version} 的 attestations 里没有 SLSA provenance`);
+  const envelope = entry.bundle?.dsseEnvelope;
+  if (!Array.isArray(envelope?.signatures) || !envelope.signatures.some(signature => signature?.sig))
+    throw new Error(`${name}@${version} 的 SLSA provenance 没有签名（dsseEnvelope.signatures 为空）`);
+  let statement;
+  try { statement = JSON.parse(Buffer.from(envelope.payload, 'base64').toString('utf8')); }
+  catch { throw new Error(`${name}@${version} 的 SLSA provenance 载荷不是 in-toto Statement JSON`); }
+  if (statement?.predicateType !== SLSA) throw new Error(`provenance 声明的 predicateType 是 ${statement?.predicateType}，预期 ${SLSA}`);
+  const purl = `pkg:npm/${name.replace('@', '%40')}@${version}`;
+  const subject = Array.isArray(statement.subject) ? statement.subject.find(item => item?.name === purl) : undefined;
+  if (!subject) throw new Error(`provenance 的 subject 里没有 ${purl}`);
+  const sha512 = createHash('sha512').update(bytes).digest('hex');
+  if (subject.digest?.sha512 !== sha512) throw new Error(`provenance 记的 SHA-512 ${subject.digest?.sha512} 与下载的 tarball ${sha512} 不符`);
+  const workflow = statement.predicate?.buildDefinition?.externalParameters?.workflow;
+  if (workflow?.repository !== `https://github.com/${REPO}` || workflow?.path !== WORKFLOW_PATH)
+    throw new Error(`provenance 的构建工作流是 ${workflow?.repository} 的 ${workflow?.path}，预期 https://github.com/${REPO} 的 ${WORKFLOW_PATH}`);
 }
 
 function npmInstall(name, version) {
@@ -343,7 +422,8 @@ function npmInstall(name, version) {
 
 export const VERIFY_LIMITS = Object.freeze({ interval: 15_000, total: 20 * 60_000, dispatch: 12 });
 
-// 首发之后：目标版本没上线就经 publish.yml 发布，再等 registry 给出 tarball、shasum 与 provenance，下载核对 SHA-1 并试装。
+// 首发之后：目标版本没上线就经 publish.yml 发布，再等 registry 给出 tarball、shasum 与 provenance，下载核对 SHA-1、
+// 核对 provenance 声明（SHA-512、本仓 publish.yml）并试装。
 export async function verifyBootstrap({ name, version }, {
   fetch = globalThis.fetch, run = spawnSync, sleep = delay, now = Date.now, install = npmInstall, limits = VERIFY_LIMITS,
 } = {}) {
@@ -363,10 +443,12 @@ export async function verifyBootstrap({ name, version }, {
   if (!tarball.startsWith(`${REGISTRY}/`)) throw new Error(`dist.tarball 不在 ${REGISTRY}：${tarball}`);
   const response = await fetch(tarball);
   if (response.status !== 200) throw new Error(`下载 ${tarball} 失败：${response.status}`);
-  const actual = createHash('sha1').update(Buffer.from(await response.arrayBuffer())).digest('hex');
+  const bytes = Buffer.from(await response.arrayBuffer());
+  const actual = createHash('sha1').update(bytes).digest('hex');
   if (actual !== shasum) throw new Error(`${name}@${version} 的 tarball SHA-1 ${actual} 与 dist.shasum ${shasum} 不符`);
+  await checkProvenance({ name, version, url: data.dist.attestations.url, bytes }, fetch);
   await install(name, version);
-  console.log(`${name}@${version} 已上线：SHA-1 ${shasum} 一致，带 provenance，可以安装`);
+  console.log(`${name}@${version} 已上线：SHA-1 ${shasum} 一致，provenance 指向本仓 ${WORKFLOW_PATH} 构建的同一 tarball，可以安装`);
 }
 
 function summary(env, text) {
@@ -378,6 +460,12 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   const [command, ...rest] = argv;
   const input = { mode: env.MODE, name: env.PACKAGE ?? '', version: env.VERSION ?? '', message: env.MESSAGE ?? '' };
   const dir = () => stateDir(env.CODA_ARTIFACTS);
+  if (command === 'verify-system-auth') {
+    const { values } = parseArgs({ args: rest, options: { seq: { type: 'string' }, 'auth-id': { type: 'string' } } });
+    const result = await verifySystemAuth({ dir: dir(), browser: safariBrowser(), seq: Number(values.seq), authId: values['auth-id'] });
+    writeOutputs(result, env.GITHUB_OUTPUT);
+    return console.log(`${result.action}：${result.reason}`);
+  }
   switch (rest.length ? '' : command) {
     case 'preflight': {
       rmSync(dir(), { recursive: true, force: true });
@@ -401,11 +489,11 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     }
     case 'poll-step': {
       const result = await pollStep({ dir: dir(), browser: safariBrowser() });
-      writeOutputs(result, env.GITHUB_OUTPUT);
+      writeOutputs({ auth_seq: '', auth_id: '', ...result }, env.GITHUB_OUTPUT);
       return console.log(`${result.action}${result.reason ? `：${result.reason}` : ''}`);
     }
     case 'post-web-login':
-      await pressWebButton('Sign In', createRunner());
+      await pressWebButton('Sign In', createRunner(), readState(dir(), FILES.state)?.authId);
       return console.log('已点击 Sign In');
     case 'abort-browser':
       writeAbort(dir(), env.REASON || '浏览器侧放弃');
@@ -418,7 +506,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       await verifyBootstrap({ name: input.name, version: input.version });
       return summary(env, `${input.name}@${input.version} 已由 publish.yml 发布并核验`);
     default:
-      throw new Error('用法：npm-admin.mjs preflight | unpack-secrets | run-cli | poll-step | post-web-login | abort-browser | finish | verify-bootstrap');
+      throw new Error('用法：npm-admin.mjs preflight | unpack-secrets | run-cli | poll-step | verify-system-auth --seq=<n> --auth-id=<id> | post-web-login | abort-browser | finish | verify-bootstrap');
   }
 }
 
