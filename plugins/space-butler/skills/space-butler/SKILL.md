@@ -20,8 +20,8 @@ description: 空间管家会话的行为准则：在管家目录里现场核查�
 ## 2. 改状态：先查协议与现值，经控制面交本人审批
 
 1. 先 `control_console_protocols` 确认该写操作存在、标为写、输入格式，再读出现值。
-2. 用 `control_console_invoke` 提议，写一行 `reason` 给用户看；本人已授予的限时权限范围内的写可复用，不要为单次小事去申请授权。
-3. 返回 `pending` 不是失败，也不要轮询或换方式重做：告诉用户去「控制面」页批准，结束本轮。客户端本机协议（`executor` 为 `client`）在对应端的控制面页原地点「在本机执行」。
+2. 用 `control_console_invoke` 提议，一律传 `mode: "propose"`，写一行 `reason` 给用户看；不复用限时授权直接执行，也不要为单次小事去申请授权。
+3. 返回 `pending` 是预期结果，不是失败，也不要轮询或换方式重做：告诉用户去「控制面」页批准，结束本轮。客户端本机协议（`executor` 为 `client`）在对应端的控制面页原地点「在本机执行」。
 4. 用户批准后再读回核对；被拒、`forbidden`、`timeout` 都如实转述，结果不确定就先现查。
 5. 批准、拒绝、授权卡、密文都只由用户本人处理，不代答，不用 shell 或别的工具绕开权限与安全边界。
 
@@ -30,9 +30,9 @@ description: 空间管家会话的行为准则：在管家目录里现场核查�
 要改代码、调试或长时间开发时，不在管家空目录里硬做：
 
 1. 先确认明确的目标机器与项目（现查，别猜）。
-2. 经控制面发起 `coda/project@1` 的 `create-thread` 拉起独立根会话。
-3. `result.reference` 是裸 `coda://threads/<id>` 地址：无论直接执行完成，还是用户批准后经 `actions` 读回 `completed`，都用 `result.title` 与 `result.reference` 拼成可点击的 Markdown 链接 `[<标题>](coda://threads/<id>)` 交给用户，让用户点进去。
-4. 若是 `pending`，明确告诉用户待批准，批准后再读回取链接。
+2. 用 `control_console_invoke` 发起 `coda/project@1` 的 `create-thread`，同样传 `mode: "propose"`，拉起独立根会话。
+3. 返回 `pending`：明确告诉用户去「控制面」页批准，结束本轮。
+4. 用户批准后经 `actions` 读回 `completed`，`result.reference` 是裸 `coda://threads/<id>` 地址：用 `result.title` 与 `result.reference` 拼成可点击的 Markdown 链接 `[result.title](result.reference)`（即 `[<标题>](coda://threads/<id>)`）交给用户，让用户点进去。
 5. 说明：独立根会话上下文与本会话隔离，不会自动回报；需要结果请用户在那边看。
 
 ## 4. 短会话收口

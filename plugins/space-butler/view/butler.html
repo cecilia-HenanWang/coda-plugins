@@ -23,11 +23,14 @@
           font: inherit; line-height: 18px; height: 30px; user-select: text; -webkit-user-select: text; cursor: text; }
   #send { flex: none; width: 28px; height: 28px; margin-bottom: 1px; border: 0; border-radius: 50%; background: var(--accent); color: #fff; font: 700 15px/28px -apple-system, sans-serif; padding: 0; cursor: pointer; }
   #send:disabled { opacity: .35; cursor: default; }
+  #restore { flex: none; width: 28px; height: 28px; margin-bottom: 1px; border: 0; border-radius: 50%; background: transparent; color: var(--mute); font: 15px/28px -apple-system, sans-serif; padding: 0; cursor: pointer; }
+  #restore:hover { background: var(--soft); }
   #list button { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; box-sizing: border-box; border: 0; border-radius: 10px; padding: 7px 10px;
                  background: transparent; color: var(--ink); font: inherit; text-align: left; cursor: pointer; }
   #list button:hover { background: var(--soft); }
   #list button span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #list .tag { flex: none; color: var(--mute); font-size: 11px; }
+  #list .short-id { flex-shrink: 0; margin-right: auto; color: var(--mute); font-size: 11px; }
   #list .tag.alert { color: #ff453a; font-weight: 600; }
   #list .note { padding: 4px 10px; color: var(--mute); font-size: 11px; line-height: 15px; user-select: text; -webkit-user-select: text; }
   #list .note.err { color: #ff453a; }
@@ -39,7 +42,7 @@
   <div id="butler"><img id="sprite" alt=""><div id="badge" hidden></div></div>
   <div id="caret" hidden></div>
   <div id="panel" hidden>
-    <textarea id="text" rows="1" hidden spellcheck="false"></textarea><button id="send" hidden aria-label="发送">↑</button>
+    <textarea id="text" rows="1" hidden spellcheck="false"></textarea><button id="restore" hidden aria-label="填回上次的输入">↺</button><button id="send" hidden aria-label="发送">↑</button>
     <div id="list" hidden style="width:100%"></div>
   </div>
   <script type="module" src="butler.js"></script>

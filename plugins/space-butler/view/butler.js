@@ -6,7 +6,7 @@ import { listenGestures } from 'coda-view://lib/v1/gestures.js';
 import { Bridge } from 'coda-view://lib/v1/bridge.js';
 import { listNodes } from './list.js';
 import { SIZE, CHARACTERS, spriteFrame, spriteState, createButler, settle, fit, carry, tuck, untuck, windowFor, panelWidth, prepareFlow, hitSurfaces,
-  tapAction, draftTarget, isSubmit, badgeOf, geometryQueue } from './rules.js';
+  tapAction, draftTarget, isSubmit, canRestore, isRestore, badgeOf, geometryQueue } from './rules.js';
 
 const coda = window.coda, phone = coda.platform === 'ios';
 const $ = id => document.getElementById(id);
@@ -26,8 +26,8 @@ const srcOf = (character, path) => {
 
 let world = { agent: null, character: 'pina', project: null, pendingCount: null, threads: [], working: false };
 let screens = [], butler = null, tick = 0, waveUntil = 0, placedRect = null;
-const ui = { panel: null, text: '', busy: false, error: null, force: false, settingsOpen: false };
-let natural = 0, measure = true, listKey = '';
+const ui = { panel: null, text: '', busy: false, error: null, force: false, reused: false, settingsOpen: false };
+let natural = 0, measure = true, listKey = '', lastSubmitted = '';
 
 const desk = () => (screens.find(s => butler && butler.x >= s.visible.x && butler.x < s.visible.x + s.visible.width) ?? screens.find(s => s.main) ?? screens[0])?.visible
   ?? { x: 0, y: 0, width: 1440, height: 900 };
@@ -43,7 +43,7 @@ function renderPanel() {
   const { panel } = ui, list = panel && panel !== 'input';
   $('panel').hidden = !panel; $('caret').hidden = !panel;
   $('panel').classList.toggle('list', Boolean(list));
-  $('text').hidden = $('send').hidden = panel !== 'input';
+  $('text').hidden = $('send').hidden = $('restore').hidden = panel !== 'input';
   $('list').hidden = !list;
   if (list) {
     const nodes = listNodes(document, panel, world, ui), key = nodes.map(node => node.outerHTML).join('');
@@ -58,9 +58,18 @@ function fitText() {
   ta.style.maxHeight = ''; ta.style.height = 'auto';
   ta.style.height = `${Math.min(ta.scrollHeight, MAX_TEXT)}px`;
   $('send').disabled = !ta.value.trim();
+  $('restore').hidden = !canRestore(ta.value, lastSubmitted);
 }
 
-const open = panel => { ui.panel = panel; ui.error = null; ui.busy = false; ui.force = false; ui.settingsOpen = false; renderPanel(); if (panel === 'input') $('text').focus(); };
+// 把上次提交的原文填回输入框，光标放到末尾。
+function restore() {
+  const ta = $('text');
+  ta.value = lastSubmitted;
+  fitText(); measure = true;
+  ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
+}
+
+const open = panel => { ui.panel = panel; ui.error = null; ui.busy = false; ui.force = false; ui.reused = false; ui.settingsOpen = false; renderPanel(); if (panel === 'input') $('text').focus(); };
 const close = () => { if (ui.panel) { ui.panel = null; renderPanel(); } };
 
 // MARK: 画与提交
@@ -115,6 +124,7 @@ async function submit() {
   if (project?.status !== 'ready' || !sentText.trim()) return;
   try {
     await coda.open(draftTarget({ phone, project: project.id, text: sentText, agent: world.agent }));
+    lastSubmitted = sentText;                                                  // 目标目录已有原生草稿时不会预填，留一份能填回
     if ($('text').value === sentText) { $('text').value = ''; close(); }      // 等的时候用户又输入了，就不擦掉
   } catch (error) { warn(error); }
 }
@@ -151,9 +161,11 @@ listenGestures({
 $('text').addEventListener('input', () => { fitText(); measure = true; });
 $('text').addEventListener('keydown', event => {
   if (event.key === 'Escape') { close(); return; }
+  if (isRestore(event, $('text').value, lastSubmitted)) { event.preventDefault(); restore(); return; }
   if (isSubmit(event, $('text').value)) { event.preventDefault(); submit(); }
 });
 $('send').addEventListener('click', submit);
+$('restore').addEventListener('click', restore);
 document.addEventListener('keydown', event => { if (event.key === 'Escape') close(); });
 
 // 准备管家目录：发出去被拒或一直等不到 prepared 都解除忙碌、显示错误、允许重试。
@@ -162,8 +174,10 @@ const preparing = prepareFlow({
   setTimer: (fn, ms) => setTimeout(fn, ms), clearTimer: id => clearTimeout(id),
   done(outcome) {
     if (ui.panel !== 'prepare') return;
-    if (outcome.kind === 'error') { ui.busy = false; ui.error = outcome.text; ui.force = outcome.force; renderPanel(); return; }
-    if (outcome.kind === 'open') coda.open({ plugin: 'control', view: 'page' }).catch(warn);
+    if (outcome.kind === 'error') { ui.busy = false; ui.error = outcome.text; ui.force = outcome.force; ui.reused = false; renderPanel(); return; }
+    if (outcome.kind === 'open' || outcome.kind === 'reused') coda.open({ plugin: 'control', view: 'page' }).catch(warn);
+    // 复用的是旧提议：面板留着「重新发起」，那条被拒了也不会卡住。
+    if (outcome.kind === 'reused') { ui.busy = false; ui.error = null; ui.force = outcome.force; ui.reused = true; renderPanel(); return; }
     ui.force = false; close();
   },
 });

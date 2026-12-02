@@ -139,14 +139,14 @@ export function hitSurfaces(geometry) {
 
 /**
  * 轻点角色该做什么：'untuck'（半藏的探出）、'close'（头顶的东西收起）、'input'（Mac 开输入框）、'draft'（iPhone 直达草稿页）、
- * 'prepare'（目录缺失或失效，弹准备按钮）、'candidates'（多个候选，弹名称列表）、'none'（状态还没来）。
+ * 'prepare'（目录缺失，弹准备按钮）、'candidates'（多个候选，弹名称列表）、'none'（状态还没来）。
  */
 export function tapAction({ phone, tucked, panel, project }) {
   if (tucked) return 'untuck';
   if (panel) return 'close';
   switch (project?.status) {
     case 'ready': return phone ? 'draft' : 'input';
-    case 'missing': case 'stale': return 'prepare';
+    case 'missing': return 'prepare';
     case 'ambiguous': return 'candidates';
     default: return 'none';
   }
@@ -160,14 +160,23 @@ export function draftTarget({ phone, project, text, agent }) {
 /** 回车提交：不是 Shift+Enter、不在中文输入法选词中（isComposing 或 keyCode 229），且有内容。 */
 export const isSubmit = (event, text) => event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229 && text.trim() !== '';
 
-/** 管家目录准备的结果：`open` 去控制面签，`done` 目录已就绪无事可做，`error` 展示 `text`（`force` 为重试时要带 force）。 */
+/** 上次提交的原文能不能填回：输入框空着且有上次提交的原文（`coda.open` 遇到已有的原生草稿会不预填，原文只剩浮窗里这一份）。 */
+export const canRestore = (text, last) => text.trim() === '' && Boolean(last);
+
+/** 空输入框里按 ↑（不在输入法选词中）填回上次提交的原文。 */
+export const isRestore = (event, text, last) => event.key === 'ArrowUp' && !event.isComposing && event.keyCode !== 229 && canRestore(text, last);
+
+/**
+ * 管家目录准备的结果：`open` 去控制面签，`reused` 去控制面签并留着「重新发起」（复用的那条可能已被拒，重发要带 force），
+ * `done` 目录已就绪无事可做，`error` 展示 `text`（`force` 为重试时要带 force）。
+ */
 export function preparedOutcome(message) {
-  switch (message?.result) {
-    case 'pending': return { kind: 'open' };
-    case 'exists': return { kind: 'done' };
-    case 'stale': return { kind: 'error', text: '设置里的管家目录已不存在，请到设置中更换', force: false };
-    default: return { kind: 'error', text: message?.error?.message || '准备没有成功，请重试', force: true };
+  if (message?.ok === true) {
+    if (message.status === 'pending') return { kind: 'open' };
+    if (message.status === 'reused') return { kind: 'reused', force: message.canForce === true };
+    if (message.status === 'exists') return { kind: 'done' };
   }
+  return { kind: 'error', text: message?.error?.message || '准备没有成功，请重试', force: message?.canForce === true };
 }
 
 export const PREPARE_WAIT = 20000;
@@ -203,10 +212,8 @@ export function badgeOf(count) {
 export function menuModel(state) {
   const badge = badgeOf(state?.pendingCount ?? null), project = state?.project;
   const hints = [];
-  if (project?.status === 'ready') {
-    if (project.missingAdmin) hints.push('管家目录缺少 coda-admin 标签');
-    if (project.notEmpty) hints.push('管家目录不是 Git 仓库');
-  }
+  if (project?.status === 'ready' && project.missingAdmin) hints.push('管家目录缺少 coda-admin 标签');
+  if (project?.staleProjectId) hints.push('设置里的管家目录已不存在');
   return { threads: (state?.threads ?? []).slice(0, 5), control: badge.show ? badge.text : '', hints, settingsHint: SETTINGS_HINT };
 }
 

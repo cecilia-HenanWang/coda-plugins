@@ -46,7 +46,9 @@ test('管家 Skill 有合法的 frontmatter，并写明现场硬查、控制面�
   assert.match(match[1], /^description: .+/m);
   for (const needle of ['control_console_machines', 'control_console_protocols', 'control_console_list', 'control_console_get', 'control_console_query', '不信记忆']) assert.ok(text.includes(needle), needle);
   for (const needle of ['control_console_invoke', 'pending', '用户本人']) assert.ok(text.includes(needle), needle);
-  for (const needle of ['coda/project@1', 'create-thread', 'result.reference', '独立根会话']) assert.ok(text.includes(needle), needle);
+  assert.equal(text.split('mode: "propose"').length - 1, 2, '普通写操作与 create-thread 两处都明确传 mode: "propose"');
+  assert.ok(!text.includes('可复用'), '不复用限时授权直接执行');
+  for (const needle of ['coda/project@1', 'create-thread', '[result.title](result.reference)', '独立根会话']) assert.ok(text.includes(needle), needle);
 });
 
 test('署名、说明与许可文件都在，含原作者与 CC BY 4.0，且全在 npm 白名单里', () => {

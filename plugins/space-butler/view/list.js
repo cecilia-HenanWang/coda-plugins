@@ -12,13 +12,23 @@ export const el = (doc, tag, props = {}, ...children) => {
 const row = (doc, label, tag, act, dataset = {}) => el(doc, 'button', { dataset: { act, ...dataset } }, el(doc, 'span', { textContent: label }),
   tag ? el(doc, 'span', { className: `tag${tag.alert ? ' alert' : ''}`, textContent: tag.text }) : null);
 
-/** 当前面板（'menu'、'prepare'、'candidates'）要显示的节点；`ui` 是 `{ busy, error, settingsOpen }`，`world` 是 main.mjs 推来的状态。 */
+/** 当前面板（'menu'、'prepare'、'candidates'）要显示的节点；`ui` 是 `{ busy, error, reused, settingsOpen }`，`world` 是 main.mjs 推来的状态。 */
 export function listNodes(doc, panel, world, ui) {
   if (panel === 'prepare') {
-    return [el(doc, 'button', { className: 'primary', disabled: ui.busy, textContent: ui.busy ? '正在准备…' : '准备管家目录', dataset: { act: 'prepare' } }),
+    const label = ui.busy ? '正在准备…' : ui.reused ? '重新发起' : '准备管家目录';
+    return [el(doc, 'button', { className: 'primary', disabled: ui.busy, textContent: label, dataset: { act: 'prepare' } }),
       ui.error ? el(doc, 'div', { className: 'note err', textContent: ui.error }) : null].filter(Boolean);
   }
-  if (panel === 'candidates') return (world.project?.candidates ?? []).map(each => row(doc, each.name || each.id, null, 'select', { id: each.id }));
+  if (panel === 'candidates') {
+    // 同名的候选在名称后附上 ID 前 8 位（单独一段、不收缩，名称再长也省略名称而不是它），好分得清。
+    const candidates = world.project?.candidates ?? [], names = candidates.map(each => each.name);
+    const twin = each => each.name && names.indexOf(each.name) !== names.lastIndexOf(each.name);
+    return candidates.map(each => {
+      const node = row(doc, each.name || each.id, null, 'select', { id: each.id });
+      if (twin(each)) node.append(el(doc, 'span', { className: 'short-id', textContent: each.id.slice(0, 8) }));
+      return node;
+    });
+  }
   const model = menuModel(world);
   return [
     ...model.threads.map(each => row(doc, each.title, each.needsAction ? { text: '等你', alert: true } : each.running ? { text: '在跑' } : null, 'thread', { id: each.id })),

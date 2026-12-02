@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { SIZE, PAD, REVEAL, TUCK_AT, SAFE, BUBBLE_W, CARET, CHAR_H, MAX_SURFACES, SETTINGS_HINT, spriteFrame, spriteState, createButler, settle, fit, carry, tuck, untuck,
-  windowFor, panelWidth, prepareFlow, surfaces, hitSurfaces, tapAction, draftTarget, isSubmit, preparedOutcome, badgeOf, menuModel, geometryQueue } from '../../../plugins/space-butler/view/rules.js';
+  windowFor, panelWidth, prepareFlow, surfaces, hitSurfaces, tapAction, draftTarget, isSubmit, canRestore, isRestore, preparedOutcome, badgeOf, menuModel, geometryQueue } from '../../../plugins/space-butler/view/rules.js';
 
 const visible = { x: 0, y: 25, width: 1440, height: 800 };
 const at = (x, foot, tucked = null) => ({ x, foot, tucked });
@@ -143,27 +143,40 @@ test('回车提交，Shift+Enter、输入法选词与空内容不提交', () => 
   assert.equal(isSubmit({ key: 'a' }, '你好'), false);
 });
 
-test('轻点按目录状态分支：ready 在 Mac 开输入框、在 iPhone 直达草稿；missing 与 stale 弹准备；ambiguous 弹候选', () => {
+test('提交后清空的输入框可以填回上次的原文：空输入框里按 ↑ 或点恢复图标，有内容或没提交过就不行', () => {
+  assert.equal(canRestore('', '刚才那句'), true, '空输入框且有上次的原文：显示恢复图标');
+  assert.equal(canRestore('  \n', '刚才那句'), true);
+  assert.equal(canRestore('', ''), false, '没提交过：不显示');
+  assert.equal(canRestore('新的', '刚才那句'), false, '已有内容：不显示');
+  assert.equal(isRestore({ key: 'ArrowUp' }, '', '刚才那句'), true);
+  assert.equal(isRestore({ key: 'ArrowUp' }, '新的', '刚才那句'), false, '有内容时 ↑ 照常移动光标');
+  assert.equal(isRestore({ key: 'ArrowUp' }, '', ''), false);
+  assert.equal(isRestore({ key: 'ArrowUp', isComposing: true }, '', '刚才那句'), false, '输入法选词中不抢 ↑');
+  assert.equal(isRestore({ key: 'ArrowUp', keyCode: 229 }, '', '刚才那句'), false);
+  assert.equal(isRestore({ key: 'ArrowDown' }, '', '刚才那句'), false);
+});
+
+test('轻点按目录状态分支：ready 在 Mac 开输入框、在 iPhone 直达草稿；missing 弹准备；ambiguous 弹候选', () => {
   const tapped = (project, extra = {}) => tapAction({ phone: false, tucked: null, panel: null, project, ...extra });
   assert.equal(tapped({ status: 'ready', id: 'p' }), 'input');
   assert.equal(tapped({ status: 'ready', id: 'p' }, { phone: true }), 'draft');
   assert.equal(tapped({ status: 'missing' }), 'prepare');
-  assert.equal(tapped({ status: 'stale', id: 'x' }, { phone: true }), 'prepare');
+  assert.equal(tapped({ status: 'missing', staleProjectId: 'x' }, { phone: true }), 'prepare', '手配的目录失效了也照常一键准备');
   assert.equal(tapped({ status: 'ambiguous', candidates: [] }), 'candidates');
   assert.equal(tapped(null), 'none');
   assert.equal(tapped({ status: 'ready' }, { panel: 'input' }), 'close', '再点收起');
   assert.equal(tapped({ status: 'ready' }, { tucked: 'left', panel: 'menu' }), 'untuck', '半藏的先探出');
 });
 
-test('准备管家目录的结果：排队或复用去控制面，出错展示并允许重试，失效不强制', () => {
-  assert.deepEqual(preparedOutcome({ result: 'pending', actionId: 'a' }), { kind: 'open' });
-  assert.deepEqual(preparedOutcome({ result: 'pending', actionId: 'a', reused: true }), { kind: 'open' });
-  assert.deepEqual(preparedOutcome({ result: 'exists' }), { kind: 'done' });
-  assert.deepEqual(preparedOutcome({ result: 'error', error: { message: '读不到本机的目录' } }), { kind: 'error', text: '读不到本机的目录', force: true });
-  assert.equal(preparedOutcome({ result: 'rejected', error: { message: '没有权限' } }).kind, 'error');
-  assert.equal(preparedOutcome({ result: 'unknown', error: { message: '请到控制面页确认' } }).text, '请到控制面页确认');
-  assert.equal(preparedOutcome({ result: 'stale' }).force, false);
-  assert.equal(preparedOutcome({ result: 'error' }).text, '准备没有成功，请重试');
+test('准备管家目录的结果：新排上去控制面，复用的去控制面并可强制重新发起，出错展示并允许重试', () => {
+  assert.deepEqual(preparedOutcome({ ok: true, status: 'pending', actionId: 'a' }), { kind: 'open' });
+  assert.deepEqual(preparedOutcome({ ok: true, status: 'reused', actionId: 'a', canForce: true }), { kind: 'reused', force: true });
+  assert.deepEqual(preparedOutcome({ ok: true, status: 'exists' }), { kind: 'done' });
+  assert.deepEqual(preparedOutcome({ ok: false, status: 'error', error: { message: '读不到控制面的待签' } }), { kind: 'error', text: '读不到控制面的待签', force: false },
+    '查不到待签就不知道排没排着，重试不强制');
+  assert.equal(preparedOutcome({ ok: false, status: 'rejected', error: { message: '没有权限' } }).kind, 'error');
+  assert.equal(preparedOutcome({ ok: false, status: 'unknown', error: { message: '请到控制面页确认' } }).text, '请到控制面页确认');
+  assert.equal(preparedOutcome({ ok: false, status: 'error' }).text, '准备没有成功，请重试');
 });
 
 test('待签数：0 不显示，正数显示数字，未知是问号而不是 0', () => {
@@ -179,13 +192,17 @@ test('待签数：0 不显示，正数显示数字，未知是问号而不是 0'
 
 test('菜单：最近会话至多 5 条，设置项只是一行路径提示，目录问题收在提示行', () => {
   const threads = Array.from({ length: 7 }, (_, i) => ({ id: `t${i}`, title: `会话${i}`, running: false, needsAction: false }));
-  const model = menuModel({ threads, pendingCount: 1, project: { status: 'ready', id: 'p', missingAdmin: true, notEmpty: true } });
+  const model = menuModel({ threads, pendingCount: 1, project: { status: 'ready', id: 'p', missingAdmin: true, staleProjectId: 'gone' } });
   assert.equal(model.threads.length, 5);
   assert.equal(model.settingsHint, SETTINGS_HINT);
   assert.equal(SETTINGS_HINT, '前往 Coda → 设置 → 插件 → 空间管家');
-  assert.equal(model.hints.length, 2);
-  assert.deepEqual(menuModel({ threads: [], pendingCount: 0, project: { status: 'ready', id: 'p', missingAdmin: false, notEmpty: false } }).hints, []);
+  assert.deepEqual(model.hints, ['管家目录缺少 coda-admin 标签', '设置里的管家目录已不存在']);
+  assert.deepEqual(menuModel({ threads: [], pendingCount: 0, project: { status: 'ready', id: 'p', missingAdmin: false } }).hints, []);
   assert.deepEqual(menuModel({ project: { status: 'missing' } }).hints, []);
+  for (const project of [{ status: 'ready', id: 'p', staleProjectId: 'gone' }, { status: 'missing', staleProjectId: 'gone' },
+    { status: 'ambiguous', candidates: [], staleProjectId: 'gone' }]) {
+    assert.deepEqual(menuModel({ project }).hints, ['设置里的管家目录已不存在'], `${project.status} 也提示手配目录已失效`);
+  }
 });
 
 test('角色帧路径映射：四个角色与四种动作，未知值回退', () => {
@@ -244,14 +261,14 @@ test('准备管家目录：发送被拒或等不到回复都以错误收场，�
   [...timers.values()][0].fn();                                            // 一直没有回复
   assert.equal(done.pop().kind, 'error');
   assert.equal(timers.size, 0);
-  f.reply({ result: 'pending', actionId: 'a' });
+  f.reply({ ok: true, status: 'pending', actionId: 'a' });
   assert.equal(done.length, 0, '超时后迟到的回复不再处理');
   await f.start(false);
   assert.deepEqual(sent.at(-1), { type: 'prepareProject' });
-  f.reply({ result: 'pending', actionId: 'a' });
+  f.reply({ ok: true, status: 'pending', actionId: 'a' });
   assert.deepEqual(done.pop(), { kind: 'open' });
   assert.equal(timers.size, 0);
-  f.reply({ result: 'error' });
+  f.reply({ ok: false, status: 'error' });
   assert.equal(done.length, 0, '没有在等的时候回复被忽略');
   await f.start(false); await f.start(false);                              // 重复开始只留一个计时
   assert.equal(timers.size, 1);
