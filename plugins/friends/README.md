@@ -189,7 +189,7 @@ coda self grants.restrict '{"grant":"<授权号>","restrict":{"dirs":[…]}}'   
 
 ## 把本机的 Agent 借给好友
 
-coda#3130。出借端：授权、定向目录、好友桥、撤权，在好友详情里操作，也可经 `coda self`；借用端：本机一条 `coda/agent-gateway@1`，借来的 Agent 出现在 Coda 自己的 Agent 选择器里，这里不另加界面。要 Coda API Level 42（`coda/agent@1` 的 `lend` 权限组与核心协议 `coda/agent-gateway@1`）。
+coda#3130。出借端：授权、定向目录、好友桥、撤权，在好友详情里操作，也可经 `coda self`；借用端：本机一条 `coda/agent-gateway@1`，借来的 Agent 出现在 Coda 自己的 Agent 选择器里，这里不另加界面。要 Coda API Level 44（`coda/agent@1` 的 `lend` 权限组与核心协议 `coda/agent-gateway@1`）。
 
 - **界面（出借这一侧）**：好友详情「共享」一节里的「借给 TA 的 Agent」。「授出…」选本机的一个 Agent（首发只列 Claude，`coda self agents.targets`）和 TA 已互认的一台机器（名字同详情里那条连接），一个组合一行，已借出的不能再选；行尾菜单里撤销。
   每行的状态都取自 `agents.list`，不另存：「使用中」（这份授权在好友桥上此刻有开着的 `acp-out`，行下写「使用中 · Agent · 好友机器」）、「目录待同步」（`catalog_pending`，写原因）、「清理没完成」（撤了而 `forget` 没做成，写原因；重放做成了就不再列）、「可用」。详情开着时每 5 秒重读一次。
