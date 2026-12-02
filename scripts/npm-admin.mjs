@@ -6,6 +6,7 @@
 // 每个子命令的参数取自环境变量：
 //   MODE PACKAGE VERSION MESSAGE  preflight | run-cli | verify-bootstrap
 //   SECRETS                       unpack-secrets（secret-request 的 secrets JSON 字符串）
+//   reuse-secrets | load-secrets  记下本会话已存的固定内存句柄 / 取出本次运行记下的句柄与下一个要填的字段供代填
 //   REASON                        abort-browser
 //   poll-step | post-web-login | finish
 // 唯一带命令行参数的是 verify-system-auth --seq=<n> --auth-id=<id>（poll-step 给出 system_auth 时输出的 auth_seq 与 auth_id）。
@@ -81,6 +82,32 @@ export async function preflight({ mode, name, version = '', message = '' }, { fe
 }
 
 const HANDLE = /^memory:\S+$/;
+// secret-request 带 file 时存成的本会话内存句柄（与 npm-admin.bpmn 的 file 参数一致），同会话重试或再次运行先试着直接用它们代填。
+export const SAVED_FILE = 'npm-admin-www-npmjs-com';
+export const SAVED_HANDLES = Object.freeze({ username: `memory:${SAVED_FILE}/username`, password: `memory:${SAVED_FILE}/password` });
+
+// 句柄记进 browser-state.json：本次运行之后的登录页直接用它们代填；source 区分复用（reused）与刚收到（requested）。
+// next 是 load-secrets 之后先填的字段：复用时用户名已在试填时填好，只差密码；取出一次即复位。
+// requestedFresh 记本次运行已弹过 secret-request：之后登录再被拒就放弃，不再要凭据。
+function rememberHandles(dir, handles, source, next = 'username') {
+  writeState(dir, FILES.state, {
+    ...readState(dir, FILES.state), credentials: true, handles: { ...handles, source }, next, ...(source === 'requested' && { requestedFresh: true }),
+  });
+}
+
+// 点 Sign In；用的是复用句柄就记下 reusedSubmitted，poll-step 据此在登录被拒时改要一次新凭据。
+export async function submitLogin(dir, browser) {
+  const state = readState(dir, FILES.state);
+  await browser.press('Sign In', state?.authId);
+  if (state?.handles?.source === 'reused') writeState(dir, FILES.state, { ...state, reusedSubmitted: true });
+}
+
+export function loadHandles(dir) {
+  const { next = 'username', ...state } = readState(dir, FILES.state) ?? {};
+  if (!state.handles) throw new Error('本次运行还没有记下 npm 凭据句柄');
+  writeState(dir, FILES.state, state);
+  return { ...state.handles, next };
+}
 
 // secret-request 的 secrets 是 JSON 字符串；只放行两个 memory: 句柄，报错时不带原值。
 export function unpackSecretHandles(text) {
@@ -168,7 +195,7 @@ function runChild(cmd, args, what, { env, signal, onUrl = () => {}, onMarker, ma
   });
 }
 
-// 在同一个隔离 npmrc 下登录、核验、执行 publish-npm.mjs 的写操作，写 cli-done.json，最后 logout、删掉临时目录并写 cleanup.json。
+// 在同一个隔离 npmrc 下登录、核验、执行 publish-npm.mjs 的写操作，写 cli-done.json，最后（有 token 时）logout、删掉临时目录并写 cleanup.json。
 // 登录或写操作一结束就写 auth-settled.json：此前的授权链接都已用完，浏览器分支不再观测旧页面。
 // browser-abort.json 出现或 signal 中止时立刻结束活跃子进程。
 export async function runCli({ mode, name, version, message }, {
@@ -220,10 +247,16 @@ export async function runCli({ mode, name, version, message }, {
     writeState(dir, FILES.done, result);
   } finally {
     clearInterval(watch);
-    const cleanup = { loggedIn, logoutAttempted: true, logoutOk: false, logoutError: null };
+    // npm login 写了 token 却没正常结束（如被中止）也算已登录；只按 loggedIn 注销，没有 token 时 npm logout 只会报 ENEEDAUTH。只匹配，不记录内容。
+    if (!loggedIn) loggedIn = /^[^#\r\n]*:_authToken\s*=\s*\S/m.test(readFileSync(npmrc, 'utf8'));
+    const cleanup = loggedIn
+      ? { loggedIn, logoutAttempted: true, logoutOk: false, logoutError: null }
+      : { loggedIn, logoutAttempted: false, logoutOk: true, logoutError: '' };
     try {
-      await runChild(npm, ['logout', ...userconfig], 'npm logout ', { env: childEnv, signal: AbortSignal.timeout(30_000), killGrace });
-      cleanup.logoutOk = true;
+      if (cleanup.logoutAttempted) {
+        await runChild(npm, ['logout', ...userconfig], 'npm logout ', { env: childEnv, signal: AbortSignal.timeout(30_000), killGrace });
+        cleanup.logoutOk = true;
+      }
     } catch (error) {
       cleanup.logoutError = oneLine(error.message);
       console.error(`npm logout 没有完成：${error.message}`);
@@ -249,12 +282,16 @@ export function safariBrowser(runner = createRunner()) {
   };
 }
 
-export const POLL_LIMITS = Object.freeze({ interval: 1000, settle: 3000, grace: 10_000, actedGrace: 30_000, total: 45 * 60_000, steps: 80, repeats: 3 });
+export const POLL_LIMITS = Object.freeze({
+  interval: 1000, settle: 3000, grace: 10_000, actedGrace: 30_000, loginGrace: 15_000, total: 45 * 60_000, steps: 80, repeats: 3,
+});
 
 // 一次调用推进到流程要做的下一件事：done / verify_human / need_credentials / fill_login / system_auth / abort。
+// need_credentials 另带 credentials：reuse 先试本会话已存的凭据，request 直接弹 secret-request。
 // browser-state.json 记已打开的 seq 与其授权标识、本 seq 各动作的次数、是否已动手。只在已打开的 seq 还没被 auth-settled.json 标成完成时观测页面；
 // 完成后旧页面停在哪里都不管，只等新链接或 cli-done。页面无法识别时每一轮仍先看 cli-done 与新链接；
 // 持续无法识别超过宽限（动手前 grace，动手后授权页多半已跳到结果页，给 CLI 稍长的 actedGrace）就放弃。
+// 提交登录后首次又见登录页起算 loginGrace：登录请求可能还在处理，宽限内继续等跳转，过了宽限才算登录被拒。
 export async function pollStep({ dir, browser, now = Date.now, sleep = delay, limits = POLL_LIMITS }) {
   const state = readState(dir, FILES.state) ?? { startedAt: now(), steps: 0, seq: 0, credentials: false, acted: false, asks: {} };
   state.steps++;
@@ -272,7 +309,7 @@ export async function pollStep({ dir, browser, now = Date.now, sleep = delay, li
       const auth = readState(dir, FILES.auth);
       if (auth && auth.seq > state.seq) {
         await browser.open(auth.url);
-        Object.assign(state, { seq: auth.seq, authId: cliAuthId(auth.url), acted: false, asks: {} });
+        Object.assign(state, { seq: auth.seq, authId: cliAuthId(auth.url), acted: false, asks: {}, loginSince: null });
         save();
         unknownSince = null;
         await sleep(limits.settle);
@@ -287,10 +324,19 @@ export async function pollStep({ dir, browser, now = Date.now, sleep = delay, li
         switch (page.state) {
           case 'cloudflare-turnstile':
             return over('verify_human') ? abort(`人机验证后仍是 Cloudflare 质询：${page.reason}`) : reply('verify_human', page.reason);
-          case 'npm-login':
-            if (over('login')) return abort('提交登录后又回到 npm 登录页，用户名或密码可能不对');
+          case 'npm-login': {
+            if (state.asks.login) {
+              state.loginSince ??= now();
+              if (now() - state.loginSince < limits.loginGrace) break;
+            }
+            // 用复用的已存凭据提交后超过宽限仍在登录页：会话里存的凭据多半不对，弹一次 secret-request 覆盖它；要过新凭据还停在这里才放弃。
+            const again = over('login');
+            if (again && !(state.reusedSubmitted && !state.requestedFresh)) return abort('提交登录后又回到 npm 登录页，用户名或密码可能不对');
             state.acted = true;
-            return reply(state.credentials ? 'fill_login' : 'need_credentials', page.reason);
+            state.loginSince = null;
+            if (again) return { ...reply('need_credentials', page.reason), credentials: 'request' };
+            return state.credentials ? reply('fill_login', page.reason) : { ...reply('need_credentials', page.reason), credentials: 'reuse' };
+          }
           case 'npm-security-key':
           case 'passkey-confirm':
             if (over(page.state)) return abort(`多次点击后仍停在 ${page.state}：${page.reason}`);
@@ -485,11 +531,16 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       return summary(env, result.needs_write ? `${input.name}@${result.version}：npm 上现为 ${result.registry}，需要登录 npm 执行 ${input.mode}`
         : `${input.name}@${result.version} 已带同样的废弃说明，无需写入`);
     }
-    case 'unpack-secrets': {
-      const handles = unpackSecretHandles(env.SECRETS ?? '');
-      writeState(dir(), FILES.state, { ...readState(dir(), FILES.state), credentials: true });
-      writeOutputs(handles, env.GITHUB_OUTPUT);
+    case 'unpack-secrets':
+      rememberHandles(dir(), unpackSecretHandles(env.SECRETS ?? ''), 'requested');
       return console.log('已取得 npm 用户名与密码的 memory: 句柄');
+    case 'reuse-secrets':
+      rememberHandles(dir(), SAVED_HANDLES, 'reused', 'password');
+      return console.log('本会话已存的 npm 凭据仍可用，复用其 memory: 句柄');
+    case 'load-secrets': {
+      const handles = loadHandles(dir());
+      writeOutputs(handles, env.GITHUB_OUTPUT);
+      return console.log(`代填用${handles.source === 'reused' ? '复用' : '刚收到'}的 npm 凭据句柄，先填${handles.next === 'password' ? '密码' : '用户名'}`);
     }
     case 'run-cli': {
       const controller = new AbortController();
@@ -500,11 +551,11 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     }
     case 'poll-step': {
       const result = await pollStep({ dir: dir(), browser: safariBrowser() });
-      writeOutputs({ auth_seq: '', auth_id: '', ...result }, env.GITHUB_OUTPUT);
+      writeOutputs({ auth_seq: '', auth_id: '', credentials: '', ...result }, env.GITHUB_OUTPUT);
       return console.log(`${result.action}${result.reason ? `：${result.reason}` : ''}`);
     }
     case 'post-web-login':
-      await pressWebButton('Sign In', createRunner(), readState(dir(), FILES.state)?.authId);
+      await submitLogin(dir(), safariBrowser());
       return console.log('已点击 Sign In');
     case 'abort-browser':
       writeAbort(dir(), env.REASON || '浏览器侧放弃');
@@ -517,7 +568,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       await verifyBootstrap({ name: input.name, version: input.version });
       return summary(env, `${input.name}@${input.version} 已由 publish.yml 发布并核验`);
     default:
-      throw new Error('用法：npm-admin.mjs preflight | unpack-secrets | run-cli | poll-step | verify-system-auth --seq=<n> --auth-id=<id> | post-web-login | abort-browser | finish | verify-bootstrap');
+      throw new Error('用法：npm-admin.mjs preflight | unpack-secrets | reuse-secrets | load-secrets | run-cli | poll-step | verify-system-auth --seq=<n> --auth-id=<id> | post-web-login | abort-browser | finish | verify-bootstrap');
   }
 }
 
