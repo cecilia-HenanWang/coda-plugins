@@ -189,12 +189,12 @@ test('菜单：最近会话至多 5 条，设置项只是一行路径提示，�
 });
 
 test('角色帧路径映射：四个角色与四种动作，未知值回退', () => {
-  assert.equal(spriteFrame('miyu', 'idle'), 'sprites/miyu/idle-1.png');
-  assert.equal(spriteFrame('codi', 'working', 0), 'sprites/codi/working-1.png');
-  assert.equal(spriteFrame('codi', 'working', 12), 'sprites/codi/working-2.png');
-  assert.equal(spriteFrame('lumi', 'wave', 24), 'sprites/lumi/wave-1.png');
-  assert.equal(spriteFrame('pina', 'waiting', 12), 'sprites/pina/waiting-2.png');
-  assert.equal(spriteFrame('nobody', 'dance'), 'sprites/pina/idle-1.png');
+  assert.equal(spriteFrame('miyu', 'idle'), 'sprites/miyu/idle-1.webp');
+  assert.equal(spriteFrame('codi', 'working', 0), 'sprites/codi/working-1.webp');
+  assert.equal(spriteFrame('codi', 'working', 12), 'sprites/codi/working-2.webp');
+  assert.equal(spriteFrame('lumi', 'wave', 24), 'sprites/lumi/wave-1.webp');
+  assert.equal(spriteFrame('pina', 'waiting', 12), 'sprites/pina/waiting-2.webp');
+  assert.equal(spriteFrame('nobody', 'dance'), 'sprites/pina/idle-1.webp');
   assert.equal(spriteState({}), 'idle');
   assert.equal(spriteState({ working: true }), 'working');
   assert.equal(spriteState({ working: true, waiting: true }), 'waiting');

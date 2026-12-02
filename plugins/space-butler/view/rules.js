@@ -15,10 +15,10 @@ export const STATES = ['idle', 'working', 'waiting', 'wave'];
 export const FRAMES = { idle: 1, working: 2, waiting: 2, wave: 2 };
 export const PERIOD = 12;
 
-/** 帧图的路径：view/sprites/<角色>/<状态>-<序号>.png；`tick` 是第几帧（每 PERIOD 帧换一张）。 */
+/** 帧图的路径：view/sprites/<角色>/<状态>-<序号>.webp；`tick` 是第几帧（每 PERIOD 帧换一张）。 */
 export function spriteFrame(character, state, tick = 0) {
   const who = CHARACTERS.includes(character) ? character : 'pina', what = STATES.includes(state) ? state : 'idle';
-  return `sprites/${who}/${what}-${Math.floor(tick / PERIOD) % FRAMES[what] + 1}.png`;
+  return `sprites/${who}/${what}-${Math.floor(tick / PERIOD) % FRAMES[what] + 1}.webp`;
 }
 
 /** 此刻的动作：挥手（刚轻点过）最先，等你比在跑优先。 */

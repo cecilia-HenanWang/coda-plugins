@@ -36,5 +36,5 @@
     "directory": "plugins/space-butler"
   },
   "publishConfig": { "access": "public" },
-  "files": ["main.mjs", "view", "skills", "README.md", "LICENSE"]
+  "files": ["main.mjs", "view", "skills", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"]
 }

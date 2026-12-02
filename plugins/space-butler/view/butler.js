@@ -13,7 +13,7 @@ const $ = id => document.getElementById(id);
 const WAVE = 90, MAX_TEXT = 132;                  // 轻点后挥手的帧数；输入框自己滚动前的最大高度
 const bridge = new Bridge();
 
-// 帧图（view/sprites/<角色>/…）还没放进来时，用干净的占位图形顶上。
+// 帧图（view/sprites/<角色>/…）加载失败时，用干净的占位图形顶上。
 const loaded = new Set(), tried = new Set();
 const placeholder = character => {
   const hue = 200 + CHARACTERS.indexOf(character) * 50;

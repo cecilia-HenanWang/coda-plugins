@@ -19,3 +19,14 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+Third-party artwork
+
+The source code of this plugin is licensed under the MIT License above.
+The character artwork under `view/sprites/` (Pina, Miyu, Codi and Lumi) is NOT
+covered by the MIT License. It is derived from "Codex chibi girl pets" by
+Ryu JaeHyun (https://github.com/springtiger07/codex-chibi-girl-pets) and is
+licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/).
+See THIRD_PARTY_NOTICES.md for attribution and a description of the changes.
