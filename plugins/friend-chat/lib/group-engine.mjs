@@ -10,9 +10,14 @@
 // leave 补投给还没确认收到的，送不到 60 秒后或 Accord 变化、重启时再试。签发走 group-accord.mjs（个人证书过期即签不出），搬运不看证书。
 // 寻址：同步记录的 ID 由宿主派生，好友猜不到；启动后用机器钥匙向好友目录发公开名片 friend-chat/group-endpoint（id `local`，
 // body `{ v: 1, syncRecordId }`，个人证书过期照常同步、受全局拉黑拦截），拨好友前按它的机器钥匙读名片拿到记录 ID，Accord 变了再补拨。
-import { randomBytes } from 'node:crypto';
-import { ACCORD, accordClient, accordView, carriers, visitor } from './group-accord.mjs';
+// 群内免扫码加好友（异步，经群日志逐跳转交，中继看不到明文）：邻居快照带本机长期收件公钥；C 把签好的 friend-invite-request 原件
+// 封给 A 的收件公钥发成 friend-request 事件，A 审批后把页面封好的 EnvelopeV1 发成 friend-invite 事件，C 用一次性私钥解开后
+// 在后台 accept + handshake 接成直连好友，互认后才销毁私钥。申请状态与私钥只在 0600 的私密状态里（见 group-store.mjs）。
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { ACCORD, accordClient, accordView, carriers, directFriend, visitor } from './group-accord.mjs';
 import { GROUP_EVENT_KIND, GROUP_NEIGHBORS_KIND, MEMBERSHIP_TYPES, deriveGroupId, eventHash, groupEventProblem, isGroupId, originalOf, qualification, signerOf } from './group-events.mjs';
+import { REQUEST_KIND, REQUEST_LIFETIME_MS, friendInviteEnvelopeProblem, generateX25519KeyPair, openFriendInviteEnvelope, openFriendRequest, sealFriendRequest,
+  validateFriendInviteRequestRecord } from './group-seal.mjs';
 import { createGroupState } from './group-state.mjs';
 import { createGroupStore } from './group-store.mjs';
 
@@ -26,6 +31,13 @@ const MAX_REQUEST_BYTES = 4 * 1024 * 1024, MAX_FRAME_BYTES = 8 * 1024 * 1024, MA
 const HEARTBEAT = 30_000, RETRY_FIRST = 1000, RETRY_MAX = 60_000, LEAVE_NOTICE = 5000;
 // 对端确定性拒收（请求本身不对、无权、冲突等），重投也一样，不再重试；408、429 是暂时的。
 const refused = status => status >= 400 && status < 500 && status !== 408 && status !== 429;
+// 加好友：申请有效期比 24 小时上限留 30 秒余量；还没结案的出站、入站申请状态；C 端接入通道用的 linkId 由对方个人公钥确定性派生。
+const REQUEST_MARGIN = 30_000, OPEN_OUT = new Set(['pending', 'connecting']), OPEN_IN = new Set(['pending', 'invited']);
+// 摘要里在途的成员状态，优先于 expired、conflict 这类历史终态。
+const ACTIVE_STATUSES = new Set(['incoming', 'outgoing', 'invited', 'connecting']);
+// 加好友收尾中途失败（如私密状态落盘失败）后，隔这么久再清一次。
+const SWEEP_RETRY = 30_000;
+export const linkIdOf = author => `fc-${createHash('sha256').update(author).digest('hex').slice(0, 60)}`;
 
 const json = (status, value) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
 const refuse = (status, message) => json(status, { error: message });
@@ -59,6 +71,10 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
   const endpoints = new Map(), inflight = new Set(), leaving = new Set();
   let view = accordView(null), root = null, store = null, stopped = false, adopting = Promise.resolve(), reconciling = null, again = false, retryTimer = null;
   let syncRecordId = null, announced = false, announceTimer = null, announceAttempts = 0;
+  // 加好友：inbox 是本机收件公钥；seenFriend 是已处理完（收下或忽略）的加好友事件哈希；upgrading 是在后台接入互认的出站申请，retryAt 是它们失败后的下次重试时刻。
+  // expiryTimer：到最近一条未结申请的到期时刻再对齐一遍，静默的群里过期申请也按时结案、销毁私钥。
+  let inbox = null, expiryTimer = null;
+  const seenFriend = new Set(), upgrading = new Set(), retryAt = new Map();
 
   const fail = (code, message) => coda.error(code, message, { effects: 'none' });
   const self = () => view.selfMachine;
@@ -118,14 +134,15 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     return issue(group, `${group}/e/${term.seq}/${seq}`, { v: 1, group, seq, termHash: term.hash, type, sentAt: now(), ...fields });
   }
 
-  // 本机邻居快照：同群、能搬运的直连好友，名单变了才重签；证书过期签不出就沿用旧的。
+  // 本机邻居快照：同群、能搬运的直连好友与本机收件公钥，没有邻居也发；名单、收件公钥或任期变了才重签；证书过期签不出就沿用旧的。
   async function refreshNeighbors(group, info, peers) {
-    const list = [...new Set(peers.map(peer => peer.author))].sort(), key = JSON.stringify(list), mine = info.neighbors[root];
-    if (JSON.stringify(mine?.body.peers ?? []) === key || unsigned.get(group) === key) return;
-    const term = await store.term(group, root);
+    const list = [...new Set(peers.map(peer => peer.author))].sort(), term = await store.term(group, root), mine = info.neighbors[root];
+    if (!term) return;
+    const key = JSON.stringify([list, inbox, term.hash]);
+    if ((mine && JSON.stringify([mine.body.peers, mine.body.inboxPublicKey ?? null, mine.body.termHash]) === key) || unsigned.get(group) === key) return;
     const seq = (mine?.body.termHash === term.hash ? mine.body.seq : 0) + 1;
     try {
-      const record = await signed(GROUP_NEIGHBORS_KIND, `${group}/neighbors`, { v: 1, group, type: 'neighbors', termHash: term.hash, seq, updatedAt: now(), peers: list });
+      const record = await signed(GROUP_NEIGHBORS_KIND, `${group}/neighbors`, { v: 1, group, type: 'neighbors', termHash: term.hash, seq, updatedAt: now(), peers: list, inboxPublicKey: inbox });
       await store.ingest(group, [{ record, signer: signerOf(record) }]);
       unsigned.delete(group);
       changed(group);
@@ -378,6 +395,7 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       }
     }
     for (const [key, link] of links) if (!wanted.has(key)) link.end();
+    await sweepFriends();
   }
   function reconcileSoon() {
     again = true;
@@ -389,6 +407,210 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       reconciling = null;
     })();
     return reconciling;
+  }
+
+  // ---- 群内加好友 ------------------------------------------------------------------------------------------------------
+  // 出站申请（C 端，带一次性收件私钥）：pending 等对方回邀请 → connecting 收到邀请、在后台接入与互认（失败且没过期就留着私钥再试）→ settled；
+  // 另有 expired、conflict（接入撞上没认证对方的同名通道）、superseded（同时申请让给对方）、failed（没发出去），都经 closeOutgoingRequest 销毁私钥。
+  // 入站申请（A 端）：pending 待审 → invited 已回邀请 → settled 互认完成；另有 dismissed、expired、superseded。
+  // 同时申请按个人公钥 ASCII 字典序仲裁：小者签发邀请、大者接入通道，只建一条通道。
+  const live = async () => accordView(await coda.get(ACCORD));
+  const openOut = (one, at) => OPEN_OUT.has(one.status) && Object.hasOwn(one, 'recipientPrivateKey') && one.expires > at;
+  // 宿主答 invalid_input 的原件按验不过算，其余失败抛出（下一轮再验）。
+  async function requestSigner(record) {
+    try { return await accord.verifyRequest(record); } catch (e) { if (e?.code === 'invalid_input') return null; throw e; }
+  }
+
+  // 一条申请所属的群里，本人与对方（按群内锁定的机器）此刻都还在籍、对方没被拉黑：失去群籍的旧群申请不参与仲裁。
+  async function stillShared(group, author, machine) {
+    const info = await store.info(group);
+    return isMember(info, root, self()) && isMember(info, author, machine) && !blockedPeer({ author, machine });
+  }
+  async function findShared(requests, test, peerOf) {
+    for (const one of Object.values(requests)) if (test(one) && await stillShared(one.group, ...peerOf(one))) return one;
+    return null;
+  }
+
+  // 收到发给本人本机的 friend-request：解开、逐项核对内层原件并经宿主验签（证书须此刻有效），通过才记为待审；不合格的静默忽略。
+  // 返回 true 表示这条处理完了（收下或忽略），不用再看。
+  async function takeRequest(group, info, { author, body }, signer) {
+    const at = now(), requester = info.members.find(member => member.author === author);
+    if (!requester || signer !== requester.machine || blockedPeer(requester) || body.expires <= at) return true;
+    if ((await store.incomingRequests())[body.requestId]) return true;
+    const key = await store.inboxKey();
+    let inner;
+    try {
+      inner = openFriendRequest(body.sealedRequest, { group, termHash: body.termHash, requester: author, target: root, requestId: body.requestId, inboxPublicKey: key.publicKey }, key.privateKey);
+      const parsed = validateFriendInviteRequestRecord(inner, { now: at });
+      if (parsed.expectedAuthor !== author || parsed.requestId !== body.requestId || inner.cert?.key !== requester.machine
+        || parsed.issuerAuthor !== root || parsed.issuerMachineKey !== self() || parsed.expires !== body.expires) return true;
+    } catch { return true; }
+    if (!(await requestSigner(inner)) || directFriend(view, author, requester.machine)) return true;
+    // 撞上本人发给对方、还在等邀请、所属群仍共享的申请：本人公钥小就当签发方（先记下这条待审，再关掉自己的申请），大就当接入方（这条只记为已让出）。
+    const mine = await findShared(await store.outgoingRequests(), one => one.targetAuthor === author && openOut(one, at), one => [one.targetAuthor, one.targetMachineKey]);
+    const wins = mine?.status === 'pending' && root < author;
+    await store.saveIncomingRequest({ requestId: body.requestId, group, requester: author, requesterMachineKey: requester.machine, requestRecord: inner, expires: body.expires,
+      status: mine && !wins ? 'superseded' : 'pending' });
+    if (wins) await store.closeOutgoingRequest(mine.requestId, 'superseded');
+    emit(group);
+    return true;
+  }
+
+  // 收到回给本人的 friend-invite：对上本人还持有私钥的申请、核对封套 header 并解开，交给后台接入互认；返回 true 表示不用再看。
+  async function takeInvite(group, info, { author, body }, signer) {
+    const at = now(), issuer = info.members.find(member => member.author === author);
+    if (!issuer || signer !== issuer.machine || blockedPeer(issuer)) return true;
+    const pending = (await store.outgoingRequests())[body.requestId];
+    if (!pending || pending.group !== group || pending.targetAuthor !== author || !openOut(pending, at)) return true;
+    const { header } = body.envelope;
+    if (header.v !== 1 || header.requestId !== pending.requestId || header.expectedAuthor !== root || header.issuerAuthor !== author
+      || header.recipientPublicKey !== pending.recipientPublicKey || header.expires <= at) return true;
+    let plaintext;
+    try { plaintext = openFriendInviteEnvelope(body.envelope, pending.recipientPrivateKey); } catch { return true; }
+    if ((retryAt.get(pending.requestId) ?? 0) > at) retryLater();
+    else upgrade(pending, header.expires, plaintext);
+    return false;
+  }
+
+  // 后台把出站申请接成直连好友：已互认就直接结案；否则 accept（撞上 conflict 只在已有通道确实认证对方时结案，从不 remove）
+  // 再 handshake，互认成功才结案、销毁私钥并刷新邻居快照；其余失败留着私钥与 connecting，稍后（或重启、Accord 变化时）再试。
+  function upgrade(pending, inviteExpires, plaintext) {
+    const { requestId, group, targetAuthor: target, targetMachineKey: machine } = pending;
+    if (stopped || upgrading.has(requestId)) return;
+    upgrading.add(requestId);
+    track((async () => {
+      try {
+        if (pending.status !== 'connecting') await store.saveOutgoingRequest({ requestId, status: 'connecting' });
+        if (!directFriend(await live(), target, machine)) {
+          let node = pending.node;
+          if (!node) {
+            try {
+              ({ node } = await accord.accept({ linkId: linkIdOf(target), scope: plaintext.scope, control: plaintext.control, authKey: plaintext.authKey,
+                peerNode: plaintext.peerNode, bindingToken: plaintext.bindingToken, expectedAuthor: target, inviteExpires }));
+            } catch (e) {
+              if (e?.code !== 'conflict') throw e;
+              if (!directFriend(await live(), target, machine)) {
+                await store.saveOutgoingRequest({ requestId, error: String(e.message ?? 'conflict') });
+                await store.closeOutgoingRequest(requestId, 'conflict');
+                emit(group);
+                return;
+              }
+            }
+            if (node) await store.saveOutgoingRequest({ requestId, node });
+          }
+          if (node) {
+            const shaken = await accord.handshake({ node, peerNode: plaintext.peerNode, expectedAuthor: target });
+            // 这条通道此刻须绑定在对方本人、且是群里锁定的那台机器上，才算互认完成。
+            const bound = (await live()).friends.find(f => f.node === (shaken.node ?? node));
+            if (shaken.author !== target || bound?.bound !== true || bound.author !== target || bound.machine !== machine || bound.conflict) throw new Error('互认出的身份或机器不是群里的对方');
+          }
+        }
+        await store.closeOutgoingRequest(requestId, 'settled');
+        retryAt.delete(requestId);
+        emit(group);
+        await adoptSoon(await coda.get(ACCORD));
+      } catch {
+        retryAt.set(requestId, now() + RETRY_MAX);
+        retryLater();
+      } finally { upgrading.delete(requestId); }
+    })());
+  }
+
+  function scheduleExpiry(at) {
+    if (expiryTimer !== null) clearTimer(expiryTimer);
+    expiryTimer = null;
+    if (stopped || at === Infinity) return;
+    expiryTimer = setTimer(() => { expiryTimer = null; reconcileSoon(); }, Math.max(0, at - now()));
+    expiryTimer?.unref?.();
+  }
+
+  // 启动时按 requestId 对照私密状态与本人的群日志，补上中断留下的不一致：落盘了申请、却没追加出 friend-request 的出站申请关掉
+  // （销毁私钥，可重新申请）；已追加本人 friend-invite、却还记着待审的入站申请推进为 invited（不重复审批）。
+  async function recoverFriendAdds(from, owner) {
+    const issued = new Set();
+    for (const group of await from.groups()) {
+      for (const { record } of await from.friendEvents(group)) if (record.author === owner) issued.add(`${record.body.type}\n${group}\n${record.body.requestId}`);
+    }
+    for (const one of Object.values(await from.outgoingRequests())) {
+      if (one.status === 'pending' && Object.hasOwn(one, 'recipientPrivateKey') && !issued.has(`friend-request\n${one.group}\n${one.requestId}`)) await from.closeOutgoingRequest(one.requestId, 'failed');
+    }
+    for (const one of Object.values(await from.incomingRequests())) {
+      if (one.status === 'pending' && issued.has(`friend-invite\n${one.group}\n${one.requestId}`)) await from.saveIncomingRequest({ requestId: one.requestId, status: 'invited' });
+    }
+  }
+
+  // 每轮对齐的收尾：过期的申请结案（销毁私钥）、已互认为直连好友的申请结案、补完同一对作者两个方向都还开着的仲裁，
+  // 再扫各群发给本人的加好友事件；出口按最近一条未结申请的到期时刻重排定时器，中途失败就隔 SWEEP_RETRY 再来一次。
+  async function sweepFriends() {
+    const at = now();
+    let next = at + SWEEP_RETRY;
+    try {
+      await settleFriends(at);
+      const open = [...Object.values(await store.outgoingRequests()).filter(one => Object.hasOwn(one, 'recipientPrivateKey')),
+        ...Object.values(await store.incomingRequests()).filter(one => OPEN_IN.has(one.status))].filter(one => one.expires > at);
+      next = Math.min(Infinity, ...open.map(one => one.expires));
+    } finally { scheduleExpiry(next); }
+  }
+  async function settleFriends(at) {
+    for (const one of Object.values(await store.outgoingRequests())) {
+      if (!Object.hasOwn(one, 'recipientPrivateKey') || upgrading.has(one.requestId)) continue;
+      const status = one.expires <= at ? 'expired' : directFriend(view, one.targetAuthor, one.targetMachineKey) ? 'settled' : null;
+      if (!status) continue;
+      await store.closeOutgoingRequest(one.requestId, status);
+      emit(one.group);
+    }
+    for (const one of Object.values(await store.incomingRequests())) {
+      if (!OPEN_IN.has(one.status)) continue;
+      const status = one.expires <= at ? 'expired' : directFriend(view, one.requester, one.requesterMachineKey) ? 'settled' : null;
+      if (!status) continue;
+      await store.saveIncomingRequest({ requestId: one.requestId, status });
+      emit(one.group);
+    }
+    // 仲裁收尾（某一方向落盘中断后补完）：对方的待审申请与本人发给对方的在途申请并存时，本人公钥小就关掉自己的、大就让出对方的。
+    for (const one of Object.values(await store.incomingRequests())) {
+      if (one.status !== 'pending' || one.expires <= at || !(await stillShared(one.group, one.requester, one.requesterMachineKey))) continue;
+      const mine = await findShared(await store.outgoingRequests(), out => out.targetAuthor === one.requester && openOut(out, at), out => [out.targetAuthor, out.targetMachineKey]);
+      if (!mine) continue;
+      if (root > one.requester) await store.saveIncomingRequest({ requestId: one.requestId, status: 'superseded' });
+      else if (mine.status === 'pending') await store.closeOutgoingRequest(mine.requestId, 'superseded');
+      else continue;
+      emit(one.group);
+    }
+    for (const group of known) {
+      const info = await store.info(group);
+      if (!isMember(info, root, self())) continue;
+      for (const { record, hash } of await store.friendEvents(group, { blocked: view.blocked })) {
+        if (seenFriend.has(hash) || record.author === root || record.body.to !== root) continue;
+        try {
+          const done = record.body.type === 'friend-request'
+            ? record.body.toMachineKey !== self() || await takeRequest(group, info, record, signerOf(record))
+            : await takeInvite(group, info, record, signerOf(record));
+          if (done) seenFriend.add(hash);
+        } catch {}
+      }
+    }
+  }
+
+  // 待审申请此刻仍可同意：在籍、申请人仍在籍且没换机器、没拉黑、还不是直连好友、没过期、内层原件仍有效。
+  async function approvable(group, requestId) {
+    const one = (await requireStore().incomingRequests())[requestId];
+    if (!one || one.group !== group) throw fail('not_found', '没有这条好友申请');
+    if (one.status !== 'pending') throw fail('invalid_state', '这条好友申请已处理');
+    if (one.expires <= now()) throw fail('invalid_state', '这条好友申请已过期');
+    const info = await store.info(group);
+    if (!isMember(info, root, self())) throw fail('invalid_state', '本机不是这个群的成员');
+    const requester = info.members.find(member => member.author === one.requester);
+    if (!requester || requester.machine !== one.requesterMachineKey) throw fail('invalid_state', '申请人已不是这个群的成员');
+    if (blockedPeer(requester)) throw fail('invalid_state', '申请人已被拉黑');
+    if (directFriend(view, one.requester, requester.machine)) throw fail('invalid_state', '已经是直连好友');
+    validateFriendInviteRequestRecord(one.requestRecord, { now: now() });
+    return one;
+  }
+  // 摘要里一条申请对应的成员状态；已结案（settled、dismissed、superseded、failed）的不算。
+  function requestStatus(one, at) {
+    const open = { pending: one.outgoing ? 'outgoing' : 'incoming', connecting: 'connecting', invited: 'invited' }[one.status];
+    if (open) return one.expires <= at ? 'expired' : open;
+    return one.status === 'expired' || (one.outgoing && one.status === 'conflict') ? one.status : null;
   }
 
   // 拉黑即断：涉及被拉黑钥匙的出站同步与入站长读立即结束。
@@ -408,7 +630,9 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     if (nextView.selfRoot !== root) {
       // 先在临时变量里把群目录与各群状态全部载入，成功了才连同新的 Accord 快照一并换上；失败就抛出，view、root 都不变，
       // 不出现旧群列表配新身份的混合状态，下次 Accord 变化再重来。
-      const nextRoot = nextView.selfRoot, nextStore = nextRoot ? createGroupStore(stateDir, nextRoot) : null, nextKnown = [], nextInvites = new Map();
+      const nextRoot = nextView.selfRoot, nextStore = nextRoot ? createGroupStore(stateDir, nextRoot, { now }) : null, nextKnown = [], nextInvites = new Map();
+      const nextInbox = nextStore ? (await nextStore.inboxKey()).publicKey : null;
+      if (nextStore) await recoverFriendAdds(nextStore, nextRoot);
       if (nextStore) for (const group of await nextStore.groups()) {
         nextKnown.push(group);
         if (isMember(await nextStore.info(group), nextRoot, nextView.selfMachine)) await recoverInvites(nextStore, nextRoot, group, nextInvites);
@@ -419,6 +643,9 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       undelivered.clear();
       root = nextRoot;
       store = nextStore;
+      inbox = nextInbox;
+      seenFriend.clear();
+      retryAt.clear();
       for (const group of nextKnown) known.add(group);
       for (const [hash, one] of nextInvites) undelivered.set(hash, one);
     } else view = nextView;
@@ -560,8 +787,8 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
     await reconciling;
     closeAll();
     await Promise.allSettled([...background]);
-    for (const timer of [retryTimer, announceTimer]) if (timer !== null) clearTimer(timer);
-    retryTimer = announceTimer = null;
+    for (const timer of [retryTimer, announceTimer, expiryTimer]) if (timer !== null) clearTimer(timer);
+    retryTimer = announceTimer = expiryTimer = null;
   }
   try {
     ({ id: syncRecordId } = await coda.put({ kind: GROUP_SYNC, key: SYNC_KEY }, { spec: {} }));
@@ -588,6 +815,8 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       const nonce = randomBytes(16).toString('hex'), group = deriveGroupId(root, self(), nonce);
       await lock(group, () => signMembership(group, 'create', { nonce, title }));
       await store.setMeta(group, {});
+      // 首张邻居快照（带收件公钥）随即签出，没有邻居也发。
+      await reconcileSoon();
       return { group };
     },
 
@@ -712,6 +941,108 @@ export async function startGroupEngine(coda, { now = Date.now, setTimer = setTim
       }
       return invites;
     },
+    /**
+     * 向群友 `targetAuthor` 申请加直连好友：已是直连好友给 `{ status: 'already_friend' }`；对方先申请且本人公钥小（本人签发）给
+     * `{ status: 'incoming_pending', requestId, group, expires }`；同群同人已有在途申请给 `{ status: 'outgoing', requestId, expires }`；
+     * 否则签好 friend-invite-request、封给对方收件公钥、先把申请连同一次性私钥落进私密状态，再签发 friend-request 群事件推给邻居，
+     * 给 `{ status: 'requested', requestId, expires }`（发布前失败就关掉申请、销毁私钥）。
+     */
+    async requestFriend(group, targetAuthor) {
+      const result = await lock(group, async () => {
+        const info = await requireStore().info(group), current = await live(), at = now();
+        if (!current.certified) throw fail('invalid_state', '本机的 24 小时个人证书无效，暂时不能发好友申请');
+        if (!isMember(info, root, self())) throw fail('invalid_state', '本机不是这个群的成员');
+        if (targetAuthor === root) throw fail('invalid_input', '不能加自己为好友');
+        const target = info.members.find(member => member.author === targetAuthor);
+        if (!target) throw fail('invalid_state', '对方不是这个群的成员');
+        if (current.blocked.has(targetAuthor) || current.blocked.has(target.machine)) throw fail('invalid_input', '对方已被拉黑');
+        if (directFriend(current, targetAuthor, target.machine)) return { status: 'already_friend' };
+        const incoming = await findShared(await store.incomingRequests(), one => one.requester === targetAuthor && one.status === 'pending' && one.expires > at,
+          one => [one.requester, one.requesterMachineKey]);
+        if (incoming && root < targetAuthor) return { status: 'incoming_pending', requestId: incoming.requestId, group: incoming.group, expires: incoming.expires };
+        const existing = Object.values(await store.outgoingRequests()).find(one => one.group === group && one.targetAuthor === targetAuthor && openOut(one, at));
+        if (existing) return { status: 'outgoing', requestId: existing.requestId, expires: existing.expires };
+        const targetInbox = await store.inboxPublicKey(group, targetAuthor);
+        if (!targetInbox) throw fail('invalid_state', '等待对方同步收件公钥，稍后再试');
+        const term = await store.term(group, root), requestId = randomUUID(), pair = generateX25519KeyPair(), expires = at + REQUEST_LIFETIME_MS - REQUEST_MARGIN;
+        const inner = await signed(REQUEST_KIND, requestId, { v: 1, issuerAuthor: targetAuthor, issuerMachineKey: target.machine, recipientPublicKey: pair.publicKey, expires });
+        const sealedRequest = sealFriendRequest(inner, { group, termHash: term.hash, requester: root, target: targetAuthor, requestId, inboxPublicKey: targetInbox });
+        await store.saveOutgoingRequest({ requestId, group, targetAuthor, targetMachineKey: target.machine, recipientPublicKey: pair.publicKey,
+          recipientPrivateKey: pair.privateKey, linkId: linkIdOf(targetAuthor), expires, status: 'pending' });
+        let record;
+        try {
+          record = await signContent(group, 'friend-request', { to: targetAuthor, toMachineKey: target.machine, requestId, expires, sealedRequest });
+        } catch (e) { await store.closeOutgoingRequest(requestId, 'failed'); throw e; }
+        // 本人的申请发出去了，才把对方那条让出（本人公钥大，接入方是本人）；这一步写不进去也不动已发出的申请，下轮对齐补完。
+        if (incoming) await store.saveIncomingRequest({ requestId: incoming.requestId, status: 'superseded' }).catch(() => {});
+        return { status: 'requested', requestId, expires, record };
+      });
+      const { record, ...rest } = result;
+      if (record) { pushOut(group, [record]); emit(group); }
+      return rest;
+    },
+
+    /** 页面同意前取待审申请：复核仍可同意，给 `{ request, group, requestId, requester, expires }`（request 交给页面的 sealFriendInvite）。 */
+    async prepareFriendApproval(group, requestId) {
+      const one = await approvable(group, requestId);
+      return { request: one.requestRecord, group, requestId, requester: one.requester, expires: one.expires };
+    },
+
+    /**
+     * 同意申请：本机证书须此刻有效，申请仍可同意，`envelope` 须是发给申请人这次申请的合法 EnvelopeV1；签发 friend-invite 群事件推给邻居，
+     * 申请记为 invited（对方接入互认后由对齐转为 settled），给 `{ requestId, status: 'invited', hash }`。
+     */
+    async submitFriendInvite(group, requestId, envelope) {
+      if (!(await live()).certified) throw fail('invalid_state', '本机的 24 小时个人证书无效，暂时不能同意好友申请');
+      const record = await lock(group, async () => {
+        const one = await approvable(group, requestId), problem = friendInviteEnvelopeProblem(envelope);
+        if (problem) throw fail('invalid_input', problem);
+        const { header } = envelope;
+        if (header.requestId !== requestId || header.expectedAuthor !== one.requester || header.issuerAuthor !== root
+          || header.recipientPublicKey !== one.requestRecord.body.recipientPublicKey || header.expires <= now()) throw fail('invalid_input', '邀请封套与这条申请不符或已过期');
+        const invite = await signContent(group, 'friend-invite', { to: one.requester, requestId, expires: header.expires, envelope });
+        await store.saveIncomingRequest({ requestId, status: 'invited' });
+        return invite;
+      });
+      pushOut(group, [record]);
+      emit(group);
+      return { requestId, status: 'invited', hash: eventHash(record) };
+    },
+
+    /** 忽略一条收到的申请：记为 dismissed，重启后不再列出。 */
+    async dismissFriendRequest(group, requestId) {
+      const one = (await requireStore().incomingRequests())[requestId];
+      if (!one || one.group !== group) throw fail('not_found', '没有这条好友申请');
+      await store.saveIncomingRequest({ requestId, status: 'dismissed' });
+      emit(group);
+      return { requestId, status: 'dismissed' };
+    },
+
+    /**
+     * 群里加好友的只读摘要：`{ group, members: [{ author, machine, status, requestId?, expires? }], pending: [{ requestId, requester, expires, receivedAt }] }`，
+     * status 为 friend、incoming、outgoing、invited、connecting、expired、conflict、no_inbox_key、none 之一；不含任何私钥与邀请凭据。
+     */
+    async getFriendAddSummary(group) {
+      const info = await requireStore().info(group), at = now();
+      const requests = [
+        ...Object.values(await store.outgoingRequests()).map(one => ({ ...one, who: one.targetAuthor, outgoing: true })),
+        ...Object.values(await store.incomingRequests()).map(one => ({ ...one, who: one.requester, outgoing: false })),
+      ].filter(one => one.group === group).sort((x, y) => x.updatedAt - y.updatedAt);
+      const members = [];
+      for (const { author, machine } of info.members) {
+        if (author === root) continue;
+        if (directFriend(view, author, machine)) { members.push({ author, machine, status: 'friend' }); continue; }
+        // 已结案（settled、dismissed、superseded、failed）的不看；在途的优先于历史终态，各取最近的一条。
+        const shown = requests.filter(one => one.who === author).map(one => ({ one, status: requestStatus(one, at) })).filter(one => one.status);
+        const pick = shown.findLast(one => ACTIVE_STATUSES.has(one.status)) ?? shown.at(-1);
+        if (pick) members.push({ author, machine, status: pick.status, requestId: pick.one.requestId, expires: pick.one.expires });
+        else members.push({ author, machine, status: (await store.inboxPublicKey(group, author)) ? 'none' : 'no_inbox_key' });
+      }
+      const pending = requests.filter(one => !one.outgoing && one.status === 'pending' && one.expires > at)
+        .map(({ requestId, requester, expires, receivedAt }) => ({ requestId, requester, expires, receivedAt }));
+      return { group, members, pending };
+    },
+
     onChange(listener) { listeners.add(listener); return { dispose: () => listeners.delete(listener) }; },
     stop,
   };

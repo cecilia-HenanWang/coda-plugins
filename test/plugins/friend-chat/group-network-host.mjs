@@ -8,6 +8,10 @@
 // 每台后端的记录 ID 照宿主那样由（后端 ID、插件、种类、key）派生，各不相同；拨的记录 ID 不是对端那条就 404。
 // 测试可给一端设 `gate(sent)`：打进来的每条流先等它；它给出 Response 就替处理函数作答（模拟对端挂起或拒收）。
 // 一端的 `certified` 为 false 时，它在好友表里是裸机器钥匙好友（`certified: false`）。
+// 群内加好友另模拟 Level 39 的 `accept`（凭 `sealInvite` 发出的一次性口令接入签发人的通道，`linkId` 已被别的通道占用即 conflict）与
+// `handshake`（签发人离线即 peer_offline，互认成功即两端成为好友），`faults` 里排着的错误依次让下一次 accept / handshake / sign 失败（排 null 表示这次放行）。
+// 接入过的通道在本端好友表里叫 `link:<linkId>`，经它也拨得通；`bindings` 按好友名覆写本端好友表里那条的字段（如另一台 machine），
+// `extraFriends` 是额外的好友条目（如同一个人另一台机器的通道）。
 import assert from 'node:assert/strict';
 import { createHash, createPublicKey, generateKeyPairSync, randomUUID, sign as edSign, verify as edVerify } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -17,6 +21,7 @@ import { SESSION_PROTOCOL } from '@coda-console/protocol/protocol';
 import { createMockCoda, TEST_OWNER } from '../../helpers/mock-coda.mjs';
 import { EVENT_KIND } from '../../../plugins/friend-chat/lib/envelope.mjs';
 import { canonicalJson } from '../../../plugins/friend-chat/lib/group-events.mjs';
+import { sealFriendInviteEnvelope } from '../../../plugins/friend-chat/lib/group-seal.mjs';
 import { ENDPOINT_KIND, GROUP_SYNC, startGroupEngine } from '../../../plugins/friend-chat/lib/group-engine.mjs';
 import { startService } from '../../../plugins/friend-chat/lib/service.mjs';
 import { manualClock, SESSION, START } from './host.mjs';
@@ -55,20 +60,23 @@ export async function until(check, what = '条件成立') {
 
 /** 一张网：`node()` 起一端，`befriend()` 互加好友，`offline()`/`online()` 断网与恢复，`pipes()` 数两端之间还开着的流。 */
 export function groupNetwork(t, { clock = manualClock() } = {}) {
-  const nodes = new Map(), pipes = new Set(), log = [], cards = new Map();
+  const nodes = new Map(), pipes = new Set(), log = [], cards = new Map(), tokens = new Map();
   // events：好友单聊的 friend-chat/event 记录（账本），本端看得到作者是它或在 audience 里的。
   const net = { clock, nodes, log, cards, events: [] };
   const certActive = node => clock.now() >= node.cert.from && clock.now() <= node.cert.until;
   const blocks = (node, other) => node.blocked.has(other.root) || node.blocked.has(other.machine);
   const cutPipes = test => { for (const pipe of [...pipes]) if (test(pipe)) pipe.ctrl.abort(fail('interrupted', '连接断了', 'unknown')); };
 
+  // 本端到 other 的通道：接入过就是 `link:<linkId>`，否则 `link:<名字>`。
+  const channelOf = (node, other) => `link:${[...node.links].find(([, peer]) => peer === other)?.[0] ?? other.name}`;
   function entry(node) {
     return { kind: ACCORD, id: 'local', local: true, spec: { author: node.root },
       status: {
         certificate: { key: node.machine, root: node.root, active: certActive(node), from: node.cert.from, until: node.cert.until },
         friends: [...node.friends].map(name => nodes.get(name)).map(other => (blocks(node, other)
-          ? { node: `link:${other.name}`, mode: 'link', scope: SCOPE, author: other.root, bound: false, machine: null, certified: true }
-          : { node: `link:${other.name}`, mode: 'link', scope: SCOPE, author: other.root, bound: certActive(other), machine: other.machine, certified: other.certified })),
+          ? { node: channelOf(node, other), mode: 'link', scope: SCOPE, author: other.root, bound: false, machine: null, certified: true }
+          : { node: channelOf(node, other), mode: 'link', scope: SCOPE, author: other.root, bound: certActive(other), machine: other.machine, certified: other.certified,
+            ...node.bindings.get(other.name) })).concat(structuredClone(node.extraFriends)),
         networkRemovals: [],
         blocked: [...node.blocked].map(([author, since]) => ({ author, since })),
       } };
@@ -91,6 +99,8 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
 
   function sign(node, input) {
     node.signs.push(structuredClone(input));
+    const fault = node.faults.sign.shift();
+    if (fault) throw fault;
     if (!RESERVED.has(input.kind)) throw fail('forbidden', '不是本插件保留的种类');
     if (input.signer !== undefined) throw fail('invalid_input', '测试宿主不该收到 signer');
     if (input.expectAuthor !== node.root) throw fail('invalid_state', '预期作者不是本机个人身份');
@@ -118,6 +128,30 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     return { records: found, truncated: false };
   }
 
+  // C 端凭邀请接入签发人的通道：口令须是签发人发出的、发给预期作者的、没过期的；同一 linkId 已接到别处即 conflict。
+  function accept(node, input) {
+    node.accepts.push(structuredClone(input));
+    const fault = node.faults.accept.shift();
+    if (fault) throw fault;
+    const issuer = tokens.get(input.bindingToken);
+    if (!issuer || issuer.root !== input.expectedAuthor || input.inviteExpires <= clock.now() || input.scope !== SCOPE) throw fail('invalid_input', '邀请无效');
+    const linked = node.links.get(input.linkId);
+    if (linked && linked !== issuer) throw fail('conflict', `通道 ${input.linkId} 已接到别处`);
+    node.links.set(input.linkId, issuer);
+    return { node: `link:${input.linkId}` };
+  }
+  function handshake(node, input) {
+    node.handshakes.push(structuredClone(input));
+    const fault = node.faults.handshake.shift();
+    if (fault) throw fault;
+    const issuer = node.links.get(input.node.slice('link:'.length));
+    if (!issuer) throw fail('not_found', '没有这条通道');
+    if (!issuer.online || !issuer.engine) throw fail('peer_offline', '对方不在线');
+    if (issuer.root !== input.expectedAuthor) throw fail('forbidden', '互认出的不是预期作者');
+    net.befriend(node, issuer);
+    return { node: input.node, author: issuer.root, peerNode: input.peerNode };
+  }
+
   function setBlocked(node, author, on) {
     if (on && !node.blocked.has(author)) node.blocked.set(author, clock.now());
     if (!on) node.blocked.delete(author);
@@ -132,7 +166,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     assert.deepEqual([ref, name], [{ kind: ACCORD, id: 'local' }, 'friend']);
     const [channel, scope, kind, id, streams, stream] = suffix.slice(1).split('/').map(decodeURIComponent);
     assert.equal(streams, 'streams');
-    const to = nodes.get(channel.slice('link:'.length));
+    const to = from.links.get(channel.slice('link:'.length)) ?? nodes.get(channel.slice('link:'.length));
     if (!from.online) throw fail('service_unavailable', '本机还没连上网络');
     if (!to || !from.friends.has(to.name) || scope !== SCOPE || blocks(from, to)) throw fail('not_found', '没有这位好友');
     if (!to.online || !to.engine) throw fail('peer_offline', '好友不在线');
@@ -163,7 +197,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     const cert = { from: START, until: START + certHours * HOUR };
     cert.sig = signText(keys.root.privateKey, canonicalJson({ key: keys.machine.key, from: cert.from, until: cert.until }));
     const node = { name, keys, root: keys.root.key, machine: keys.machine.key, cert, friends: new Set(), blocked: new Map(), listeners: new Set(),
-      signs: [], publishes: [], holdCard, certified: true, online: true, handling: new Set(), engine: null, dir: await mkdtemp(join(tmpdir(), `friend-chat-group-${name}-`)) };
+      signs: [], publishes: [], accepts: [], handshakes: [], calls: [], links: new Map(), bindings: new Map(), extraFriends: [], faults: { accept: [], handshake: [], sign: [] }, holdCard, certified: true, online: true, handling: new Set(), engine: null, dir: await mkdtemp(join(tmpdir(), `friend-chat-group-${name}-`)) };
     // 这台后端：自己的后端 ID，记录 ID 由它派生。
     node.syncRecordId = derivedId(`backend:${randomUUID()}`, 'friend-chat', GROUP_SYNC, 'local');
     // `records`：宿主里别处已有的记录，可以按本端的钥匙现算（给函数）。
@@ -200,6 +234,9 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
         if (operation === 'sign') return sign(node, input);
         if (operation === 'publish') return publish(node, input);
         if (operation === 'block' || operation === 'unblock') return setBlocked(node, input.author, operation === 'block');
+        node.calls.push(operation);
+        if (operation === 'accept') return accept(node, input);
+        if (operation === 'handshake') return handshake(node, input);
         throw fail('not_found', `测试宿主没有 ${operation}`);
       },
       openStream: (...args) => openStream(node, ...args),
@@ -237,6 +274,14 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     node.accord = () => entry(node);
     node.open = options => openStream(node, { kind: ACCORD, id: 'local' }, 'friend', options);
     node.friend = other => ({ author: other.root, machine: other.machine, channel: `link:${other.name}`, scope: SCOPE });
+    /** 模拟本端页面的 `window.coda.sealFriendInvite`：为 prepareFriendApproval 给的申请发一张一次性邀请并封给申请人，给 `{ envelope, plaintext }`。 */
+    node.sealInvite = ({ request }) => {
+      const plaintext = { control: 'https://control.test', authKey: `tskey-auth-${randomUUID()}`, scope: SCOPE, peerNode: `peer-${name}`, bindingToken: `bt-${randomUUID()}` };
+      tokens.set(plaintext.bindingToken, node);
+      const envelope = sealFriendInviteEnvelope(plaintext, { requestId: request.id, expectedAuthor: request.author, issuerAuthor: node.root, issuerMachine: `node-${name}`,
+        scope: SCOPE, expires: request.body.expires, recipientPublicKey: request.body.recipientPublicKey });
+      return { envelope, plaintext };
+    };
     node.texts = async group => (await node.engine.readMessages(group, { limit: 100 })).messages.map(message => message.text);
     nodes.set(name, node);
     t.after(async () => { await node.stop(); node.host.close(); await rm(node.dir, { recursive: true, force: true }); });
