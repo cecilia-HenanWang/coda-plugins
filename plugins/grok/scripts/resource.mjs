@@ -16,8 +16,9 @@ async function read() {
   try { statSync(join(grokHome(), 'auth.json')); }
   catch (error) { return error.code === 'ENOENT' ? { resources: [] } : problem(`读不了 Grok 的登录：${error.code}`); }
   if (ready.action !== 'none') return problem(`${ready.reason}，用「···」里的「重新登录」安装`);
-  // A subscription check that says no one is signed in is the answer: the rest is not asked.
-  return resources(await grokAsk(['_x.ai/auth/check_subscription', '_x.ai/auth/info', '_x.ai/billing'], { binary, stop: ([subscription]) => subscription?.authenticated === false }));
+  // A subscription check that says no one is signed in is the answer: the rest is not asked. The unified CLI answers the usage
+  // under `_x.ai/account/usage`; the older one has `_x.ai/billing` only.
+  return resources(await grokAsk(['_x.ai/auth/check_subscription', '_x.ai/auth/info', ['_x.ai/account/usage', '_x.ai/billing']], { binary, stop: ([subscription]) => subscription?.authenticated === false }));
 }
 try {
   console.log(JSON.stringify([{ key: 'account', spec: { type: 'account', title: 'Grok', ...await read(),
