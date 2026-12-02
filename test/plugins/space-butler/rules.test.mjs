@@ -9,7 +9,7 @@ import { alphaOf } from '../../../scripts/space-butler-strips.mjs';
 import { SIZE, PAD, REVEAL, TUCK_AT, SAFE, BUBBLE_W, CARET, CHAR_H, MAX_SURFACES, SETTINGS_HINT, CHARACTERS, STATES, FRAMES, PERIOD, PLACEHOLDER, MIN_REVEAL_FILL, STRIPS,
   RETRY_FIRST, RETRY_MAX, paint, firstPaint, configArrived, spriteFrame, spriteState, spriteLoader, placeholder, isPlaceholder, retryAfter, stripOf, createButler, settle, fit, carry, tuck, untuck,
   windowFor, panelWidth, prepareFlow, surfaces, hitSurfaces, tapAction, inputFocus, draftTarget, isSubmit, canRestore, isRestore, preparedOutcome, badgeOf, menuModel, geometryQueue,
-  pickVisible, rereadsScreens, landing, hitOf, present, startup, FALLBACK_VISIBLE } from '../../../plugins/space-butler/view/rules.js';
+  pickVisible, rereadsScreens, landing, hitOf, present, startup, FALLBACK_VISIBLE, dragTarget, firstScreen, anchorOf, pointerOf, isRect } from '../../../plugins/space-butler/view/rules.js';
 
 const visible = { x: 0, y: 25, width: 1440, height: 800 };
 const at = (x, foot, tucked = null) => ({ x, foot, tucked });
@@ -242,6 +242,67 @@ test('选屏按二维：中心点落在哪块屏就选哪块，不在屏上选�
   const pet = at(1300, 600), onSecond = pickVisible(side, pet);
   fit(pet, onSecond);
   assert.ok(pet.x >= onSecond.x + SIZE / 2 && pet.x <= onSecond.x + onSecond.width - SIZE / 2, '放回可见区');
+});
+
+// 多屏配置：并排、上下叠放、顶边错位；`main` 与「键盘焦点所在的屏」是不同的两块。
+const frameOf = (x, y, width, height, main = false) => ({ main, frame: { x, y, width, height }, visible: { x, y: y + 25, width, height: height - 25 } });
+const LAYOUTS = {
+  并排: [frameOf(0, 0, 1440, 900, true), frameOf(1440, 0, 1920, 1080)],
+  上下叠放: [frameOf(0, 0, 1440, 900, true), frameOf(0, -1080, 1920, 1080)],
+  顶边错位: [frameOf(0, 0, 1440, 900, true), frameOf(1440, -300, 1920, 1080), frameOf(-1280, 120, 1280, 720)],
+  主屏在右: [frameOf(-1920, 0, 1920, 1080), frameOf(0, 0, 1440, 900, true)],
+};
+
+test('拖动跨屏：指针减抓取偏移的候选落在哪块屏就用哪块屏摆；落在屏缝里取最近的；松手也按那块屏半藏', () => {
+  const grab = { dx: 10, dy: -60 };                                          // 抓在角色身上：脚底在指针下方 60 点
+  for (const [name, screens] of Object.entries(LAYOUTS)) {
+    for (const target of screens) {
+      const v = target.visible, mid = { x: v.x + v.width / 2, y: v.y + v.height / 2 };
+      for (const start of screens) {
+        const pet = createButler(start.visible), pointer = { x: mid.x + grab.dx, y: mid.y + grab.dy };
+        assert.equal(dragTarget(pointer, grab, screens), v, `${name}：指针到了 ${JSON.stringify(v)}`);
+        carry(pet, grab, pointer, dragTarget(pointer, grab, screens));
+        assert.deepEqual([pet.x, pet.foot], [mid.x, mid.y], `${name}：从 ${JSON.stringify(start.visible)} 拖到 ${JSON.stringify(v)} 不被夹回原来的屏`);
+        assert.equal(settle(pet, dragTarget(pointer, grab, screens)).tucked, null);
+      }
+    }
+  }
+  const side = LAYOUTS.并排, gap = { x: 1440 + 5000, y: 300 }, edge = { x: side[1].visible.x + SIZE / 2 + 5, y: 600 };
+  assert.equal(dragTarget(gap, { dx: 0, dy: 0 }, side), side[1].visible, '候选在所有屏外：最近的那块');
+  const pet = at(0, 0);
+  carry(pet, { dx: 0, dy: 0 }, edge, dragTarget(edge, { dx: 0, dy: 0 }, side));
+  assert.equal(settle(pet, dragTarget(edge, { dx: 0, dy: 0 }, side)).tucked, 'left', '贴边半藏以候选所在屏的左边为准（不是主屏的）');
+  assert.ok(pet.x >= side[1].visible.x + SIZE / 2);
+  const stacked = LAYOUTS.上下叠放, up = { x: 700, y: -500 };
+  assert.deepEqual([carry(at(0, 0), { dx: 0, dy: 0 }, up, dragTarget(up, { dx: 0, dy: 0 }, stacked)).x, dragTarget(up, { dx: 0, dy: 0 }, stacked)], [700, stacked[1].visible], '上方那块屏');
+});
+
+test('首次放置留在宿主窗口所在的屏：窗口在非主屏就站在那块屏里、靠近窗口；读不到窗口退回主屏', () => {
+  const window = { x: 1500, y: 700, width: SIZE + 2 * PAD, height: CHAR_H };
+  for (const [name, screens] of Object.entries(LAYOUTS)) {
+    for (const s of screens) {
+      const v = s.visible, rect = { x: v.x + 200, y: v.y + 300, width: window.width, height: window.height }, boot = startup();
+      assert.equal(firstScreen(rect, screens), v, `${name}：窗口所在的屏`);
+      assert.equal(boot.read(structuredClone(screens), rect), 'start');
+      assert.equal(boot.desk.x, v.x, `${name}：创建后仍在窗口所在的屏`);
+      assert.equal(boot.desk.y, v.y);
+      assert.deepEqual([boot.butler.x, boot.butler.foot, boot.butler.tucked], [rect.x + rect.width / 2, rect.y + rect.height - PAD, null], '靠近窗口当前的位置');
+    }
+    const fallback = startup();
+    fallback.read(structuredClone(screens), null);
+    assert.equal(fallback.desk.x, screens.find(s => s.main).visible.x, `${name}：读不到窗口：主屏`);
+    assert.deepEqual([fallback.butler.x, fallback.butler.foot], [createButler(screens.find(s => s.main).visible).x, createButler(screens.find(s => s.main).visible).foot]);
+  }
+  const lone = LAYOUTS.并排, corner = startup();
+  corner.read(structuredClone(lone), { x: lone[1].visible.x + lone[1].visible.width - 10, y: lone[1].visible.y, width: REVEAL, height: SIZE });
+  assert.ok(corner.butler.x <= lone[1].visible.x + lone[1].visible.width - SIZE / 2 && corner.butler.foot >= lone[1].visible.y + SIZE, '窗口贴在屏边或屏顶：夹进可见区');
+  assert.deepEqual(anchorOf({ x: 100, y: 200, width: 144, height: 136 }), { x: 172, foot: 328 });
+});
+
+test('指针只用宿主坐标系：实际窗口原点加页面内坐标；窗口矩形要完整才可用', () => {
+  assert.deepEqual(pointerOf({ x: 1440, y: -300 }, { x: 70, y: 90, screenX: 99999, screenY: -99999 }), { x: 1510, y: -210 });
+  assert.equal(isRect({ x: 0, y: 0, width: 10, height: 10 }), true);
+  for (const bad of [null, undefined, {}, { x: 0, y: 0, width: 10 }, { x: NaN, y: 0, width: 1, height: 1 }]) assert.equal(isRect(bad), false);
 });
 
 test('哪些时刻立刻重读屏幕：获得焦点、pageshow、回到可见；进入后台不读', () => {
@@ -751,7 +812,9 @@ test('半藏时窗口只露出 32 点：sprite 按 STRIPS 偏移，贴左贴右�
 // 规则：R1 页面里小人和头顶那块在视口内、半藏露出的那一条里角色像素达标；R2 每一步显示的都是有效图，加载就绪后在有限步内从占位切回角色；
 // R3 每一步宿主手上实际生效的命中区域都严格等于页面已应用（写进 DOM）的那份呈现算出来的（hitOf(page.at)）；静止后窗口在屏上、命中区域对得上；
 // R4 重读屏幕不把角色挪出它本来所在的屏；R7 拿到屏幕列表之前不提交窗口（不按后备屏幕摆），每次提交的窗口都在页面读到的某块屏的可见区内；
-// R8 启动之前来的手势被忽略、不抛错（screens() 迟迟不回、失败、返回 [] 时手势照样随机送达）。
+// R8 启动之前来的手势被忽略、不抛错（screens() 迟迟不回、失败、返回 [] 时手势照样随机送达）；
+// R9 拖动中与松手后，角色落在「指针减抓取偏移」的候选所在的那块屏上（候选在屏缝里就是最近的屏），贴边半藏按那块屏的左右边判，不被锁在原来的屏；
+// R10 首次放置的屏就是宿主窗口此刻所在的屏（窗口在非主屏也一样），读不到窗口矩形（place({}) 失败）才是主屏。
 const STEPS = 80, SETTLE = 200, SEEDS = process.env.BUTLER_SEED ? [Number(process.env.BUTLER_SEED)] : [2349, ...Array.from({ length: 99 }, (_, i) => 101 + i * 37)];
 const ALL_HOSTS = [{ name: 'clamp', clamp: true, sync: false }, { name: 'exact', clamp: false, sync: false }, { name: 'clamp+sync', clamp: true, sync: true }, { name: 'exact+sync', clamp: false, sync: true },
   { name: 'exact+sync+view', clamp: false, sync: true, view: true }, { name: 'ios', clamp: false, sync: true, phone: true }];
@@ -789,6 +852,16 @@ const crossing = (a, b) => {
   return right > x && bottom > y ? { x, y, width: right - x, height: bottom - y } : null;
 };
 const sameRect = (a, b) => a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+const within = (v, x, y) => x >= v.x && x < v.x + v.width && y >= v.y && y < v.y + v.height;
+// 独立于 pickVisible 的预期：候选脚底 `anchor` 的框中心落在哪块屏的可见区就是哪块；中心不在任何屏上、框也不碰任何屏时取离中心最近的；框压着屏缝的不判（undefined）。
+function expectedScreen(anchor, screens) {
+  const cx = anchor.x, cy = anchor.foot - SIZE / 2, box = { x: anchor.x - SIZE / 2, y: anchor.foot - SIZE, width: SIZE, height: SIZE }, all = screens.map(s => s.visible);
+  const hit = all.find(v => within(v, cx, cy));
+  if (hit) return hit;
+  if (all.some(v => crossing(box, v))) return undefined;
+  const far = v => Math.hypot(Math.max(v.x - cx, 0, cx - v.x - v.width), Math.max(v.y - cy, 0, cy - v.y - v.height));
+  return all.reduce((a, b) => far(b) < far(a) ? b : a);
+}
 
 function randomScreens(rand, phone = false) {
   if (phone) {                                                                   // iPhone：一块屏，可见区去掉刘海与底部横条
@@ -827,7 +900,7 @@ function createWorld(seed, host) {
 
   // 页面一侧：butler.js 的状态与生产函数的接线（没有 DOM）。
   const bootPage = () => {
-    const page = { boot: startup({ phone: host.phone }), panel: 0, at: null, g: null, dirty: true, live: true, placed: null, started: false,
+    const page = { boot: startup({ phone: host.phone }), home: rand() < 0.2 ? null : { ...world.host }, grab: { dx: 0, dy: 0 }, last: null, panel: 0, at: null, g: null, dirty: true, live: true, placed: null, started: false,
       character: null, known: new Set(), requested: [], firstConfig: null, first: null, flags: { waiting: false, working: false }, tick: 0, waveUntil: 0, loaded: new Set(), displayed: null, displayOk: false };
     page.paintFirst = () => { page.first = firstPaint({ sprites: page.sprites, character: page.character, view: { ...world.view } }); };   // butler.js 的 paintFirst
     // 队列的回调里抛错会被当成 place / layout 失败吞掉：违规先记下，check() 再报。
@@ -860,9 +933,23 @@ function createWorld(seed, host) {
     page.hands = page.boot.gestures({
       tap: () => { untuck(page.boot.butler, desk()); page.waveUntil = page.tick + 90; page.dirty = true; },
       long: () => { tuck(page.boot.butler, desk()); page.dirty = true; },             // 菜单：收起到边缘
-      drag: {
-        move: point => { const b = page.boot.butler; if (b.tucked) { b.x = point.x; b.tucked = null; } carry(b, { dx: 0, dy: 0 }, point, desk()); page.dirty = true; },
-        end: () => { settle(page.boot.butler, desk()); page.dirty = true; },
+      drag: {                                                                          // butler.js 的 move / end：按「指针减抓取偏移」选屏，再按这块屏 carry、settle
+        move: point => {
+          const b = page.boot.butler;
+          if (b.tucked) { b.x = point.x; b.tucked = null; }
+          page.last = point; carry(b, page.grab, point, dragTarget(point, page.grab, page.boot.screens)); page.dirty = true;
+          const want = expectedScreen({ x: point.x - page.grab.dx, foot: point.y - page.grab.dy }, page.boot.screens), c = center(b);
+          if (want) assert.ok(within(want, c.x, c.y), `R9 拖动中指针在 ${JSON.stringify(point)}（抓取偏移 ${JSON.stringify(page.grab)}），角色应在屏 ${JSON.stringify(want)} 上，实际在 ${JSON.stringify(c)}：被锁在原来的屏`);
+        },
+        end: () => {
+          const b = page.boot.butler;
+          settle(b, dragTarget(page.last, page.grab, page.boot.screens)); page.dirty = true;
+          const want = expectedScreen({ x: page.last.x - page.grab.dx, foot: page.last.y - page.grab.dy }, page.boot.screens), c = center(b);
+          if (!want) return;
+          assert.ok(within(want, c.x, c.y), `R9 松手后指针在 ${JSON.stringify(page.last)}，角色应在屏 ${JSON.stringify(want)} 上，实际在 ${JSON.stringify(c)}`);
+          const left = b.x - SIZE / 2 - want.x, right = want.x + want.width - b.x - SIZE / 2;
+          assert.equal(b.tucked, left < TUCK_AT ? 'left' : right < TUCK_AT ? 'right' : null, `R9 松手后的半藏要按角色所在屏 ${JSON.stringify(want)} 的左右边判`);
+        },
       },
     });
     if (world.page) world.page.live = false;
@@ -876,8 +963,12 @@ function createWorld(seed, host) {
   const center = b => ({ x: b.x, y: b.foot - SIZE / 2 });
   const readScreens = (list = world.screens) => {                              // butler.js 的 readScreens：list 为 null 是 screens() 失败
     const page = world.page, before = page.boot.butler && center(page.boot.butler), was = before && world.screens.map(s => s.visible).find(v => before.x >= v.x && before.x < v.x + v.width && before.y >= v.y && before.y < v.y + v.height);
-    const outcome = page.boot.read(list && structuredClone(list));
-    if (outcome === 'start') page.started = true;                              // butler.js 在这时开帧循环
+    const outcome = page.boot.read(list && structuredClone(list), page.home);   // butler.js 的 readScreens：home 是页面启动时 place({}) 读到的窗口（失败为 null）
+    if (outcome === 'start') {
+      page.started = true;                                                     // butler.js 在这时开帧循环
+      const want = page.home ? expectedScreen({ x: page.home.x + page.home.width / 2, foot: page.home.y + page.home.height - PAD }, list) : list.find(s => s.main).visible, c = center(page.boot.butler);
+      if (want) assert.ok(within(want, c.x, c.y), `R10 首次放置：窗口 ${JSON.stringify(page.home)} 在屏 ${JSON.stringify(want)} 上，角色却创建在 ${JSON.stringify(c)}（${page.home ? '没有留在窗口所在的屏' : '读不到窗口应是主屏'}）`);
+    }
     if (outcome === 'keep') return;
     world.staleSince = false;
     page.dirty = true;
@@ -966,6 +1057,7 @@ function createWorld(seed, host) {
       add(2, gesture('拖动'), () => {
         const all = world.screens.map(s => s.frame), left = Math.min(...all.map(f => f.x)) - 100, right = Math.max(...all.map(f => f.x + f.width)) + 100;
         const top = Math.min(...all.map(f => f.y)) - 100, bottom = Math.max(...all.map(f => f.y + f.height)) + 100;
+        page.grab = { dx: page.boot.butler?.tucked ? 0 : Math.round((rand() - 0.5) * 80), dy: -Math.round(rand() * 100) };    // 抓在角色身上：指针在脚底上方、水平在身体上
         page.hands.drag.move({ x: Math.round(left + rand() * (right - left)), y: Math.round(top + rand() * (bottom - top)) });
         if (rand() < 0.7) page.hands.drag.end();
       }, true);
@@ -1070,7 +1162,9 @@ function createWorld(seed, host) {
 
   return { world, rand, events, check, quiet, realFrame, wanted, boot: () => {
     const v = world.screens[0].visible;                                        // iPhone 的宿主保留着上次半藏在右边的窄窗口
-    world.host = host.phone ? { x: v.x + v.width - REVEAL, y: v.y + Math.round((v.height - SIZE) / 2), width: REVEAL, height: SIZE } : { x: 0, y: 0, width: SIZE + 2 * PAD, height: CHAR_H };
+    const w = world.screens[Math.floor(rand() * world.screens.length)].visible;     // 宿主把浮窗放在键盘焦点所在的屏（不一定是主屏）
+    world.host = host.phone ? { x: v.x + v.width - REVEAL, y: v.y + Math.round((v.height - SIZE) / 2), width: REVEAL, height: SIZE }
+      : { x: w.x + Math.round(rand() * (w.width - SIZE - 2 * PAD)), y: w.y + Math.round(rand() * (w.height - CHAR_H)), width: SIZE + 2 * PAD, height: CHAR_H };
     world.view = { width: world.host.width, height: world.host.height };
     reload();
   } };

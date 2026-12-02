@@ -89,11 +89,14 @@ const PLACEHOLDER_STRIP = { left: PLACEHOLDER.x + PLACEHOLDER.width - REVEAL, ri
 /** 此刻显示的那张图（帧图路径或占位）对应的半藏露出位置：按图里的角色，不按想要的角色（新帧没就绪时显示的可能是上一个角色的帧）。 */
 export const stripOf = src => STRIPS[/^sprites\/(\w+)\//.exec(src)?.[1]] ?? PLACEHOLDER_STRIP;
 
-/** 角色的位置：`x` 是脚底中心，`foot` 是脚底的 y，`tucked` 是半藏的那一边（null 为站着）。iPhone 一开始半藏在右边。 */
-export function createButler(visible, { phone = false } = {}) {
+/**
+ * 角色的位置：`x` 是脚底中心，`foot` 是脚底的 y，`tucked` 是半藏的那一边（null 为站着）。iPhone 一开始半藏在右边。
+ * `near`（窗口此刻的锚点，见 anchorOf）有就站在 `visible` 里离它最近的地方，没有就站在右下。
+ */
+export function createButler(visible, { phone = false, near = null } = {}) {
   const at = bounds(visible);
-  return phone ? { x: at.right, foot: Math.round(visible.y + visible.height * 0.7), tucked: 'right' }
-    : { x: at.right - 24, foot: at.bottom, tucked: null };
+  if (phone) return { x: at.right, foot: Math.round(visible.y + visible.height * 0.7), tucked: 'right' };
+  return near ? { x: clamp(near.x, at.left, at.right), foot: clamp(near.foot, at.top, at.bottom), tucked: null } : { x: at.right - 24, foot: at.bottom, tucked: null };
 }
 
 /** 可见区变了（横竖屏、换屏）：脚底的位置夹回新的范围，半藏与否不变。 */
@@ -155,6 +158,21 @@ export function pickVisible(screens, butler) {
   const best = (list, score) => list.reduce((a, b) => (score(b) > score(a) ? b : a));
   return all.find(v => inside(v, cx, cy)) ?? (all.some(v => overlap(v, box) > 0) ? best(all, v => overlap(v, box)) : best(all, v => -distance(v, cx, cy)));
 }
+
+/** 宿主窗口的矩形对应的角色锚点：水平中心，脚底在窗底往上 PAD（窗底恒为脚底加 PAD）。 */
+export const anchorOf = rect => ({ x: rect.x + rect.width / 2, foot: rect.y + rect.height - PAD });
+
+/** 首次放置的屏：宿主窗口（`rect`）此刻在哪块屏就选哪块（同 pickVisible 的二维规矩）；读不到窗口（null）就是主屏。 */
+export const firstScreen = (rect, screens) => pickVisible(screens, rect && anchorOf(rect));
+
+/** 拖动中与松手时角色所在的屏：先用指针减去抓取偏移 `grab`（`{ dx, dy }`）算出候选的脚底位置，再按它选屏，指针移到另一块屏上角色就跟着去。 */
+export const dragTarget = (pointer, grab, screens) => pickVisible(screens, { x: pointer.x - grab.dx, foot: pointer.y - grab.dy });
+
+/** 页面里的点 `p` 在屏幕上的位置：只用宿主确认过的实际窗口原点（`origin`）加页面内坐标，不读 WebKit 的屏幕坐标（它与宿主的 Y 基准不同）。 */
+export const pointerOf = (origin, p) => ({ x: origin.x + p.x, y: origin.y + p.y });
+
+/** 宿主回传的窗口矩形是否完整可用。 */
+export const isRect = rect => Boolean(rect) && ['x', 'y', 'width', 'height'].every(k => Number.isFinite(rect[k]));
 
 /** 哪些时刻要立刻重读屏幕列表（轮询之外）：窗口重新获得焦点、页面从后台或睡眠里恢复（pageshow、visibilitychange 回到可见）。 */
 export const rereadsScreens = (event, visibilityState = 'visible') => event === 'focus' || event === 'pageshow' || (event === 'visibilitychange' && visibilityState === 'visible');
@@ -372,7 +390,7 @@ export function geometryQueue({ place, layout, view }) {
         if (key !== placed && !restoring) {
           maybe = g.rect;
           const got = await place(maybe);
-          if (!got || !['x', 'y', 'width', 'height'].every(k => Number.isFinite(got[k]))) throw new Error('place 没有回传实际窗口');
+          if (!isRect(got)) throw new Error('place 没有回传实际窗口');
           actual = got; maybe = null; placed = key; confirmed = g;
         }
       } catch { maybe = null; failed = JSON.stringify(latest.rect) === key; if (failed) wanted = false; }
@@ -433,8 +451,8 @@ export function firstPaint({ sprites, character, view }) {
 
 /**
  * 页面启动与屏幕列表：角色、帧循环（也就是几何提交）与手势都等第一次拿到非空屏幕列表才有；在那之前宿主的窗口原样不动，不按 FALLBACK_VISIBLE 提交任何几何，页面里只有首帧那一张。
- * `read(list)` 是一次 screens() 回包：`list` 为屏幕列表（可能为空），失败为 null。空列表或失败沿用上一份有效的，返回 'keep'；
- * 第一次拿到非空列表就按主屏创建角色（iPhone 一开始半藏在右边），返回 'start'（页面这时开帧循环）；之后的把角色夹回当前屏的可见区，返回 'fit'。
+ * `read(list, home)` 是一次 screens() 回包：`list` 为屏幕列表（可能为空），失败为 null；`home` 是宿主窗口此刻的矩形（读不到为 null）。空列表或失败沿用上一份有效的，返回 'keep'；
+ * 第一次拿到非空列表就创建角色，返回 'start'（页面这时开帧循环）：Mac 上站在窗口所在的屏、靠近窗口的位置（没有 `home` 就是主屏右下），iPhone 一开始半藏在右边；之后的把角色夹回当前屏的可见区，返回 'fit'。
  * screens() 迟迟不回就一直停在启动期间，不设超时，等轮询或唤醒重读。
  * `booting` 为还在启动期间（首帧那一张随配置、预载重画）；`screens`、`butler`、`desk` 是此刻沿用的屏幕列表、角色（启动前为 null）与角色所在屏的可见区。
  * `gestures(handlers)` 包好交给 listenGestures 的手势处理（可嵌套，如 drag 的 start/move/end）：启动之前来的手势没有角色可动，一律忽略。
@@ -447,11 +465,11 @@ export function startup({ phone = false } = {}) {
     get screens() { return screens; },
     get butler() { return butler; },
     get desk() { return pickVisible(screens, butler); },
-    read(list) {
+    read(list, home = null) {
       if (!list?.length) return 'keep';
       screens = list;
       if (butler) { fit(butler, pickVisible(screens, butler)); return 'fit'; }
-      butler = createButler(pickVisible(screens, null), { phone });
+      butler = createButler(firstScreen(home, screens), { phone, near: home && anchorOf(home) });
       return 'start';
     },
     gestures: gate,

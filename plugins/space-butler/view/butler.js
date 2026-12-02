@@ -6,7 +6,7 @@ import { listenGestures } from 'coda-view://lib/v1/gestures.js';
 import { Bridge } from 'coda-view://lib/v1/bridge.js';
 import { listNodes } from './list.js';
 import { SIZE, spriteState, spriteLoader, firstPaint, configArrived, startup, settle, carry, tuck, untuck, panelWidth, prepareFlow, rereadsScreens,
-  tapAction, draftTarget, isSubmit, canRestore, isRestore, inputFocus, badgeOf, geometryQueue, paint } from './rules.js';
+  tapAction, draftTarget, isSubmit, canRestore, isRestore, inputFocus, badgeOf, geometryQueue, paint, dragTarget, pointerOf, isRect } from './rules.js';
 
 const coda = window.coda, phone = coda.platform === 'ios';
 const $ = id => document.getElementById(id);
@@ -36,11 +36,15 @@ function paintFirst() {
   const at = firstPaint({ sprites, character: world.character, view: { width: innerWidth, height: innerHeight } });
   $('butler').style.left = `${at.x}px`; $('butler').style.top = `${at.y}px`;
 }
-// 空列表或失败沿用上一份；第一次拿到非空列表才有角色，这时注册手势、开帧循环；之后可见区变了（横竖屏、换屏、唤醒）就把角色夹回当前屏。
+// 宿主窗口此刻的矩形：`place({})` 不改任何字段，只回传现在的窗口。第一次放置的屏与拖动时的指针原点都靠它；读不到就是 null。
+const home = coda.place({}).then(rect => (isRect(rect) ? rect : null), () => null);
+let homeRect = null;
+// 空列表或失败沿用上一份；第一次拿到非空列表才有角色（站在窗口所在的屏），这时注册手势、开帧循环；之后可见区变了（横竖屏、换屏、唤醒）就把角色夹回当前屏。
 async function readScreens() {
+  homeRect ??= await home;
   let list = null;
   try { list = await coda.screens(); } catch { /* 失败：交给 boot 沿用上一份 */ }
-  if (boot.read(list) === 'start') start();
+  if (boot.read(list, homeRect) === 'start') start();
 }
 
 // MARK: 头顶那块
@@ -114,15 +118,12 @@ function draw() {
 
 // MARK: 用户的手
 
-// 指针在屏幕上的位置：WebKit 自己的屏幕坐标，或者窗口的位置加页面里的点。
-const screenPoint = p => {
-  const at = queue.actual ?? { x: 0, y: 0 }, own = { x: at.x + p.x, y: at.y + p.y };
-  return Math.abs(p.screenX - own.x) + Math.abs(p.screenY - own.y) < 80 ? { x: p.screenX, y: p.screenY } : own;
-};
+// 指针在屏幕上的位置：宿主确认过的实际窗口原点加页面里的点（不读 WebKit 的屏幕坐标，它与宿主的 Y 基准不同）。
+const screenPoint = p => pointerOf(queue.actual ?? homeRect ?? { x: 0, y: 0 }, p);
 const wave = () => { waveUntil = tick + WAVE; };
 const warn = error => console.warn(error?.message ?? error);
 
-let fromPanel = false, hold = null;
+let fromPanel = false, hold = null, pointer = null;
 document.addEventListener('pointerdown', event => { fromPanel = Boolean(event.target.closest?.('#panel')); }, true);
 
 async function submit() {
@@ -220,10 +221,11 @@ function start() {
         if (fromPanel) return;
         const butler = boot.butler, s = screenPoint(p);
         close();
+        pointer = s;
         if (butler.tucked) { butler.x = s.x; butler.tucked = null; hold = { dx: 0, dy: s.y - butler.foot }; } else hold = { dx: s.x - butler.x, dy: s.y - butler.foot };
       },
-      move(p) { if (hold) carry(boot.butler, hold, screenPoint(p), desk()); },
-      end() { if (hold) { hold = null; settle(boot.butler, desk()); } },
+      move(p) { if (hold) { pointer = screenPoint(p); carry(boot.butler, hold, pointer, dragTarget(pointer, hold, boot.screens)); } },
+      end() { if (hold) { settle(boot.butler, dragTarget(pointer, hold, boot.screens)); hold = null; } },
     },
   }), { longMs: 450 });
   frameLoop(() => { tick += 1; draw(); });
