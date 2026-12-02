@@ -350,6 +350,6 @@
     "THIRD-PARTY.md"
   ],
   "dependencies": {
-    "@coda-console/protocol": "github:coda-console/coda-protocol#fc8e3378fa305c9ce9a4d48e61f96e57c1863f01"
+    "@coda-console/protocol": "6.40.0"
   }
 }
