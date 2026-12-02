@@ -3,6 +3,7 @@
 // 按条目的 owner 对到视图里的成员（lib/view-members.mjs）；身份按公钥归组、好友按电脑分节；离线的电脑照样显示它最后写下的，并标出离线（看 coda/machine@1 的 offline）；
 // 没有这条记录的成员不出节。写：添加好友、互认、移除等（coda/accord@1 的 accept、handshake、remove）都带 { machine } 发往它所在的那一台，那台离线时失败并写出原因。
 // 「共享」（授给好友的、好友授给本机的远程执行、最近的操作）经 postMessage(…, { machine }) 问各台的模块。
+// 「借给 TA 的 Agent」（出借端的 Agent 授权行：授出、撤销、状态）同样问详情所在那台的模块；状态都由模块的 agents.list 给，详情开着时每隔几秒重读一次。
 // 网络节点（friendNodes / removeFriendNode，试用）：分节标题行的入口打开抽屉，列出入了网却没完成互认的残留节点，删除由客户端弹确认框；
 // 移除好友后留在网络里的节点（status.networkRemovals）显示在分节里，用户点「重试」才读、才删，页面不会自己调用。
 // 昵称、头像都由 Accord 公钥推出（WebView 标准库 coda-view://lib/v1/accord.js、avatar.mjs），没有可编辑的名片；
@@ -25,6 +26,8 @@ const MACHINE_KIND = 'remote-exec/machine@1';
 const RECOVER_MS = 3000;
 const OFFLINE_HINT = '这台电脑离线，显示的是它最后一次写下的身份与好友；添加、互认、移除等操作要等它回来才能做。';
 const OFFLINE_POLL_MS = 30_000;
+// 详情开着时重读 Agent 授权行的间隔：「使用中」跟着桥上的连接出现、消失。
+const LEND_POLL_MS = 5000;
 // 结果不明的撤销：连续读到这么多遍有效列表、授权仍可用，就不再自动重发。
 const REVOKE_RETRIES = 3;
 // 结果不明的授予：连续读到这么多遍有效列表、里面都没有这条授权，就回滚这一行，允许重试（持有方对同一目标的授予幂等）。
@@ -92,6 +95,7 @@ async function start() {
   firstRead = true;
   draw();
   setInterval(async () => { if (await readOffline()) draw(); }, OFFLINE_POLL_MS);
+  setInterval(() => { const m = state.detail?.member; if (m && state.detail.author) readAgents(m); }, LEND_POLL_MS);
 }
 
 // ---- 头像 ----
@@ -540,7 +544,7 @@ const PROXY_STATUS = {
 };
 // 授出的范围不让选，由对方的身份决定：个人身份授给他名下的机器，机器身份只授给那一台；基座还没给 certified 时不写。
 const scopeNote = certified => (certified === true ? '授给这个人名下的机器' : certified === false ? '只授给对方那一台机器' : null);
-const shareOf = m => (m.share ??= { grants: null, problem: null, corrupt: null, clock: 0, writes: 0, touched: 0, reread: false, pending: [], revoking: new Map(), theirs: new Map(), ops: new Map(), targets: null, targetsProblem: null, opsOpen: false, scopeOpen: new Set(), rescoping: new Map(), timer: null });
+const shareOf = m => (m.share ??= { agents: null, agentTitles: null, agentsProblem: null, lending: new Map(), grants: null, problem: null, corrupt: null, clock: 0, writes: 0, touched: 0, reread: false, pending: [], revoking: new Map(), theirs: new Map(), ops: new Map(), targets: null, targetsProblem: null, opsOpen: false, scopeOpen: new Set(), rescoping: new Map(), timer: null });
 const mergeGrant = (sh, made) => { const all = sh.grants ?? []; sh.grants = all.some(g => g.grant === made.grant) ? all.map(g => (g.grant === made.grant ? made : g)) : [...all, made]; };
 // 已撤的不显示；撤销中的（名下的调用还在取消）显示。
 // 能改范围的：还在用的授权（已撤销、已失效、目标不在了的不行）。
@@ -550,6 +554,7 @@ const visibleGrant = g => g.status === 'revoking' || (g.status !== 'revoked' && 
 function loadShare(m, row) {
   readGrants(m);
   if (!row.author) return;
+  readAgents(m);
   readTheirs(m, row);
   if (shareOf(m).opsOpen) readOps(m, row);
 }
@@ -718,6 +723,7 @@ function drawShare(m, row) {
     h('div', {}, h('div', { class: 'sub-head' }, '我授给 TA', h('span', { class: 'spacer' }),
       h('button', { class: 'btn quiet small', type: 'button', disabled: !canGrant, 'aria-label': '授予远程执行', onclick: () => openPicker(m, row) }, '授予…')),
     h('ul', { class: 'glist' }, sh.problem ? h('li', { class: 'error g-empty' }, sh.problem) : sh.corrupt ? h('li', { class: 'error g-empty' }, `持有方出了故障：授权数据读不出来${typeof sh.corrupt === 'string' ? `（${sh.corrupt}）` : ''}，暂时不能授予和撤销`) : sh.grants === null ? emptyRow('正在读取…') : mine.length ? mine : emptyRow('还没有授给 TA 的东西'))),
+    lendBlock(m, row),
     h('div', {}, h('div', { class: 'sub-head' }, 'TA 授给我'),
       h('ul', { class: 'glist' }, their?.problem ? h('li', { class: 'error g-empty' }, their.problem) : !their ? emptyRow(row.author ? '正在读取…' : 'TA 还没有授给你东西')
         : theirRows.length ? theirRows : emptyRow('TA 还没有授给你东西'))),
@@ -729,6 +735,82 @@ function drawShare(m, row) {
     h('div', { class: 'ops-list' }, ops?.problem ? h('p', { class: 'error' }, ops.problem) : !ops ? h('p', { class: 'empty' }, row.author ? '正在读取…' : '还没有操作记录')
       : ops.rows.length ? [...ops.rows.map(one => opRow(sh, one)), h('p', { class: 'hint' }, '完整记录：coda self ledger.list')] : h('p', { class: 'empty' }, '还没有操作记录'))));
 }
+// ---- 借给 TA 的 Agent：本机（详情所在那台）的 Agent 授给 TA 的某台机器 ----
+// 行的状态都取自模块的 agents.list：使用中（桥上此刻有这份授权的连接）、目录待同步（带原因）、清理没完成（撤了而清理没做成，带原因）、可用；
+// 授出、撤销在途时这一行显示授出中、撤销中，被拒的原因写在那一行。首发只借 Claude，能选的 Agent 由模块列出。
+const LEND_STATUS = { available: ['可用', 'bound'], inUse: ['使用中', 'bound'], catalog_pending: ['目录待同步', 'pending'], cleanup: ['清理没完成', 'conflict'],
+  granting: ['授出中', 'busy'], revoking: ['撤销中', 'busy'] };
+async function readAgents(m) {
+  const sh = shareOf(m);
+  try {
+    const [list, targets] = await Promise.all([ask(m, 'agents.list'), ask(m, 'agents.targets')]);
+    Object.assign(sh, { agents: list.grants, agentTitles: new Map(targets.map(one => [one.id, one.title])), agentsProblem: null });
+  } catch (e) { sh.agentsProblem = `读不到借给 TA 的 Agent：${e.message}`; }
+  draw();
+}
+const mergeAgent = (sh, made) => { const all = sh.agents ?? []; sh.agents = all.some(g => g.grant === made.grant) ? all.map(g => (g.grant === made.grant ? made : g)) : [...all, made]; };
+// 这位好友已互认的机器：机器钥匙 → 连接的名字（同详情里那条连接）。
+const friendMachines = row => new Map(row.channels.filter(c => c.status === 'bound' && c.machine).map(c => [c.machine, c.peerNode ?? c.node]));
+async function lendTo(m, agent, machine) {
+  const sh = shareOf(m), key = `p:${agent}:${machine}`;
+  closePicker();
+  sh.lending.set(key, { agent, machine });
+  draw();
+  try { mergeAgent(sh, await ask(m, 'agents.grant', { machine, agent })); sh.lending.delete(key); }
+  catch (e) { sh.lending.set(key, { agent, machine, error: e.message }); }
+  draw();
+}
+async function unlend(m, g) {
+  const sh = shareOf(m);
+  state.menu = null;
+  sh.lending.set(g.grant, {});
+  draw();
+  try { mergeAgent(sh, await ask(m, 'agents.revoke', { grant: g.grant })); sh.lending.delete(g.grant); }
+  catch (e) { sh.lending.set(g.grant, { error: `没有撤销：${e.message}` }); }
+  draw();
+}
+function lendBlock(m, row) {
+  const sh = shareOf(m), machines = friendMachines(row), title = id => sh.agentTitles?.get(id) ?? 'Agent';
+  const rows = [
+    ...(sh.agents ?? []).filter(g => machines.has(g.machine) && (g.revokedAt === undefined || g.cleanup)).map(g => {
+      const local = sh.lending.get(g.grant), busy = Boolean(local && !local.error), where = `${title(g.agent)} · ${machines.get(g.machine)}`;
+      const [badge, sub, error] = busy ? [LEND_STATUS.revoking, null] : g.revokedAt !== undefined ? [LEND_STATUS.cleanup, g.cleanupError, true]
+        : local?.error ? [LEND_STATUS[g.inUse ? 'inUse' : g.status] ?? LEND_STATUS.available, local.error, true]
+        : g.inUse ? [LEND_STATUS.inUse, `使用中 · ${where}`] : g.status === 'catalog_pending' ? [LEND_STATUS.catalog_pending, g.catalogError, true] : [LEND_STATUS.available, null];
+      return shareRow({ key: `a:${g.grant}`, name: where, sub, subKind: error ? 'error' : null, badge, busy,
+        menu: g.revokedAt === undefined ? [{ label: '撤销', note: '同时断开 TA 正在用的连接', danger: true, run: () => unlend(m, g) }] : null });
+    }),
+    ...[...sh.lending].filter(([key, p]) => key.startsWith('p:') && machines.has(p.machine)).map(([key, p]) => shareRow({ key, name: `${title(p.agent)} · ${machines.get(p.machine)}`,
+      sub: p.error ?? null, subKind: p.error ? 'error' : null, badge: p.error ? ['未授出', 'conflict'] : LEND_STATUS.granting, busy: !p.error,
+      menu: p.error ? [{ label: '移除', run: () => { sh.lending.delete(key); state.menu = null; draw(); } }] : null })),
+  ];
+  return h('div', {}, h('div', { class: 'sub-head' }, '借给 TA 的 Agent', h('span', { class: 'spacer' }),
+    h('button', { class: 'btn quiet small', type: 'button', disabled: !machines.size || sh.agents === null, 'aria-label': '授出 Agent', onclick: () => openLendPicker(m, row) }, '授出…')),
+  h('ul', { class: 'glist' }, sh.agentsProblem ? h('li', { class: 'error g-empty' }, sh.agentsProblem) : sh.agents === null ? emptyRow(row.author ? '正在读取…' : '还没有借给 TA 的 Agent')
+    : rows.length ? rows : emptyRow('还没有借给 TA 的 Agent')));
+}
+// 选一个本机的 Agent、TA 的一台机器：每个组合一行，已借出的不能再选。
+function openLendPicker(m, row) {
+  picker.ctx = { m, row, stage: 'agents' };
+  picker.dialog.heading.textContent = '把 Agent 借给 TA';
+  fill(picker.dialog.body, picker.list);
+  picker.dialog.scrim.hidden = false;
+  drawLendPicker();
+}
+function drawLendPicker() {
+  if (picker.ctx?.stage !== 'agents') return;
+  const { m, row } = picker.ctx, sh = shareOf(m), machines = friendMachines(row);
+  const lent = new Set([...(sh.agents ?? []).filter(g => g.revokedAt === undefined).map(g => `${g.agent} ${g.machine}`),
+    ...[...sh.lending.values()].filter(p => p.agent && !p.error).map(p => `${p.agent} ${p.machine}`)]);
+  const choices = [...(sh.agentTitles ?? [])].flatMap(([agent, name]) => [...machines].map(([machine, where]) => ({ agent, name, machine, where })));
+  fill(picker.list, choices.length ? choices.map(one => {
+    const why = lent.has(`${one.agent} ${one.machine}`) ? '已借给 TA' : '';
+    return h('li', {}, h('button', { class: 'pick', type: 'button', disabled: Boolean(why), onclick: () => { if (!why) lendTo(m, one.agent, one.machine); } },
+      h('span', { class: 'g-info' }, h('span', { class: 'g-name truncate' }, one.name), h('span', { class: 'g-sub truncate' }, `借给 TA 的 ${one.where}`)),
+      why ? h('span', { class: 'why' }, why) : null));
+  }) : emptyRow('本机没有能借出的 Agent（现在只能借 Claude）'));
+}
+
 // 操作记录的摘要：时间、操作、命令摘要、结局、耗时。
 const duration = ms => (ms < 10_000 ? `${(ms / 1000).toFixed(1)} 秒` : ms < 60_000 ? `${Math.round(ms / 1000)} 秒` : `${Math.round(ms / 60_000)} 分钟`);
 function outcomeOf(row) {
@@ -1102,6 +1184,7 @@ function draw() {
   fill(page, ids.map(id => drawHero(id, sections, titles)), sections.map(drawSection));
   if (state.detail) { if (detailRow()) drawDetail(); else closeDialog(); }
   drawPicker();
+  drawLendPicker();
   if (netView) drawNet();
   flushAdd();
 }
