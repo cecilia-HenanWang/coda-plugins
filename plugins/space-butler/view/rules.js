@@ -146,7 +146,7 @@ const distance = (v, x, y) => Math.hypot(Math.max(v.x - x, 0, x - v.x - v.width)
 
 /**
  * 角色所在的屏（二维）：角色框中心落在哪块屏的可见区就选哪块；不在任何屏上则选重叠面积最大的；一块也不重叠就选离得最近的。
- * 还没有角色（刚启动）时选主屏；没有屏幕列表用 FALLBACK_VISIBLE。返回那块屏的可见区。
+ * 还没有角色（刚启动）时选主屏；没有屏幕列表用 FALLBACK_VISIBLE（只用于没有屏幕列表时的排版宽度，角色要等拿到非空屏幕列表才创建，不按它提交窗口）。返回那块屏的可见区。
  */
 export function pickVisible(screens, butler) {
   if (!screens.length) return FALLBACK_VISIBLE;
@@ -158,21 +158,6 @@ export function pickVisible(screens, butler) {
 
 /** 哪些时刻要立刻重读屏幕列表（轮询之外）：窗口重新获得焦点、页面从后台或睡眠里恢复（pageshow、visibilitychange 回到可见）。 */
 export const rereadsScreens = (event, visibilityState = 'visible') => event === 'focus' || event === 'pageshow' || (event === 'visibilitychange' && visibilityState === 'visible');
-
-export const SCREENS_WAIT = 1500;
-/** 启动时等屏幕列表：`task` 落定（成功或失败）或等了 `wait` 毫秒就往下走，屏幕列表迟迟不回也不卡住首帧（没有列表时 pickVisible 用 FALLBACK_VISIBLE）。 */
-export function within(task, wait, { setTimer, clearTimer }) {
-  return new Promise(resolve => {
-    const timer = setTimer(resolve, wait), done = () => { clearTimer(timer); resolve(); };
-    task.then(done, done);
-  });
-}
-
-/** 页面启动：先摆首帧（`first()`，不等任何东西），再等屏幕列表（`read()`，至多 SCREENS_WAIT）；返回后才创建角色、开帧循环。 */
-export async function startup({ first, read, timers, wait = SCREENS_WAIT }) {
-  first();
-  await within(read(), wait, timers);
-}
 
 // MARK: 窗口几何
 
@@ -248,6 +233,24 @@ export function tapAction({ phone, tucked, panel, project }) {
     case 'ambiguous': return 'candidates';
     default: return 'none';
   }
+}
+
+/**
+ * 输入框什么时候聚焦：打开输入气泡（`open(panel)`）时视口往往还放不下，气泡藏着（visibility:hidden），那时聚焦落不上；
+ * 要等它第一次实际画出来的那一帧（`frame(panel, bubble)`：这一帧画的头顶那块与呈现里的气泡）才聚焦，只聚焦一次。在那之前关掉或换成别的就作罢。
+ * `frame` 返回这一帧要不要聚焦。
+ */
+export function inputFocus() {
+  let pending = false;
+  return {
+    open(panel) { pending = panel === 'input'; },
+    frame(panel, bubble) {
+      if (panel !== 'input') pending = false;
+      if (!pending || !bubble) return false;
+      pending = false;
+      return true;
+    },
+  };
 }
 
 /** `coda.open` 的参数：Mac 带着输入的话，iPhone 只带目录与 Agent（落在原生新会话草稿页）；没配 Agent 就不带 `agent`。 */
@@ -341,14 +344,16 @@ export function landing(g, sizes, side = 'right', strip = EDGE_STRIP) {
 export const hitOf = at => hitSurfaces({ rect: at.size, foot: { x: at.sprite.x + SIZE / 2, y: at.sprite.y + SIZE }, bubble: at.bubble, tucked: at.tucked });
 
 /**
- * 几何提交：一次只有一个提交在飞（`place(rect)`，再 `layout({ surfaces })`）；在飞的期间来的新几何只留最新一个，旧的不会盖过新的。
+ * 几何提交：一次只有一个 place 在飞；在飞的期间来的新几何只留最新一个，旧的不会盖过新的。
  * `place` 要回传宿主实际放好的矩形（可能被夹过，尺寸也可能不同）；回传为空或失败就是这一步没成功，宿主保留着旧窗口：
  * 目标仍待提交；失败后的下一次 `show`（下一帧）把页面恢复成与旧窗口、旧命中区域配套的那份（上一次确认的几何；重载后还没确认过就按当前视口放得下的样子）而不重试，再下一次 `show` 才重试
  * （重试在飞时页面照缩窗的规矩先摆到新旧视口都容得下的位置，不能一直停在那里）。
- * 窗口提交成功后，命中区域按实际视口里摆好的那份呈现（hitOf）提交，呈现变了（视口生效、恢复旧摆位）就再提交一次，失败的下次再试。
+ * 命中区域（`layout({ surfaces })`）只按页面已经应用（写进 DOM）的那份呈现提交（hitOf），在应用的当下就提交、不排在 place 后面，所以宿主手上的命中区域始终是画面那一份；
+ * 那份呈现在新旧视口里都放得下，place 生效前后都对。place 回包后先沿用已画的那份，下一帧画了新的再提交；提交失败的下次应用时再试。
  * `view()` 是页面此刻的视口尺寸（innerWidth、innerHeight）。
- * `show(g, strip)` 登记最新几何（与半藏露出哪一截，默认贴边的整块）并返回页面此刻该怎么摆（landing）：缩窗时最终位置本来就在新旧视口里，先摆好再提交；
- * 扩窗时先提交，页面里的东西留在当前实际视口内，视口生效后（回传的矩形与视口尺寸都到位）才挪到最终位置。
+ * 每帧两步：`show(g, strip)` 登记最新几何（与半藏露出哪一截，默认贴边的整块）并返回页面此刻该怎么摆（landing），不提交任何东西；
+ * 页面把它写进 DOM 之后调 `applied(at)`，队列才按它提交：先命中区域，再 place。缩窗时安全摆位本来就在新旧视口里，先摆好、提交它的命中区域，最后才发 place；
+ * 扩窗时页面里的东西留在当前实际视口内，同样先命中区域后 place，视口生效后（回传的矩形与视口尺寸都到位）才挪到最终位置。
  */
 export function geometryQueue({ place, layout, view }) {
   let look = EDGE_STRIP, actual = null, maybe = null, latest = null, confirmed = null, placed = null, laid = null, side = 'right';
@@ -370,8 +375,6 @@ export function geometryQueue({ place, layout, view }) {
           if (!got || !['x', 'y', 'width', 'height'].every(k => Number.isFinite(got[k]))) throw new Error('place 没有回传实际窗口');
           actual = got; maybe = null; placed = key; confirmed = g;
         }
-        const surfaces = hitOf(current()), at = JSON.stringify(surfaces);
-        if (at !== laid) { await layout({ surfaces }); laid = at; }
       } catch { maybe = null; failed = JSON.stringify(latest.rect) === key; if (failed) wanted = false; }
     }
     busy = false;
@@ -380,16 +383,21 @@ export function geometryQueue({ place, layout, view }) {
     get actual() { return actual; },
     get idle() { return idle; },
     show(g, strip = EDGE_STRIP) {
-      latest = g; look = strip; wanted = true;
+      latest = g; look = strip;
       restoring = failed; failed = false;
       if (g.tucked) side = g.tucked;
-      if (!busy) idle = drain();
       return current();
+    },
+    applied(at) {
+      const surfaces = hitOf(at), key = JSON.stringify(surfaces);
+      if (key !== laid) { laid = key; layout({ surfaces }).catch(() => { if (laid === key) laid = null; }); }
+      wanted = true;
+      if (!busy) idle = drain();
     },
   };
 }
 
-/** 一帧的摆位：角色与头顶那块的窗口几何 `g`，与页面里现在该摆的位置 `at`（同时把几何交给提交队列）；半藏露出 `strip` 那一截。 */
+/** 一帧的摆位：角色与头顶那块的窗口几何 `g`，与页面里现在该摆的位置 `at`（几何登记给提交队列，页面写进 DOM 后再 `queue.applied(at)`）；半藏露出 `strip` 那一截。 */
 export function present(queue, butler, visible, panelHeight, strip) {
   const g = windowFor(butler, visible, panelHeight, strip);
   return { g, at: queue.show({ ...g, tucked: butler.tucked }, strip) };

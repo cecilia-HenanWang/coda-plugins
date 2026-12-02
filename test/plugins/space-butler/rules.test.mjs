@@ -7,8 +7,8 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { alphaOf } from '../../../scripts/space-butler-strips.mjs';
 import { SIZE, PAD, REVEAL, TUCK_AT, SAFE, BUBBLE_W, CARET, CHAR_H, MAX_SURFACES, SETTINGS_HINT, CHARACTERS, STATES, FRAMES, PERIOD, PLACEHOLDER, MIN_REVEAL_FILL, STRIPS,
-  RETRY_FIRST, RETRY_MAX, SCREENS_WAIT, startup, paint, firstPaint, configArrived, spriteFrame, spriteState, spriteLoader, placeholder, isPlaceholder, retryAfter, stripOf, within, createButler, settle, fit, carry, tuck, untuck,
-  windowFor, panelWidth, prepareFlow, surfaces, hitSurfaces, tapAction, draftTarget, isSubmit, canRestore, isRestore, preparedOutcome, badgeOf, menuModel, geometryQueue,
+  RETRY_FIRST, RETRY_MAX, paint, firstPaint, configArrived, spriteFrame, spriteState, spriteLoader, placeholder, isPlaceholder, retryAfter, stripOf, createButler, settle, fit, carry, tuck, untuck,
+  windowFor, panelWidth, prepareFlow, surfaces, hitSurfaces, tapAction, inputFocus, draftTarget, isSubmit, canRestore, isRestore, preparedOutcome, badgeOf, menuModel, geometryQueue,
   pickVisible, rereadsScreens, landing, hitOf, present, FALLBACK_VISIBLE } from '../../../plugins/space-butler/view/rules.js';
 
 const visible = { x: 0, y: 25, width: 1440, height: 800 };
@@ -262,14 +262,16 @@ const setup = (seen, { clamp } = {}) => {
   return { gates, layouts, state, queue };
 };
 const sizeOf = rect => ({ width: rect.width, height: rect.height });
+// 页面的一帧：show 决定怎么摆，写进 DOM 后 applied 交回队列，队列才提交。
+const step = (queue, g) => { const at = queue.show(g); queue.applied(at); return at; };
 const insideSize = (surfacesList, size) => surfacesList.every(h => h.x >= 0 && h.y >= 0 && h.x + h.width <= size.width && h.y + h.height <= size.height);
 
 test('几何提交串行：在飞时只留最新，旧的不覆盖新的，相同的不重复，失败可重试', async () => {
   const { gates, queue } = setup({ width: 9999, height: 9999 });
   const g = n => ({ rect: rectOf(n, 0, 144, 136), sprite: 8, foot: { x: 72, y: 128 }, bubble: null });
-  queue.show(g(1));
+  step(queue, g(1));
   const first = queue.idle;
-  for (const n of [2, 3, 4]) queue.show(g(n));
+  for (const n of [2, 3, 4]) step(queue, g(n));
   await flush();
   assert.deepEqual(gates.map(x => x.rect.x), [1], '在飞时后来的不并发提交');
   gates[0].resolve(rectOf(1, 0, 144, 136));
@@ -277,17 +279,17 @@ test('几何提交串行：在飞时只留最新，旧的不覆盖新的，相�
   assert.deepEqual(gates.map(x => x.rect.x), [1, 4], '中间的 2、3 被合并掉');
   gates[1].resolve(rectOf(4, 0, 144, 136));
   await first;
-  queue.show(g(4));
+  step(queue, g(4));
   await flush();
   assert.equal(gates.length, 2, '与已提交相同的不重复提交');
-  queue.show(g(5));
+  step(queue, g(5));
   await flush();
   gates[2].reject(new Error('place 失败'));
   await flush();
-  queue.show(g(5));                                                          // 失败后的下一帧：先恢复旧摆位，不重试
+  step(queue, g(5));                                                          // 失败后的下一帧：先恢复旧摆位，不重试
   await flush();
   assert.equal(gates.length, 3);
-  queue.show(g(5));
+  step(queue, g(5));
   await flush();
   assert.equal(gates.length, 4, '失败的不算已提交，再下一帧再试');
   gates[3].resolve(rectOf(5, 0, 144, 136));
@@ -297,23 +299,23 @@ test('扩窗先提交、视口生效后才挪页面；缩窗先挪好再提交�
   const { gates, layouts, state, queue } = setup({ width: 144, height: 136 });
   const standing = at(700, 600), visible = { x: 0, y: 25, width: 1440, height: 800 };
   const small = { ...windowFor(standing, visible, 0), tucked: null }, big = { ...windowFor(standing, visible, 80), tucked: null };
-  queue.show(small); await flush(); gates[0].resolve(small.rect); await flush();
+  step(queue, small); await flush(); gates[0].resolve(small.rect); await flush();
   assert.deepEqual(queue.actual, small.rect);
-  const grow = queue.show(big);
+  const grow = step(queue, big);
   await flush();
   assert.deepEqual(gates[1].rect, big.rect, '先提交扩大的窗口');
   assert.equal(grow.bubble, null, '提交在飞：头顶那块先不摆');
   assert.ok(grow.sprite.x + SIZE <= small.rect.width && grow.sprite.y + SIZE <= small.rect.height, '小人留在当前视口里');
   gates[1].resolve(big.rect); await flush();
-  assert.equal(queue.show(big).bubble, null, '回传到了但视口还没生效（innerWidth 还是旧的）：仍不摆');
+  assert.equal(step(queue, big).bubble, null, '回传到了但视口还没生效（innerWidth 还是旧的）：仍不摆');
   state.seen = sizeOf(big.rect);
-  const done = queue.show(big);
+  const done = step(queue, big);
   assert.deepEqual(done.bubble, big.bubble, '视口生效后才摆到最终位置');
   assert.deepEqual(done.sprite, { x: big.sprite, y: big.foot.y - SIZE });
   await flush();
   assert.ok(layouts.at(-1).some(h => h.id === 'panel'), '呈现变了，命中区域跟着换成同一份');
   // 收起（缩窗）：最终位置本来就在新旧视口里，立刻摆好，同时提交
-  const shrink = queue.show(small);
+  const shrink = step(queue, small);
   assert.deepEqual(shrink.sprite, { x: small.sprite, y: small.foot.y - SIZE }, '缩窗：先按最终位置摆好');
   await flush();
   assert.deepEqual(gates[2].rect, small.rect);
@@ -321,41 +323,89 @@ test('扩窗先提交、视口生效后才挪页面；缩窗先挪好再提交�
   const clamped = rectOf(small.rect.x + 40, small.rect.y, 100, 136);
   gates[2].resolve(clamped); state.seen = sizeOf(clamped); await flush();
   assert.deepEqual(queue.actual, clamped);
-  const squeezed = queue.show(small);
+  const squeezed = step(queue, small);
   assert.ok(squeezed.tucked, '视口放不下整只小人：按半藏呈现');
   await flush();
   assert.ok(insideSize(layouts.at(-1), sizeOf(clamped)), '命中区域在实际视口内');
 });
 
-test('place 回传为空：沿用已确认的旧窗口和命中区域，扩窗仍待提交、之后再试，宿主恢复后气泡出现', async () => {
+test('只按页面已应用的那份提交：show 不发任何东西，应用之后才发 place；place 回包后命中区域仍是已画的那份，画了新的才换', async () => {
+  const { gates, layouts, state, queue } = setup({ width: 144, height: 136 });
+  const small = { ...windowFor(at(700, 600), visible, 0), tucked: null }, big = { ...windowFor(at(700, 600), visible, 80), tucked: null };
+  step(queue, small); await flush(); gates[0].resolve(small.rect); await flush();
+  const grow = queue.show(big);
+  await flush();
+  assert.equal(gates.length, 1, '还没应用：不发 place');
+  queue.applied(grow); await flush();
+  assert.deepEqual(gates[1].rect, big.rect, '应用之后才发');
+  state.seen = sizeOf(big.rect);                                              // 视口抢在回包前生效
+  gates[1].resolve(big.rect); await flush();
+  assert.deepEqual(layouts.at(-1), hitOf(grow), '回包后：命中区域仍是页面画着的那份（还没有气泡）');
+  assert.ok(!layouts.at(-1).some(h => h.id === 'panel'));
+  const open = step(queue, big); await flush();
+  assert.ok(open.bubble, '下一帧画出气泡');
+  assert.deepEqual(layouts.at(-1), hitOf(open), '画了之后命中区域才换成带气泡的那份');
+  const shrink = queue.show(small);                                           // 缩窗：安全摆位先应用，再发 place
+  await flush();
+  assert.equal(gates.length, 2);
+  queue.applied(shrink); await flush();
+  assert.deepEqual(gates[2].rect, small.rect);
+});
+
+test('输入框在气泡第一次实际可见的那一帧聚焦一次：扩窗晚到也一样；可见之前关掉就不聚焦', async () => {
+  const small = { ...windowFor(at(700, 600), visible, 0), tucked: null }, big = { ...windowFor(at(700, 600), visible, 44), tucked: null };
+  const { gates, state, queue } = setup(sizeOf(small.rect));
+  step(queue, small); await flush(); gates[0].resolve(small.rect); await flush();
+  const focus = inputFocus(), focused = [];
+  const frame = (panel, g) => focused.push(focus.frame(panel, step(queue, g).bubble));
+  focus.open('input');
+  frame('input', big); await flush();                                         // 扩窗在飞：气泡藏着
+  gates[1].resolve(big.rect); await flush();
+  frame('input', big);                                                        // 回包到了，视口还没生效
+  state.seen = sizeOf(big.rect);
+  frame('input', big); frame('input', big); frame('input', big);
+  assert.deepEqual(focused, [false, false, true, false, false], '气泡可见的那一帧恰好聚焦一次');
+  const closing = inputFocus(), seen = [];
+  closing.open('input');
+  seen.push(closing.frame('input', null));                                    // 还藏着
+  seen.push(closing.frame(null, big.bubble));                                 // 用户先关掉了（place 失败恢复旧摆位时，呈现里可能仍有旧气泡）
+  seen.push(closing.frame(null, null));
+  closing.open('menu');
+  seen.push(closing.frame('menu', big.bubble));
+  assert.deepEqual(seen, [false, false, false, false], '可见之前关掉：不聚焦，之后开菜单也不聚焦');
+  closing.open('input');
+  assert.equal(closing.frame('input', big.bubble), true, '重新打开输入：可见的那一帧聚焦');
+});
+
+test('place 回传为空：沿用已确认的旧窗口，命中区域始终跟着画面，扩窗仍待提交、之后再试，宿主恢复后气泡出现', async () => {
   const { gates, layouts, state, queue } = setup({ width: 144, height: 136 });
   const visible = { x: 0, y: 25, width: 1440, height: 800 };
   const small = { ...windowFor(at(700, 600), visible, 0), tucked: null }, big = { ...windowFor(at(700, 600), visible, 80), tucked: null };
-  queue.show(small); await flush(); gates[0].resolve(small.rect); await flush();
+  step(queue, small); await flush(); gates[0].resolve(small.rect); await flush();
   assert.equal(layouts.length, 1);
-  queue.show(big); await flush();
+  const grow = step(queue, big); await flush();
   gates[1].resolve(null); await flush();                                     // 宿主没改窗口，也没有回传
   assert.deepEqual(queue.actual, small.rect, '仍用已确认的旧窗口');
-  assert.equal(layouts.length, 1, '没成功的扩窗不提交新的命中区域');
-  assert.ok(insideSize(layouts[0], sizeOf(small.rect)), '命中区域留在旧视口内');
-  const rest = queue.show(big);                                               // 失败后的下一帧：恢复旧摆位
+  assert.deepEqual(layouts.at(-1), hitOf(grow), '命中区域是页面画着的那份（留在旧视口里），不是扩窗后的');
+  assert.ok(insideSize(layouts.at(-1), sizeOf(small.rect)), '命中区域留在旧视口内');
+  const rest = step(queue, big);                                               // 失败后的下一帧：恢复旧摆位
   await flush();
   assert.equal(gates.length, 2);
   assert.deepEqual(rest.sprite, { x: small.sprite, y: small.foot.y - SIZE });
-  const retry = queue.show(big);                                              // 再下一帧：目标仍待提交，不因为去重而不再提交
+  const retry = step(queue, big);                                              // 再下一帧：目标仍待提交，不因为去重而不再提交
   await flush();
   assert.equal(gates.length, 3);
   assert.deepEqual(gates[2].rect, big.rect);
   assert.equal(retry.bubble, null);
-  assert.equal(layouts.length, 1);
+  assert.deepEqual(layouts.at(-1), hitOf(retry));
   gates[2].resolve(big.rect); await flush();
   state.seen = sizeOf(big.rect);
-  assert.deepEqual(queue.show(big).bubble, big.bubble, '宿主正常回传、视口生效：扩窗恢复，气泡显示');
+  assert.deepEqual(step(queue, big).bubble, big.bubble, '宿主正常回传、视口生效：扩窗恢复，气泡显示');
   await flush();
   assert.ok(layouts.at(-1).some(h => h.id === 'panel'));
   const failing = setup({ width: 144, height: 136 });
-  failing.queue.show(small); await flush(); failing.gates[0].reject(new Error('place 失败')); await flush();
-  assert.equal(failing.layouts.length, 0, 'place 失败：不提交命中区域');
+  const first = step(failing.queue, small); await flush(); failing.gates[0].reject(new Error('place 失败')); await flush();
+  assert.deepEqual(failing.layouts, [hitOf(first)], 'place 失败：命中区域仍是页面画着的那一份');
   assert.equal(failing.queue.actual, null);
 });
 
@@ -363,42 +413,67 @@ test('缩窗失败（向左半藏）：页面恢复成与旧窗口、旧命中�
   const { gates, layouts, state, queue } = setup({ width: 144, height: 136 });
   const standing = { ...windowFor(at(300, 600), visible, 0), tucked: null }, left = { ...windowFor(at(SIZE / 2, 600, 'left'), visible), tucked: 'left' };
   const home = { sprite: { x: standing.sprite, y: standing.foot.y - SIZE }, tucked: null };
-  queue.show(standing); await flush(); gates[0].resolve(standing.rect); await flush();
+  step(queue, standing); await flush(); gates[0].resolve(standing.rect); await flush();
   const oldHit = layouts.at(-1);
-  const out = queue.show(left);                                              // 缩窗在飞：先摆到新旧视口都容得下的位置
+  const out = step(queue, left);                                              // 缩窗在飞：先摆到新旧视口都容得下的位置
   await flush();
   assert.equal(out.tucked, 'left');
+  assert.deepEqual(layouts.at(-1), hitOf(out), '缩窗：先提交安全摆位的命中区域');
   assert.deepEqual(gates[1].rect, left.rect);
   gates[1].resolve(null); await flush();                                      // 宿主保留旧窗口，没有回传
-  const restored = queue.show(left);                                          // 失败后的下一帧
+  const restored = step(queue, left);                                          // 失败后的下一帧
   await flush();
   assert.equal(restored.tucked, null, '半藏的呈现撤回');
   assert.deepEqual(restored.sprite, home.sprite, '小人回到旧窗口里原来的位置');
   assert.deepEqual(queue.actual, standing.rect);
-  assert.deepEqual(layouts.at(-1), oldHit, '命中区域仍是旧的那份，与摆回去的小人配套');
-  assert.equal(layouts.length, 1);
+  assert.deepEqual(layouts.at(-1), oldHit, '命中区域换回旧的那份，与摆回去的小人配套');
   assert.equal(gates.length, 2, '这一帧不重试');
-  const retry = queue.show(left);                                             // 再下一帧：目标仍待提交，重试
+  const retry = step(queue, left);                                             // 再下一帧：目标仍待提交，重试
   await flush();
   assert.equal(gates.length, 3);
   assert.equal(retry.tucked, 'left', '重试在飞：又先摆到新旧视口都容得下的位置');
   gates[2].resolve(left.rect); state.seen = sizeOf(left.rect); await flush();
-  const done = queue.show(left);
+  const done = step(queue, left);
   assert.deepEqual([done.tucked, done.sprite], ['left', { x: REVEAL - SIZE, y: 0 }]);
   await flush();
   assert.deepEqual(layouts.at(-1), [{ id: 'butler', x: 0, y: 0, width: REVEAL, height: SIZE }], '命中区域换成半藏的那一条');
 });
 
+test('收起已显示的气泡（宿主同步缩窗、回包延迟）：先画安全摆位、再交它的命中区域、最后才发 place，整个过程每一步命中区域都与画面一致', async () => {
+  const open = { ...windowFor(at(700, 600), visible, 80), tucked: null }, closed = { ...windowFor(at(700, 600), visible, 0), tucked: null };
+  const host = { hit: null, window: null, view: sizeOf(open.rect) }, replies = [], log = [];
+  const queue = geometryQueue({
+    place: rect => { log.push('place'); host.window = { ...rect }; host.view = sizeOf(rect); return new Promise(resolve => replies.push(() => resolve({ ...rect }))); },   // 当下就改窗口和视口，回包晚到
+    layout: async ({ surfaces }) => { log.push('layout'); host.hit = surfaces; },
+    view: () => host.view,
+  });
+  let drawn = null;
+  const frame = g => { drawn = step(queue, g); };
+  const same = label => { assert.deepEqual(host.hit, hitOf(drawn), `${label}：命中区域与画面不一致`); assert.ok(insideSize(host.hit, host.view), `${label}：命中区域出了视口`); };
+  frame(open); same('第一帧'); replies.shift()(); await flush(); same('回包');
+  frame(open); same('气泡已显示');
+  assert.ok(drawn.bubble);
+  log.length = 0;
+  frame(closed); same('收起的那一帧');
+  assert.deepEqual(log, ['layout', 'place'], '先交安全摆位的命中区域，再发 place');
+  assert.deepEqual(host.window, closed.rect, '宿主当下就缩了窗口');
+  await flush(); same('place 在飞');
+  for (let i = 0; i < 3; i++) { frame(closed); await flush(); same(`回包之前的第 ${i + 1} 帧`); }
+  replies.shift()(); await flush(); same('回包到了、还没画下一帧');
+  frame(closed); await flush(); same('回包后的下一帧');
+  assert.deepEqual([drawn.bubble, drawn.sprite], [null, { x: closed.sprite, y: closed.foot.y - SIZE }], '收好了，小人在最终位置');
+});
+
 test('气泡从高缩到矮时 place 返回空：恢复旧摆位后画出的气泡、尖角与命中区域是同一份，仍是旧的高气泡', async () => {
   const tall = { ...windowFor(at(700, 600), visible, 300), tucked: null }, short = { ...windowFor(at(700, 600), visible, 80), tucked: null };
   const { gates, layouts, state, queue } = setup(sizeOf(tall.rect));
-  queue.show(tall); await flush(); gates[0].resolve(tall.rect); await flush();
-  assert.deepEqual(queue.show(tall).bubble, tall.bubble);
-  const shrinking = queue.show(short);                                      // 缩窗在飞：先按矮的摆
+  step(queue, tall); await flush(); gates[0].resolve(tall.rect); await flush();
+  assert.deepEqual(step(queue, tall).bubble, tall.bubble);
+  const shrinking = step(queue, short);                                      // 缩窗在飞：先按矮的摆
   await flush();
   assert.deepEqual([shrinking.bubble, shrinking.caret], [short.bubble, { x: short.caret, y: short.bubble.y + short.bubble.height }]);
   gates[1].resolve(null); await flush();                                     // 宿主保留旧窗口
-  const restored = queue.show(short);                                        // 画的就是这一份
+  const restored = step(queue, short);                                        // 画的就是这一份
   await flush();
   assert.deepEqual(restored.bubble, tall.bubble, '气泡仍是旧窗口里的高气泡');
   assert.deepEqual(restored.caret, { x: tall.caret, y: tall.bubble.y + tall.bubble.height }, '尖角跟着旧气泡');
@@ -426,13 +501,13 @@ test('目标要展开但视口还放不下小人时仍按半藏呈现，放得�
   assert.deepEqual(open.sprite, { x: standing.sprite, y: standing.foot.y - SIZE });
   // 队列记得上一次半藏的是哪一边
   const { gates, state, queue } = setup(narrow);
-  queue.show(tuckedG); await flush(); gates[0].resolve(tuckedG.rect); await flush();
-  const out = queue.show(standing);
+  step(queue, tuckedG); await flush(); gates[0].resolve(tuckedG.rect); await flush();
+  const out = step(queue, standing);
   assert.equal(out.tucked, 'left', '刚点出来：窗口还窄，仍半藏');
   await flush(); gates[1].resolve(standing.rect); await flush();
-  assert.equal(queue.show(standing).tucked, 'left', '回传到了但视口还没生效');
+  assert.equal(step(queue, standing).tucked, 'left', '回传到了但视口还没生效');
   state.seen = sizeOf(standing.rect);
-  const now = queue.show(standing);
+  const now = step(queue, standing);
   assert.equal(now.tucked, null);
   assert.deepEqual(now.sprite, { x: standing.sprite, y: standing.foot.y - SIZE });
   assert.deepEqual(hitOf(now).map(h => h.id), ['butler', 'panel']);
@@ -554,28 +629,6 @@ test('换角色时新角色的帧没好：继续显示上一张好帧；半藏�
   assert.ok(isPlaceholder(placeholder('lumi')) && !isPlaceholder(A));
 });
 
-test('启动等屏幕列表：回来就继续，失败或超时也继续，不卡住首帧', async () => {
-  const timers = new Map();
-  let id = 0;
-  const clock = { setTimer: (fn, ms) => { timers.set(++id, { fn, ms }); return id; }, clearTimer: handle => timers.delete(handle) };
-  let continued = 0;
-  const run = task => within(task, SCREENS_WAIT, clock).then(() => { continued++; });
-  let resolve;
-  const first = run(new Promise(r => { resolve = r; }));
-  await flush();
-  assert.equal(continued, 0);
-  assert.equal([...timers.values()][0].ms, SCREENS_WAIT);
-  resolve(); await first;
-  assert.deepEqual([continued, timers.size], [1, 0], '回来了：继续，计时撤掉');
-  await run(Promise.reject(new Error('screens 失败')));
-  assert.deepEqual([continued, timers.size], [2, 0], '失败：继续');
-  const stuck = run(new Promise(() => {}));
-  await flush();
-  assert.equal(continued, 2, '还在等');
-  [...timers.values()][0].fn(); await stuck;
-  assert.equal(continued, 3, '超时：继续');
-});
-
 test('配置还不知道时先摆占位、不摆 Pina；配置为 Miyu、Codi、Lumi 时启动期间只请求、只显示自己的素材，就绪后切过去', async () => {
   const view = { width: REVEAL, height: SIZE };                            // 宿主保留着半藏的窄窗口
   for (const who of ['miyu', 'codi', 'lumi']) {
@@ -628,7 +681,9 @@ test('半藏时窗口只露出 32 点：sprite 按 STRIPS 偏移，贴左贴右�
 // MARK: 随机事件序列
 // 固定种子的随机序列：外部世界（宿主窗口、视口、屏幕、睡眠）与页面（rAF 帧、拖动、气泡、重载）的事件分开送达、顺序随机，
 // 页面一侧直接用生产的 pickVisible / fit / settle / present（windowFor + hitSurfaces + geometryQueue），世界一侧是下面这个很小的假宿主，没有 DOM。
-// 失败时打印种子、出错的步与到那一步为止的事件（即最短失败前缀：前面每一步都过了）。重放：BUTLER_SEED=2349 node --test test/plugins/space-butler/rules.test.mjs
+// 宿主有五种（HOSTS）：把窗口夹回屏幕（Mac）或照单应用请求的坐标（iOS 直接设 window.frame）；place 由世界的事件异步应用，或在调用的当下同步应用、回包仍由事件延迟送达
+// （同步时当场判 R1、R3）；exact+sync+view 连视口尺寸也在调用的当下生效。命中区域（layout）在发出的当下生效：页面写 DOM 与发 layout 在同一个任务里，宿主按消息顺序处理。
+// 失败时打印种子、宿主、出错的步与到那一步为止的事件（即最短失败前缀：前面每一步都过了）。重放：BUTLER_SEED=2349 BUTLER_HOST=exact node --test test/plugins/space-butler/rules.test.mjs
 // 依据与待证实（待真机证实的顺序两种都跑）：
 //  - 有依据：place → layout 在页面里串行（geometryQueue 的 await 顺序）；screens() 只有轮询与 focus / pageshow / visibilitychange 才重读；页面重载后状态从头开始，宿主窗口留在原处。
 //  - 待证实：宿主改好窗口之后，place 的回传、innerWidth/innerHeight（视口尺寸）谁先到；place 回传可以与请求不同（被夹进屏幕）、也可能为空或失败；
@@ -636,8 +691,12 @@ test('半藏时窗口只露出 32 点：sprite 按 STRIPS 偏移，贴左贴右�
 //  - 帧图一侧：预载与显示是两个元素，load / error 都是异步事件；这里把预载的完成或失败、素材坏掉与恢复、时间流逝都当作随机送达的事件（显示端出错在设置 src 的同一步里处理，真实里是下一个任务）。
 //  - 不判：重载后到启动完成之间页面里的默认摆位（那一段只有首帧的静态图，由 R2 判）。
 // 规则：R1 页面里小人和头顶那块在视口内、半藏露出的那一条里角色像素达标；R2 每一步显示的都是有效图，加载就绪后在有限步内从占位切回角色；
-// R3 静止后窗口在屏上、命中区域对得上；R4 重读屏幕不把角色挪出它本来所在的屏。
+// R3 每一步宿主手上实际生效的命中区域都严格等于页面已应用（写进 DOM）的那份呈现算出来的（hitOf(page.at)）；静止后窗口在屏上、命中区域对得上；
+// R4 重读屏幕不把角色挪出它本来所在的屏；R7 拿到屏幕列表之前不提交窗口（不按后备屏幕摆），每次提交的窗口都在页面读到的某块屏的可见区内。
 const STEPS = 80, SETTLE = 200, SEEDS = process.env.BUTLER_SEED ? [Number(process.env.BUTLER_SEED)] : [2349, ...Array.from({ length: 99 }, (_, i) => 101 + i * 37)];
+const ALL_HOSTS = [{ name: 'clamp', clamp: true, sync: false }, { name: 'exact', clamp: false, sync: false }, { name: 'clamp+sync', clamp: true, sync: true }, { name: 'exact+sync', clamp: false, sync: true },
+  { name: 'exact+sync+view', clamp: false, sync: true, view: true }];
+const HOSTS = process.env.BUTLER_HOST ? ALL_HOSTS.filter(h => h.name === process.env.BUTLER_HOST) : ALL_HOSTS;
 const MODES = [[1440, 900], [1920, 1080], [2560, 1440], [1280, 720], [1024, 768]];
 const PANELS = [0, 44, 80, 132, 300, 700];
 const viewDir = fileURLToPath(new URL('../../../plugins/space-butler/view/', import.meta.url));
@@ -694,11 +753,11 @@ function clampToScreens(rect, screens) {
   return { x: Math.max(v.x, Math.min(rect.x, v.x + v.width - width)), y: Math.max(v.y, Math.min(rect.y, v.y + v.height - height)), width, height };
 }
 
-function createWorld(seed) {
+function createWorld(seed, host) {
   let a = seed >>> 0;
   const rand = () => { a = (a + 0x6D2B79F5) >>> 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
   const world = { screens: randomScreens(rand), host: null, view: null, hit: null, ops: [], viewports: 0, sleeping: false, staleSince: false, woke: false, page: null, trace: [],
-    clock: 0, broken: new Set(), images: [], reads: [], timers: [], flags: { waiting: false, working: false } };
+    clock: 0, broken: new Set(), images: [], reads: [], flags: { waiting: false, working: false }, violation: null };
   const pick = list => list[Math.floor(rand() * list.length)];
   world.flaky = pick([0.1, 0.25, 0.5, 1]);                                    // 这条序列里宿主不理 place 的概率（收尾时置 0）
   world.character = pick(CHARACTERS);                                          // 设置里的角色（页面靠 state 消息知道）
@@ -708,9 +767,21 @@ function createWorld(seed) {
     const page = { screens: [], butler: null, panel: 0, at: null, g: null, dirty: true, live: true, placed: null, started: false,
       character: null, known: new Set(), requested: [], firstConfig: null, first: null, flags: { waiting: false, working: false }, tick: 0, waveUntil: 0, loaded: new Set(), displayed: null, displayOk: false };
     page.paintFirst = () => { page.first = firstPaint({ sprites: page.sprites, character: page.character, view: { ...world.view } }); };   // butler.js 的 paintFirst
+    // 队列的回调里抛错会被当成 place / layout 失败吞掉：违规先记下，check() 再报。
+    const violate = message => { world.violation ??= message; };
     page.queue = geometryQueue({
-      place: rect => new Promise((resolve, reject) => { world.ops.push({ kind: 'place', rect, page, resolve, reject, applied: false }); }),
-      layout: ({ surfaces }) => new Promise(resolve => { world.ops.push({ kind: 'layout', surfaces, page, resolve }); }),
+      place: rect => new Promise((resolve, reject) => {
+        const basis = page.drawnOn ?? [];                                     // 提交的是最近画的那一帧的几何：按那一帧时页面读到的屏幕判
+        if (!basis.length) violate(`R7 手上没有屏幕列表时提交了窗口 ${JSON.stringify(rect)}（按后备屏幕摆）`);
+        else if (!basis.some(s => isOn(rect, s.visible))) violate(`R7 提交的窗口 ${JSON.stringify(rect)} 不在页面读到的任何一块屏的可见区内：${JSON.stringify(basis.map(s => s.visible))}`);
+        const op = { kind: 'place', rect, page, resolve, reject, applied: false };
+        world.ops.push(op);
+        if (host.sync) {                                                       // 宿主在调用的当下就改了窗口：此刻页面里已经画着的那份也得在新窗口里
+          applyPlace(op);
+          try { check(); } catch (error) { violate(`宿主同步应用 place ${JSON.stringify(rect)} 的当下：${error.message}`); }
+        }
+      }),
+      layout: ({ surfaces }) => new Promise(resolve => { world.hit = surfaces; world.ops.push({ kind: 'layout', surfaces, page, resolve }); }),
       view: () => ({ ...world.view }),
     });
     page.sprites = spriteLoader({                                              // 预载是一个元素，显示是另一个元素：预载的完成或失败由世界送达，显示端出错当场回退
@@ -725,21 +796,18 @@ function createWorld(seed) {
     if (world.page) world.page.live = false;
     world.page = page;
     world.staleSince = true; world.woke = false;                              // 页面还没读过屏幕
-    const fate = pick(['reply', 'reply', 'fail', 'stuck']);                   // screens() 回来、失败、或一直不回
-    startup({                                                                  // butler.js 的启动
-      first: page.paintFirst,
-      read: () => new Promise(resolve => { world.reads.push({ page, fate, done: resolve }); }),
-      timers: { setTimer: fn => { const timer = { page, fn }; world.timers.push(timer); return timer; },
-        clearTimer: timer => { const at = world.timers.indexOf(timer); if (at >= 0) world.timers.splice(at, 1); } },
-    }).then(() => { if (!page.live) return; page.butler = createButler(pickVisible(page.screens, null)); page.started = true; page.dirty = true; });
+    page.paintFirst();                                                         // butler.js 的启动：先摆首帧，再读屏幕列表
+    world.reads.push({ page, fate: pick(['reply', 'reply', 'fail', 'stuck']) }); // screens() 回来、失败、或一直不回（一直不回就等轮询或唤醒重读）
     return page;
   };
   const desk = () => pickVisible(world.page.screens, world.page.butler);
   const center = b => ({ x: b.x, y: b.foot - SIZE / 2 });
-  const readScreens = () => {                                                  // butler.js 的 readScreens
+  const readScreens = (list = world.screens) => {                              // butler.js 的 readScreens：空列表沿用上一份有效的
+    if (!list.length) return;
     const page = world.page, before = page.butler && center(page.butler), was = before && world.screens.map(s => s.visible).find(v => before.x >= v.x && before.x < v.x + v.width && before.y >= v.y && before.y < v.y + v.height);
-    page.screens = structuredClone(world.screens);
+    page.screens = structuredClone(list);
     if (page.butler) fit(page.butler, desk());
+    else { page.butler = createButler(pickVisible(page.screens, null)); page.started = true; }   // 第一次拿到非空屏幕列表才创建角色
     world.staleSince = false;
     page.dirty = true;
     const after = page.butler && center(page.butler);
@@ -753,17 +821,31 @@ function createWorld(seed) {
     const page = world.page, panel = page.panel && !page.butler.tucked ? page.panel : 0;
     page.tick++; world.clock += 16;
     ({ g: page.g, at: page.at } = paint({ sprites: page.sprites, queue: page.queue, butler: page.butler, visible: desk(), panelHeight: panel, character: page.character, state: stateOf(page), tick: page.tick }));
-    page.dirty = false;
+    page.drawnOn = page.screens; page.dirty = false;
+    page.queue.applied(page.at);
   };
   // 重载：旧页面还没生效的 place 随页面作废、已生效的留下；旧页面的图片、屏幕与计时随页面消失；新页面一创建视口就等于窗口，只有首帧的静态图，等启动完成才有角色（待真机证实：宿主是否真会丢掉旧页面未生效的 place，若不丢，
   // 重载后第一帧之前窗口可能被旧请求改掉，那一小段错位属于下一块的首帧）。
   const reload = () => {
     world.ops = world.ops.filter(op => op.kind === 'place' ? op.applied : false);
-    world.images = []; world.reads = []; world.timers = [];
+    world.images = []; world.reads = [];
     world.view = { width: world.host.width, height: world.host.height }; world.viewports = 0;
     bootPage();
   };
 
+  // 宿主应用一次 place：可能不理（回传为空或失败）；夹回屏幕（clamp）或照单应用请求的坐标（iOS）。
+  const applyPlace = op => {
+    op.applied = true;
+    const roll = rand();
+    if (roll < world.flaky * 0.6) { op.fail = 'empty'; return; }                                                  // 宿主没改窗口，回传为空
+    if (roll < world.flaky) { op.fail = 'reject'; return; }                                               // 宿主没改窗口，调用失败
+    const before = world.host;
+    world.host = host.clamp ? clampToScreens(op.rect, world.screens) : { ...op.rect };
+    // 被夹小：夹在旧窗口与请求之间（夹到比两者都小，页面无从得知，不判）；照单应用的宿主不夹。
+    if (host.clamp && roll < world.flaky + 0.25) world.host = { ...world.host, width: Math.max(Math.min(before.width, world.host.width), Math.round(world.host.width * (0.5 + rand() * 0.5))), height: Math.max(Math.min(before.height, world.host.height), Math.round(world.host.height * (0.5 + rand() * 0.5))) };
+    op.result = { ...world.host }; world.viewports++;
+    if (host.view) { world.viewports = 0; world.view = { width: world.host.width, height: world.host.height }; }
+  };
   const viewport = () => ({ x: world.host.x, y: world.host.y, width: Math.min(world.host.width, world.view.width), height: Math.min(world.host.height, world.view.height) });
   const stateStale = page => page.character !== world.character || page.flags.waiting !== world.flags.waiting || page.flags.working !== world.flags.working;
 
@@ -773,17 +855,7 @@ function createWorld(seed) {
     const add = (weight, name, run, user = false) => list.push({ weight, name, run, user });
     for (const op of world.ops) {
       if (op.kind === 'place' && !op.applied) {
-        add(3, `宿主改窗口 ${JSON.stringify(op.rect)}`, () => {
-          op.applied = true;
-          const roll = rand();
-          if (roll < world.flaky * 0.6) { op.fail = 'empty'; return; }                                                  // 宿主没改窗口，回传为空
-          if (roll < world.flaky) { op.fail = 'reject'; return; }                                               // 宿主没改窗口，调用失败
-          const before = world.host;
-          world.host = clampToScreens(op.rect, world.screens);
-          // 被夹小：夹在旧窗口与请求之间（夹到比两者都小，页面无从得知，不判）。
-          if (roll < world.flaky + 0.25) world.host = { ...world.host, width: Math.max(Math.min(before.width, world.host.width), Math.round(world.host.width * (0.5 + rand() * 0.5))), height: Math.max(Math.min(before.height, world.host.height), Math.round(world.host.height * (0.5 + rand() * 0.5))) };
-          op.result = { ...world.host }; world.viewports++;
-        });
+        add(3, `宿主改窗口 ${JSON.stringify(op.rect)}`, () => applyPlace(op));
       }
       if (op.kind === 'place' && op.applied && op.page.live && awake) {
         add(3, op.fail ? `place 回传（${op.fail === 'reject' ? '失败' : '为空'}，宿主保留旧窗口）` : 'place 回传', () => {
@@ -795,7 +867,7 @@ function createWorld(seed) {
       }
       if (op.kind === 'place' && op.applied && !op.page.live) add(1, '（旧页面的 place 回传，丢弃）', () => world.ops.splice(world.ops.indexOf(op), 1));
       if (op.kind === 'layout' && (op.page.live ? awake : true)) {
-        add(3, 'layout 完成', () => { world.ops.splice(world.ops.indexOf(op), 1); if (op.page.live) { world.hit = op.surfaces; op.resolve(); op.page.dirty = true; } });
+        add(3, 'layout 回包', () => { world.ops.splice(world.ops.indexOf(op), 1); if (op.page.live) { op.resolve(); op.page.dirty = true; } });
       }
     }
     if (world.viewports > 0 && awake) add(3, '视口尺寸生效', () => { world.viewports = 0; world.view = { width: world.host.width, height: world.host.height }; world.page.dirty = true; });
@@ -809,11 +881,11 @@ function createWorld(seed) {
       }
       for (const op of world.reads) {
         if (op.fate === 'stuck') continue;                                      // screens() 一直不回：页面只能靠超时往下走
-        add(3, op.fate === 'fail' ? 'screens() 失败' : 'screens() 回复', () => { world.reads.splice(world.reads.indexOf(op), 1); if (op.fate === 'reply') readScreens(); op.done(); });
+        add(3, op.fate === 'fail' ? 'screens() 失败' : 'screens() 回复', () => { world.reads.splice(world.reads.indexOf(op), 1); if (op.fate === 'reply') readScreens(); });
       }
-      for (const timer of world.timers) add(2, '启动等屏幕列表的计时到', () => { world.timers.splice(world.timers.indexOf(timer), 1); timer.fn(); });
       add(2, '时间过去', () => { world.clock += pick([500, 2000, 10000, 40000]); world.page.dirty = true; });
-      add(1, '3 秒轮询 screens', readScreens);
+      add(1, '3 秒轮询 screens', () => readScreens());
+      add(1, '3 秒轮询 screens（返回 []）', () => readScreens([]));
       if (page.started) {
         add(8, 'rAF 帧', frame);
         add(2, '拖动', () => {
@@ -864,6 +936,9 @@ function createWorld(seed) {
   const realFrame = () => world.page.started && wanted(world.page) !== null && world.page.sprites.src === wanted(world.page);
   const check = () => {
     const page = world.page, view = viewport();
+    assert.ok(!world.violation, world.violation);
+    // R3：页面画过一帧之后，每一步宿主手上实际生效的命中区域都严格等于页面此刻已应用的那份呈现算出来的。
+    if (page.at) assert.deepEqual(world.hit, hitOf(page.at), `R3 宿主手上的命中区域与页面已应用的呈现 ${JSON.stringify(page.at)} 不一致`);
     // R2：每一步显示的都是有效图——有图、不是加载失败的图、真实帧必须是已经预载好的；首帧（页面一创建）起就是这样。
     assert.ok(page.displayed, 'R2 <img> 的 src 是空的：没有显示任何图');
     // R6：首次配置到达的那一步里（还没有任何一帧 rAF），就已经请求了该角色 idle 的第一帧；不管那时屏幕列表回了没有、页面启动了没有。
@@ -931,9 +1006,9 @@ function createWorld(seed) {
 }
 
 // 随机的 STEPS 步之后不再有用户操作和换屏，把还没送达的事件都送完、再轮询一次屏幕，系统静止下来就会判 R3。
-async function runSequence(seed) {
-  const { world, rand, events, check, boot, quiet, realFrame, wanted } = createWorld(seed);
-  const fail = (step, message) => new Error(`种子 ${seed}，${step ? `第 ${step} 步出错：` : ''}${message}\n到这一步为止的事件（最短失败前缀）：\n${world.trace.join('\n')}\n重放：BUTLER_SEED=${seed} node --test test/plugins/space-butler/rules.test.mjs`);
+async function runSequence(seed, host) {
+  const { world, rand, events, check, boot, quiet, realFrame, wanted } = createWorld(seed, host);
+  const fail = (step, message) => new Error(`种子 ${seed}（宿主 ${host.name}），${step ? `第 ${step} 步出错：` : ''}${message}\n到这一步为止的事件（最短失败前缀）：\n${world.trace.join('\n')}\n重放：BUTLER_SEED=${seed} BUTLER_HOST=${host.name} node --test test/plugins/space-butler/rules.test.mjs`);
   try { boot(); check(); } catch (error) { throw Object.assign(fail(0, `启动时：${error.message}`), { cause: error }); }
   for (let step = 1; step <= STEPS + SETTLE; step++) {
     const settling = step > STEPS;
@@ -946,11 +1021,11 @@ async function runSequence(seed) {
     try { chosen.run(); await flush(); check(); } catch (error) { throw Object.assign(fail(step, error.message), { cause: error }); }
   }
   const page = world.page;
-  throw fail(0, !page.started ? 'R2 页面一直没有启动（screens() 不回时应靠超时往下走）'
+  throw fail(0, !page.started ? 'R2 页面一直没有启动（screens() 不回时应靠轮询或唤醒重读后往下走）'
     : page.sprites.src !== wanted(page) && !world.images.length ? `R2 素材都恢复、帧图都加载完了，页面仍显示 ${label(page.sprites.src)}，没有切回 ${wanted(page)}`
       : '送完所有事件后系统一直没有静止下来');
 }
 
-test(`随机事件序列（${SEEDS.length} 条 × ${STEPS} 步）：页面摆位始终在实际视口内，静止后窗口在屏上、命中区域对得上`, async () => {
-  for (const seed of SEEDS) await runSequence(seed);
+test(`随机事件序列（${SEEDS.length} 条 × ${STEPS} 步 × 宿主 ${HOSTS.map(h => h.name).join('、')}）：页面摆位始终在实际视口内，命中区域就是画出的那份，静止后窗口在屏上`, async () => {
+  for (const host of HOSTS) for (const seed of SEEDS) await runSequence(seed, host);
 });

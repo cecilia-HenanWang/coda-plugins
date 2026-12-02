@@ -5,8 +5,8 @@ import { frameLoop } from 'coda-view://lib/v1/loop.js';
 import { listenGestures } from 'coda-view://lib/v1/gestures.js';
 import { Bridge } from 'coda-view://lib/v1/bridge.js';
 import { listNodes } from './list.js';
-import { SIZE, spriteState, spriteLoader, startup, firstPaint, configArrived, createButler, settle, fit, carry, tuck, untuck, panelWidth, prepareFlow, pickVisible, rereadsScreens,
-  tapAction, draftTarget, isSubmit, canRestore, isRestore, badgeOf, geometryQueue, paint } from './rules.js';
+import { SIZE, spriteState, spriteLoader, firstPaint, configArrived, createButler, settle, fit, carry, tuck, untuck, panelWidth, prepareFlow, pickVisible, rereadsScreens,
+  tapAction, draftTarget, isSubmit, canRestore, isRestore, inputFocus, badgeOf, geometryQueue, paint } from './rules.js';
 
 const coda = window.coda, phone = coda.platform === 'ios';
 const $ = id => document.getElementById(id);
@@ -36,8 +36,9 @@ function paintFirst() {
   $('butler').style.left = `${at.x}px`; $('butler').style.top = `${at.y}px`;
 }
 async function readScreens() {
-  try { screens = await coda.screens(); } catch { return; }
+  try { const list = await coda.screens(); if (!list.length) return; screens = list; } catch { return; }   // 空列表或失败：沿用上一份有效的，不退回后备屏幕
   if (butler) fit(butler, desk());                  // 可见区变了（横竖屏、换屏、唤醒）：脚底与半藏的位置夹回当前屏的可见区
+  else start();                                     // 第一次拿到非空屏幕列表才创建角色；之前宿主的窗口原样不动，只有首帧那一张
 }
 
 // MARK: 头顶那块
@@ -73,7 +74,8 @@ function restore() {
   ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
 }
 
-const open = panel => { ui.panel = panel; ui.error = null; ui.busy = false; ui.force = false; ui.reused = false; ui.settingsOpen = false; renderPanel(); if (panel === 'input') $('text').focus(); };
+const focusing = inputFocus();                     // 输入框在气泡第一次实际可见的那一帧才聚焦（打开时它还随 #panel 藏着）
+const open = panel => { ui.panel = panel; ui.error = null; ui.busy = false; ui.force = false; ui.reused = false; ui.settingsOpen = false; renderPanel(); focusing.open(panel); };
 const close = () => { if (ui.panel) { ui.panel = null; renderPanel(); } };
 
 // MARK: 画与提交
@@ -104,6 +106,8 @@ function draw() {
     if (ui.panel === 'input') $('text').style.maxHeight = `${Math.max(30, at.bubble.height - 16)}px`;
     $('caret').style.left = `${at.caret.x - 5}px`; $('caret').style.top = `${at.caret.y - 5}px`;
   }
+  queue.applied(at);                                                      // 画好了才提交：place 与命中区域都按这一份
+  if (focusing.frame(panel, at.bubble)) $('text').focus();
 }
 
 // MARK: 用户的手
@@ -143,20 +147,6 @@ const menu = () => {
   if (butler.tucked) untuck(butler, desk());
   if (ui.panel === 'menu') close(); else open('menu');
 };
-
-listenGestures({
-  tap, two: menu, long: menu,
-  drag: {
-    start(p) {
-      if (fromPanel) return;
-      const s = screenPoint(p);
-      close();
-      if (butler.tucked) { butler.x = s.x; butler.tucked = null; hold = { dx: 0, dy: s.y - butler.foot }; } else hold = { dx: s.x - butler.x, dy: s.y - butler.foot };
-    },
-    move(p) { if (hold) carry(butler, hold, screenPoint(p), desk()); },
-    end() { if (hold) { hold = null; settle(butler, desk()); } },
-  },
-}, { longMs: 450 });
 
 $('text').addEventListener('input', () => { fitText(); measure = true; });
 $('text').addEventListener('keydown', event => {
@@ -217,8 +207,26 @@ setInterval(readScreens, 3000);
 for (const name of ['focus', 'pageshow', 'visibilitychange']) {
   addEventListener(name, () => { if (rereadsScreens(name, document.visibilityState)) readScreens(); });
 }
-// hello 先发，不等屏幕列表；首帧也不等屏幕列表与第一轮 rAF，先摆一张有效的静态图；屏幕列表失败或迟迟不回就按 FALLBACK_VISIBLE 往下走。
+// 角色、手势与帧循环：拿到非空屏幕列表之后才有（见 readScreens）。在那之前宿主的窗口不动、手势不注册，页面里只有首帧那一张。
+function start() {
+  butler = createButler(desk(), { phone });
+  listenGestures({
+    tap, two: menu, long: menu,
+    drag: {
+      start(p) {
+        if (fromPanel) return;
+        const s = screenPoint(p);
+        close();
+        if (butler.tucked) { butler.x = s.x; butler.tucked = null; hold = { dx: 0, dy: s.y - butler.foot }; } else hold = { dx: s.x - butler.x, dy: s.y - butler.foot };
+      },
+      move(p) { if (hold) carry(butler, hold, screenPoint(p), desk()); },
+      end() { if (hold) { hold = null; settle(butler, desk()); } },
+    },
+  }, { longMs: 450 });
+  frameLoop(() => { tick += 1; draw(); });
+}
+
+// hello 先发，不等屏幕列表；首帧也不等屏幕列表与第一轮 rAF，先摆一张有效的静态图。屏幕列表失败或迟迟不回就一直停在首帧，等轮询或唤醒重读。
 bridge.send({ type: 'hello' });
-await startup({ first: paintFirst, read: readScreens, timers: { setTimer: setTimeout, clearTimer: clearTimeout } });
-butler = createButler(desk(), { phone });
-frameLoop(() => { tick += 1; draw(); });
+paintFirst();
+readScreens();
