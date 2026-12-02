@@ -50,14 +50,15 @@
 - **群 ID**：`grp:` 加 SHA-256(`friend-chat:group:1\n` + 规范化 JSON `{ author, machine, nonce }`) 的前 32 位 hex，`nonce` 是 16～64 位小写 hex；不依赖任何事件，创建前就能算出。
 - **资格事件**（`create`、`admit`、`join`、`leave`）：种类 `friend-chat/group-event`，记录 ID `<群 ID>/m/<seq>`，记录体 `{ v: 1, group, seq, prevHash, type, sentAt, … }`。每个作者一条只含资格事件、从 1 起连续的自签链，`prevHash` 是本人上一条资格事件签名原件（`author/kind/id/version/body/sig/cert`）规范化 JSON 的 SHA-256。`create` 带 `nonce`、`title`；`admit` 带 `invitee`、`inviteeMachine`、`afterLeaveHash`；`join` 带 `admitHash`；`leave` 带 `lastEventSeq`。
 - **内容事件**（`text`、`profile`）：同一种类，记录 ID `<群 ID>/e/<termSeq>/<seq>`，记录体 `{ v: 1, group, seq, termHash, type, sentAt, … }`，不进资格链。`termHash` 是签发者这一任期的 `create`/`join` 的哈希，`termSeq` 是它在资格链上的 seq，`seq` 是任期内递增的正整数；`text` 带 `text`（≤ 16 KiB），`profile` 带 `title`、`revision`。所以过滤掉任何一条 `text` 都不会让资格链或别的事件断开。
+- **加好友事件**（`friend-request`、`friend-invite`）：同为内容事件（同样的记录 ID、`termHash`、去重与退群封存），但不是聊天内容，不进会话消息、`localSeq` 与未读，只进只读索引。`friend-request` 恰带 `to`、`toMachineKey`、`requestId`（小写 UUIDv4）、`expires`（不晚于签发后 24 小时）、`sealedRequest`：申请人签的 `friend-chat/friend-invite-request` 原件，经 X25519 + HKDF-SHA256（`info` 为 `friend-chat/sealed-request/v1`）+ AES-256-GCM 封给目标的收件公钥，`{ v: 1, epk, salt, nonce, ciphertext, tag }`，附加认证数据绑定 `{ v: 1, group, termHash, requester, target, requestId, inboxPublicKey }`。`friend-invite` 恰带 `to`、`requestId`、`expires`、`envelope`：主仓的 EnvelopeV1 邀请封套，其 header 的 `requestId`、`expectedAuthor`、`issuerAuthor`、`expires` 须分别等于事件的 `requestId`、`to`、作者、`expires`。
 - **资格只看各人自己的资格链前缀**：`create` / `join` 入群、`leave` 退群都只能本人签；`admit` 的效力看邀请人签发它时是否在任期内，邀请人之后退群不连坐；一条邀请只能用一次；首次入群锁定签名机器，之后换机器签的一律拒收。
 - **重入须用退群之后签的邀请**：`admit.afterLeaveHash` 首次邀请为 `null`，重入时须等于受邀人最近一次 `leave` 的哈希；在职时预测不出将来的 `leave`，所以预签不出能重入的邀请。
 - **退群封存内容**：`leave.lastEventSeq` 是本任期发出的最后一条内容 seq（没有为 0）。之后只补收 `seq ≤ lastEventSeq` 的历史内容，超出的拒收；超出的若先于 `leave` 到，`leave` 落地后作废、不显示也不导出。
 - 同一批事件不论到达顺序，入账与可见结果都一样；缺前置（上一条资格事件、所引 `admit`、内容的任期）的进每群至多 512 条的待决池，前置落地后级联重检。同一资格 seq（或同一任期的内容 seq）另一条原件按首见为准拒收，记为冲突。
 - **群名**：未作废的 `profile` 里 `revision` 最高者胜，同 `revision` 取哈希字典序最大者；没有时用 `create` 的。
-- **邻居快照**：种类 `friend-chat/group-neighbors`，记录 ID `<群 ID>/neighbors`，`{ v: 1, group, type: 'neighbors', termHash, seq, updatedAt, peers }`；只收活跃成员锁定机器签的、属于其当前任期的，每人只留 `seq` 最高的一条，不进永久日志，退群即清，重入后旧任期的一律拒收。
-- **拉黑只影响读**：验收不看拉黑；对外同步页跳过被拉黑者的 `text`、资格链完整照给，游标照样推进过跳过的；读消息隐藏被拉黑者的发言，跨空洞凑满一页；会话 `head` 单独记在 `state.json` 的 `headSeq`（见下）。
-- **落盘**：`roots/<个人身份的哈希>/groups/<群的哈希>/events.ndjson` 每条已验收原件一行、只追加，重启重放恢复同样的 `localSeq`；末尾半截行按原始字节起点截掉，其余完整行必须直接入账，否则报带行号的损坏错误。`state.json`（邻居快照、同步元数据与 `headSeq`）临时文件加 rename 原子替换。一批写入中任一步失败，日志截回这批之前，内存从磁盘重建。
+- **邻居快照**：种类 `friend-chat/group-neighbors`，记录 ID `<群 ID>/neighbors`，`{ v: 1, group, type: 'neighbors', termHash, seq, updatedAt, peers, inboxPublicKey? }`（`inboxPublicKey` 是本机持群后端的 X25519 收件公钥，无填充规范 base64url 的 32 字节；旧快照没有）；只收活跃成员锁定机器签的、属于其当前任期的，每人只留 `seq` 最高的一条，不进永久日志，退群即清，重入后旧任期的一律拒收。
+- **拉黑只影响读**：验收不看拉黑；对外同步页跳过被拉黑者的 `text`、`friend-request`、`friend-invite`，资格链完整照给，游标照样推进过跳过的；读消息隐藏被拉黑者的发言，跨空洞凑满一页；会话 `head` 单独记在 `state.json` 的 `headSeq`（见下）。
+- **落盘**：`roots/<个人身份的哈希>/groups/<群的哈希>/events.ndjson` 每条已验收原件一行、只追加，重启重放恢复同样的 `localSeq`；末尾半截行按原始字节起点截掉，其余完整行必须直接入账，否则报带行号的损坏错误。`state.json`（邻居快照、同步元数据与 `headSeq`）临时文件加 rename 原子替换。加好友的私密状态（长期收件密钥对、发出与收到的申请，发出的带一次性收件私钥，结案即删）另存 `roots/<个人身份的哈希>/friend-add-secrets.json`（0600），不进事件日志与 `state.json`。一批写入中任一步失败，日志截回这批之前，内存从磁盘重建。
 
 ## 群聊会话（`coda/session@1`）
 

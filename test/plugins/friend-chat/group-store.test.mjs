@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { after, before, mock, test } from 'node:test';
 import { deriveGroupId, eventHash, signerOf } from '../../../plugins/friend-chat/lib/group-events.mjs';
 import { createGroupStore } from '../../../plugins/friend-chat/lib/group-store.mjs';
+import { generateX25519KeyPair, publicKeyOf, sealFriendInviteEnvelope, sealFriendRequest } from '../../../plugins/friend-chat/lib/group-seal.mjs';
 import { createStore, storedRoots } from '../../../plugins/friend-chat/lib/store.mjs';
 import { dmConversationId } from '../../../plugins/friend-chat/lib/identity.mjs';
 import { GROUP, KA, KB, KD, KX, MB, MX, NONCE, actor, chain } from './group-fixtures.mjs';
@@ -211,4 +212,97 @@ test('会话 head 落盘且只增不减：被拉黑者的新消息不推进，�
   const again = createGroupStore(stateDir, SELF);
   assert.equal(await again.head(GROUP), '6');
   assert.equal((await again.info(GROUP)).texts, 6);
+});
+
+test('加好友私密状态：独立 0600 文件、懒建收件密钥并重启复用、可轮换；申请结案后私钥从磁盘消失；不进事件日志与 state.json', async () => {
+  let clock = 1000;
+  const stateDir = await fresh(), store = createGroupStore(stateDir, SELF, { now: () => clock });
+  const path = join(stateDir, 'roots', digest(SELF), 'friend-add-secrets.json');
+  const key = await store.inboxKey();
+  assert.equal(publicKeyOf(key.privateKey), key.publicKey);
+  assert.deepEqual(await store.inboxKey(), key);
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  const once = generateX25519KeyPair(), requestId = 'aaaaaaaa-2222-4333-8444-555555555555';
+  await store.saveOutgoingRequest({ requestId, group: GROUP, targetAuthor: KB, targetMachineKey: MB, recipientPublicKey: once.publicKey, recipientPrivateKey: once.privateKey, expires: 9e12, status: 'sent' });
+  clock = 2000;
+  const saved = await store.saveOutgoingRequest({ requestId, linkId: 'link-1' });
+  assert.equal(saved.createdAt, 1000);
+  assert.equal(saved.updatedAt, 2000);
+  assert.equal(saved.recipientPrivateKey, once.privateKey);
+  await store.saveIncomingRequest({ requestId, group: GROUP, requester: KB, requesterMachineKey: MB, requestRecord: { id: requestId }, expires: 9e12, status: 'pending' });
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  assert.ok((await readFile(path, 'utf8')).includes(once.privateKey));
+  assert.deepEqual((await readdir(join(stateDir, 'roots', digest(SELF)))).sort(), ['friend-add-secrets.json'], '没有残留的临时文件，也没建群目录');
+
+  // 重启：收件密钥与两类申请原样恢复。
+  const reopened = createGroupStore(stateDir, SELF, { now: () => clock });
+  assert.deepEqual(await reopened.inboxKey(), key);
+  assert.deepEqual(await reopened.outgoingRequests(), await store.outgoingRequests());
+  assert.deepEqual((await reopened.incomingRequests())[requestId], { requestId, group: GROUP, requester: KB, requesterMachineKey: MB, requestRecord: { id: requestId }, expires: 9e12, status: 'pending', receivedAt: 2000, updatedAt: 2000 });
+
+  // 结案：私钥立即销毁并落盘，磁盘上不留痕。
+  clock = 3000;
+  const closed = await reopened.closeOutgoingRequest(requestId, 'accepted');
+  assert.equal(closed.status, 'accepted');
+  assert.equal(closed.updatedAt, 3000);
+  assert.ok(!('recipientPrivateKey' in closed));
+  const text = await readFile(path, 'utf8');
+  assert.ok(!text.includes(once.privateKey));
+  assert.ok(!('recipientPrivateKey' in JSON.parse(text).outgoingRequests[requestId]));
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  assert.equal(await reopened.closeOutgoingRequest('aaaaaaaa-2222-4333-8444-666666666666', 'expired'), null);
+
+  // 结案后重试原来的保存：报 invalid_state，私钥与活动状态都回不来，内存与磁盘都一样。
+  const original = { requestId, group: GROUP, targetAuthor: KB, targetMachineKey: MB, recipientPublicKey: once.publicKey, recipientPrivateKey: once.privateKey, expires: 9e12, status: 'sent' };
+  await assert.rejects(reopened.saveOutgoingRequest(original), { code: 'invalid_state' });
+  await assert.rejects(reopened.saveOutgoingRequest({ requestId, status: 'sent' }), { code: 'invalid_state' });
+  assert.deepEqual((await reopened.outgoingRequests())[requestId], closed);
+  assert.ok(!(await readFile(path, 'utf8')).includes(once.privateKey));
+
+  // 上次写入中断遗留的临时副本（含已销毁的私钥）：重启后第一次读私密状态即删掉，结案照常，磁盘上再无私钥。
+  const stale = join(stateDir, 'roots', digest(SELF), 'friend-add-secrets.json.99999.7.tmp');
+  await writeFile(stale, JSON.stringify({ outgoingRequests: { [requestId]: original } }), { mode: 0o600 });
+  const restarted = createGroupStore(stateDir, SELF, { now: () => clock });
+  assert.equal((await restarted.closeOutgoingRequest(requestId, 'canceled')).status, 'canceled');
+  assert.deepEqual(await readdir(join(stateDir, 'roots', digest(SELF))), ['friend-add-secrets.json']);
+  assert.ok(!(await readFile(path, 'utf8')).includes(once.privateKey));
+  await assert.rejects(restarted.saveOutgoingRequest(original), { code: 'invalid_state' });
+
+  // 轮换：换新密钥并落盘，重启后是新的。
+  const rotated = await reopened.rotateInboxKey();
+  assert.notEqual(rotated.publicKey, key.publicKey);
+  assert.deepEqual(await createGroupStore(stateDir, SELF).inboxKey(), rotated);
+  await assert.rejects(reopened.saveIncomingRequest({}), { code: 'invalid_input' });
+
+  // 群事件照常落盘，私密状态不进 events.ndjson 与 state.json。
+  const { records, b } = chain();
+  await reopened.ingest(GROUP, items([...records, { ...b.neighbors([KA]), body: { ...b.neighbors([KA]).body, inboxPublicKey: rotated.publicKey } }]));
+  for (const name of ['events.ndjson', 'state.json']) {
+    const content = await readFile(join(groupDir(stateDir), name), 'utf8');
+    assert.ok(!content.includes(rotated.privateKey) && !content.includes(key.privateKey), name);
+  }
+});
+
+test('加好友事件经存储：入账落盘、重启重放后只读索引与收件公钥一致，消息页、head 与 text 计数不受影响', async () => {
+  const stateDir = await fresh(), store = createGroupStore(stateDir, SELF), { records, a, b } = chain(), inbox = generateX25519KeyPair();
+  await store.ingest(GROUP, items(records));
+  const before = { texts: await store.readTexts(GROUP, { limit: 100 }), head: await store.head(GROUP), count: (await store.info(GROUP)).texts };
+  const requestId = 'aaaaaaaa-2222-4333-8444-555555555555', expires = 1 + 86_400_000;
+  const request = b.sign('friend-request', { to: KA, toMachineKey: a.machine, requestId, expires,
+    sealedRequest: sealFriendRequest({ id: requestId, author: KB }, { group: GROUP, termHash: b.term.hash, requester: KB, target: KA, requestId, inboxPublicKey: inbox.publicKey }) });
+  const invite = a.sign('friend-invite', { to: KB, requestId, expires, envelope: sealFriendInviteEnvelope({ control: 'c', authKey: 'k', scope: 's', peerNode: 'p', bindingToken: 't' },
+    { requestId, expectedAuthor: KB, issuerAuthor: KA, issuerMachine: 'm', scope: 's', expires, recipientPublicKey: generateX25519KeyPair().publicKey }) });
+  const neighbors = b.neighbors([KA]);
+  neighbors.body.inboxPublicKey = inbox.publicKey;
+  assert.deepEqual((await store.ingest(GROUP, items([request, invite, neighbors]))).map(r => r.status), ['accepted', 'accepted', 'accepted']);
+  const check = async one => {
+    assert.deepEqual((await one.friendEvents(GROUP)).map(e => e.record), [request, invite]);
+    assert.equal(await one.inboxPublicKey(GROUP, KB), inbox.publicKey);
+    assert.deepEqual(await one.readTexts(GROUP, { limit: 100 }), before.texts);
+    assert.equal(await one.head(GROUP), before.head);
+    assert.equal((await one.info(GROUP)).texts, before.count);
+    assert.deepEqual((await one.friendEvents(GROUP, { blocked: new Set([KB]) })).map(e => e.record), [invite]);
+  };
+  await check(store);
+  await check(createGroupStore(stateDir, SELF));
 });
