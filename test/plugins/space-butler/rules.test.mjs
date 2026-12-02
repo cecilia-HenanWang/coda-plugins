@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { alphaOf } from '../../../scripts/space-butler-strips.mjs';
-import { SIZE, PAD, REVEAL, TUCK_AT, SAFE, BUBBLE_W, CARET, CHAR_H, MAX_SURFACES, SETTINGS_HINT, CHARACTERS, STATES, FRAMES, PERIOD, PLACEHOLDER, MIN_REVEAL_FILL, STRIPS,
+import { SIZE, PAD, REVEAL, TUCK_AT, SAFE, BUBBLE_W, CARET, CHAR_H, DOCK_W, MAX_SURFACES, SETTINGS_HINT, CHARACTERS, STATES, FRAMES, PERIOD, PLACEHOLDER, MIN_REVEAL_FILL, STRIPS,
   RETRY_FIRST, RETRY_MAX, paint, firstPaint, configArrived, spriteFrame, spriteState, spriteLoader, placeholder, isPlaceholder, retryAfter, stripOf, createButler, settle, fit, carry, tuck, untuck,
   windowFor, panelWidth, prepareFlow, surfaces, hitSurfaces, tapAction, inputFocus, draftTarget, isSubmit, canRestore, isRestore, preparedOutcome, badgeOf, menuModel, geometryQueue,
   pickVisible, rereadsScreens, landing, hitOf, present, startup, FALLBACK_VISIBLE, dragTarget, firstScreen, anchorOf, pointerOf, isRect } from '../../../plugins/space-butler/view/rules.js';
@@ -60,7 +60,8 @@ test('可见区变了（iPhone 横竖屏）：脚底与半藏的纵向位置夹�
   assert.ok(pet.foot <= 390 - PAD && pet.foot >= SIZE);
   const g = windowFor(pet, landscape);
   assert.ok(g.rect.y >= 0 && g.rect.y + g.rect.height <= 390 + PAD);
-  assert.equal(g.rect.x, 844 - REVEAL, '半藏贴着新的右边');
+  assert.equal(g.rect.x + g.rect.width, 844, '贴边窗口贴着新的右边');
+  assert.equal(g.rect.x + g.clip.x + REVEAL, 844, '露出的那一条贴着新的右边');
   const standing = at(1200, 800);
   fit(standing, { x: 0, y: 0, width: 844, height: 390 });
   assert.deepEqual([standing.x, standing.foot, standing.tucked], [844 - SIZE / 2, 390 - PAD, null]);
@@ -95,13 +96,14 @@ test('拖到离左右边不到阈值就半藏，只露出一条；远处不藏',
   const clamped = carry(at(0, 0), { dx: 0, dy: 0 }, { x: 99999, y: -50 }, visible);
   assert.deepEqual([clamped.x, clamped.foot], [1440 - SIZE / 2, visible.y + SIZE]);
   const left = windowFor(at(SIZE / 2, 600, 'left'), visible), right = windowFor(at(1440 - SIZE / 2, 600, 'right'), visible);
-  assert.deepEqual(left.rect, { x: 0, y: 600 - SIZE, width: REVEAL, height: SIZE });
-  assert.deepEqual(right.rect, { x: 1440 - REVEAL, y: 600 - SIZE, width: REVEAL, height: SIZE });
+  assert.deepEqual(left.rect, { x: 0, y: 600 - SIZE, width: DOCK_W, height: CHAR_H }, '贴边窗口一边贴住屏幕边');
+  assert.deepEqual(right.rect, { x: 1440 - DOCK_W, y: 600 - SIZE, width: DOCK_W, height: CHAR_H });
   assert.ok(REVEAL >= 28 && REVEAL <= 36);
-  assert.equal(left.rect.x + left.sprite + SIZE, REVEAL, '左半藏露出角色的右侧');
+  assert.deepEqual(left.clip, { x: 0, y: 0, width: REVEAL, height: SIZE }, '左半藏只露出贴左边的那一条');
+  assert.deepEqual(right.clip, { x: DOCK_W - REVEAL, y: 0, width: REVEAL, height: SIZE }, '右半藏只露出贴右边的那一条');
   assert.equal(windowFor(at(SIZE / 2, 600, 'left'), visible, 80).bubble, null, '半藏时没有头顶那块');
-  const strip = hitSurfaces({ ...left, tucked: 'left' });
-  assert.deepEqual(strip, [{ id: 'butler', x: 0, y: 0, width: REVEAL, height: SIZE }]);
+  assert.deepEqual(hitSurfaces({ ...left, tucked: 'left' }), [{ id: 'butler', x: 0, y: 0, width: REVEAL, height: SIZE }], '只有那一条可点，其余透明处穿过去');
+  assert.deepEqual(hitSurfaces({ ...right, tucked: 'right' }), [{ id: 'butler', x: DOCK_W - REVEAL, y: 0, width: REVEAL, height: SIZE }]);
 });
 
 test('轻点露出部分探出到安全位置；菜单「收起到边缘」按所在半区贴边', () => {
@@ -346,7 +348,7 @@ test('启动：screens() 没回、失败或返回 [] 都不创建角色、忽略
   assert.ok(boot.butler.x <= landscape.width - SIZE / 2 && boot.butler.foot <= landscape.height - PAD, '横过来后脚底夹回新的可见区');
 });
 
-test('iPhone（宿主照单应用坐标）：screens() 先失败、再返回 []、最后回来，启动 → 半藏放置 → 轻点展开，提交的每个窗口都在真实屏幕的可见区内', async () => {
+test('iPhone（宿主照单应用坐标）：screens() 先失败、再返回 []、最后回来，启动 → 半藏放置 → 轻点展开（不再发 place），提交的每个窗口都在真实屏幕的可见区内', async () => {
   const phoneVisible = { x: 0, y: 47, width: 390, height: 763 }, phoneScreens = [{ main: true, frame: { x: 0, y: 0, width: 390, height: 844 }, visible: phoneVisible }];
   let window = { x: 358, y: 500, width: REVEAL, height: SIZE };              // 宿主保留着上次半藏在右边的窄窗口，视口就是它
   const places = [];
@@ -354,7 +356,8 @@ test('iPhone（宿主照单应用坐标）：screens() 先失败、再返回 []�
   const boot = startup({ phone: true }), project = { status: 'ready' };
   let started = false;
   const read = list => { if (boot.read(list) === 'start') started = true; };      // butler.js 的 readScreens：返回 start 才有帧循环
-  const frames = async n => { for (let i = 0; started && i < n; i++) { const { at } = present(queue, boot.butler, boot.desk, 0); queue.applied(at); await queue.idle; } };
+  let drawn = null;
+  const frames = async n => { for (let i = 0; started && i < n; i++) { drawn = present(queue, boot.butler, boot.desk, 0).at; queue.applied(drawn); await queue.idle; } };
   const tap = boot.gestures({ tap: () => {                                     // butler.js 的 tap：按 tapAction 的结果做（iPhone 没有气泡）
     if (tapAction({ phone: true, tucked: boot.butler.tucked, panel: null, project }) === 'untuck') untuck(boot.butler, boot.desk);
   } }).tap;
@@ -364,10 +367,11 @@ test('iPhone（宿主照单应用坐标）：screens() 先失败、再返回 []�
   assert.deepEqual(places, [], 'screens() 失败或返回 []：不按后备屏幕提交窗口');
   read(phoneScreens); await frames(3);
   assert.equal(places.length, 1, '启动：提交半藏的窗口');
-  assert.equal(places[0].width, REVEAL, '启动时半藏在右边');
+  assert.deepEqual([places[0].x + places[0].width, places[0].width], [phoneVisible.width, DOCK_W], '启动时半藏在右边的贴边窗口');
+  assert.equal(drawn.tucked, 'right');
   tap(); await frames(3);
-  assert.equal(places.length, 2, `轻点之后提交了第二个窗口（提交了 ${places.length} 次）`);
-  assert.equal(places[1].width, SIZE + 2 * PAD, '第二个窗口是展开后的');
+  assert.equal(places.length, 1, `轻点展开只在页面里换摆位与命中区域，不发 place（提交了 ${places.length} 次）`);
+  assert.deepEqual([drawn.tucked, drawn.sprite], [null, { x: PAD, y: 0 }], '展开到贴边窗口里探出的位置');
   for (const rect of places) assert.ok(isOnVisible(rect), `窗口 ${JSON.stringify(rect)} 出了 iPhone 屏幕的可见区 ${JSON.stringify(phoneVisible)}`);
 });
 
@@ -443,7 +447,7 @@ test('扩窗先提交、视口生效后才挪页面；缩窗先挪好再提交�
   gates[2].resolve(clamped); state.seen = sizeOf(clamped); await flush();
   assert.deepEqual(queue.actual, clamped);
   const squeezed = step(queue, small);
-  assert.ok(squeezed.tucked, '视口放不下整只小人：按半藏呈现');
+  assert.equal(squeezed.shown, null, '视口放不下整只小人：先藏着，不画半截');
   await flush();
   assert.ok(insideSize(layouts.at(-1), sizeOf(clamped)), '命中区域在实际视口内');
 });
@@ -528,7 +532,7 @@ test('place 回传为空：沿用已确认的旧窗口，命中区域始终跟�
   assert.equal(failing.queue.actual, null);
 });
 
-test('缩窗失败（向左半藏）：页面恢复成与旧窗口、旧命中区域配套的那份，目标仍待提交，之后重试成功再缩', async () => {
+test('向左半藏的提交失败：页面恢复成与旧窗口、旧命中区域配套的那份，目标仍待提交，之后重试成功再半藏', async () => {
   const { gates, layouts, state, queue } = setup({ width: 144, height: 136 });
   const standing = { ...windowFor(at(300, 600), visible, 0), tucked: null }, left = { ...windowFor(at(SIZE / 2, 600, 'left'), visible), tucked: 'left' };
   const home = { sprite: { x: standing.sprite, y: standing.foot.y - SIZE }, tucked: null };
@@ -536,7 +540,8 @@ test('缩窗失败（向左半藏）：页面恢复成与旧窗口、旧命中�
   const oldHit = layouts.at(-1);
   const out = step(queue, left);                                              // 缩窗在飞：先摆到新旧视口都容得下的位置
   await flush();
-  assert.equal(out.tucked, 'left');
+  assert.equal(out.tucked, null, '窗口原点还没挪到贴边处：先整只摆在新旧视口都容得下的位置，不画半藏条');
+  assert.ok(out.sprite.x >= 0 && out.sprite.x + SIZE <= standing.rect.width);
   assert.deepEqual(layouts.at(-1), hitOf(out), '缩窗：先提交安全摆位的命中区域');
   assert.deepEqual(gates[1].rect, left.rect);
   gates[1].resolve(null); await flush();                                      // 宿主保留旧窗口，没有回传
@@ -550,7 +555,7 @@ test('缩窗失败（向左半藏）：页面恢复成与旧窗口、旧命中�
   const retry = step(queue, left);                                             // 再下一帧：目标仍待提交，重试
   await flush();
   assert.equal(gates.length, 3);
-  assert.equal(retry.tucked, 'left', '重试在飞：又先摆到新旧视口都容得下的位置');
+  assert.equal(retry.tucked, null, '重试在飞：又先摆到新旧视口都容得下的位置');
   gates[2].resolve(left.rect); state.seen = sizeOf(left.rect); await flush();
   const done = step(queue, left);
   assert.deepEqual([done.tucked, done.sprite], ['left', { x: REVEAL - SIZE, y: 0 }]);
@@ -606,30 +611,32 @@ test('气泡从高缩到矮时 place 返回空：恢复旧摆位后画出的气�
   assert.deepEqual(landing(flipped, [sizeOf(flipped.rect)]).caret, { x: flipped.caret, y: flipped.bubble.y });
 });
 
-test('目标要展开但视口还放不下小人时仍按半藏呈现，放得下才切到展开', async () => {
-  const tuckedG = { ...windowFor(at(SIZE / 2, 600, 'left'), visible), tucked: 'left' }, standing = { ...windowFor(at(SIZE / 2 + SAFE, 600), visible, 80), tucked: null };
-  const narrow = { width: REVEAL, height: SIZE };
-  const shown = landing(standing, [narrow, standing.rect], 'left');
-  assert.equal(shown.tucked, 'left');
-  assert.deepEqual(shown.sprite, { x: REVEAL - SIZE, y: 0 });
-  assert.equal(shown.bubble, null);
-  assert.deepEqual(landing(standing, [narrow, standing.rect], 'right').sprite, { x: 0, y: 0 });
-  assert.deepEqual(landing(tuckedG, [narrow, tuckedG.rect]).sprite, { x: REVEAL - SIZE, y: 0 }, '目标就是半藏：最终的半藏位置不动');
-  const open = landing(standing, [{ width: 280, height: 224 }, standing.rect], 'left');
-  assert.equal(open.tucked, null);
-  assert.deepEqual(open.sprite, { x: standing.sprite, y: standing.foot.y - SIZE });
-  // 队列记得上一次半藏的是哪一边
-  const { gates, state, queue } = setup(narrow);
-  step(queue, tuckedG); await flush(); gates[0].resolve(tuckedG.rect); await flush();
-  const out = step(queue, standing);
-  assert.equal(out.tucked, 'left', '刚点出来：窗口还窄，仍半藏');
-  await flush(); gates[1].resolve(standing.rect); await flush();
-  assert.equal(step(queue, standing).tucked, 'left', '回传到了但视口还没生效');
-  state.seen = sizeOf(standing.rect);
-  const now = step(queue, standing);
-  assert.equal(now.tucked, null);
-  assert.deepEqual(now.sprite, { x: standing.sprite, y: standing.foot.y - SIZE });
-  assert.deepEqual(hitOf(now).map(h => h.id), ['butler', 'panel']);
+test('半藏条只在窗口原点与目标相同、视口放得下那一条时才画，否则放得下整只就整只、放不下就藏着；收起与展开在同一个贴边窗口里当帧完成', async () => {
+  const right = { ...windowFor(at(1440 - SIZE / 2, 600, 'right'), visible), tucked: 'right' }, x = right.rect.x, clip = { x: DOCK_W - REVEAL, y: 0, width: REVEAL, height: SIZE };
+  const steady = landing(right, [{ x, width: DOCK_W, height: CHAR_H }, right.rect]);
+  assert.deepEqual([steady.tucked, steady.shown, steady.sprite], ['right', clip, { x: DOCK_W - REVEAL, y: 0 }], '窗口就在贴边处：画贴右边的那一条');
+  for (const [now, why] of [[{ width: DOCK_W, height: CHAR_H }, '还不知道窗口原点'], [{ x: x - 40, width: DOCK_W, height: CHAR_H }, '窗口还在别处'], [{ x, width: 160, height: CHAR_H }, '视口还没宽到那一条']]) {
+    const shown = landing(right, [now, right.rect]);
+    assert.deepEqual([shown.tucked, shown.sprite.x, shown.shown.width], [null, PAD, SIZE], `${why}：整只摆在探出的位置，不画半藏条`);
+  }
+  assert.equal(landing(right, [{ x, width: 100, height: CHAR_H }, right.rect]).shown, null, '视口连整只都放不下：先藏着');
+  const left = { ...windowFor(at(SIZE / 2, 600, 'left'), visible), tucked: 'left' };
+  assert.equal(landing(left, [{ x: 0, width: SIZE + 2 * PAD, height: CHAR_H }, left.rect]).tucked, 'left', '贴左：那一条从原点起，视口还窄也照样贴着左边');
+  // 队列：半藏静止 → 轻点展开 → 再收起，同一个窗口，不发 place，摆位与命中区域在同一次应用里换
+  const { gates, layouts, state, queue } = setup({ width: SIZE + 2 * PAD, height: CHAR_H });
+  step(queue, right); await flush(); gates[0].resolve(right.rect); await flush();
+  assert.equal(step(queue, right).tucked, null, '回传到了但视口还没生效：不画半藏条');
+  state.seen = sizeOf(right.rect);
+  const tucked = step(queue, right); await flush();
+  assert.deepEqual([tucked.tucked, layouts.at(-1)], ['right', [{ id: 'butler', ...clip }]]);
+  const open = { ...windowFor(untuck(at(1440 - SIZE / 2, 600, 'right'), visible), visible), tucked: null };
+  assert.deepEqual(open.rect, right.rect, '探出的站位与半藏共用贴边窗口');
+  const now = step(queue, open); await flush();
+  assert.deepEqual([now.tucked, now.sprite, now.shown], [null, { x: PAD, y: 0 }, { x: PAD, y: 0, width: SIZE, height: SIZE }]);
+  assert.deepEqual(layouts.at(-1), hitOf(now), '同一次应用里换成展开的命中区域');
+  assert.equal(step(queue, right).tucked, 'right', '再收起：同样当帧完成');
+  await flush();
+  assert.equal(gates.length, 1, '收起与展开都不发 place');
 });
 
 test('准备管家目录：发送被拒或等不到回复都以错误收场，可以重试；回复先到则不再超时', async () => {
@@ -784,17 +791,18 @@ test('占位图半藏时露出的那一条也达标：贴左贴右各自按占�
   for (const side of ['left', 'right']) assert.ok(opaqueIn(src, { x: strip[side], y: 0, width: REVEAL, height: SIZE }) >= MIN_REVEAL_FILL, `占位贴${side === 'left' ? '左' : '右'}`);
 });
 
-test('半藏时窗口只露出 32 点：sprite 按 STRIPS 偏移，贴左贴右各露出角色那一截，整块仍可点', () => {
+test('半藏与就近展开共用贴边窗口：页面只裁出素材里那一截（按 STRIPS），命中区域只有那一条，其余透明处穿过去', () => {
   const strip = STRIPS.miyu;
-  const right = windowFor(at(1300, 600, 'right'), visible, 0, strip), left = windowFor(at(100, 600, 'left'), visible, 0, strip);
-  assert.equal(right.sprite, -strip.right);
-  assert.equal(left.sprite, -strip.left);
-  assert.deepEqual(right.rect, { x: visible.width - REVEAL, y: 600 - SIZE, width: REVEAL, height: SIZE });
-  assert.deepEqual(hitSurfaces({ ...right, tucked: 'right' }), [{ id: 'butler', x: 0, y: 0, width: REVEAL, height: SIZE }]);
-  assert.deepEqual(landing({ ...right, tucked: 'right' }, [sizeOf(right.rect)], 'right', strip).sprite, { x: -strip.right, y: 0 });
-  assert.deepEqual(landing({ ...left, tucked: 'left' }, [sizeOf(left.rect)], 'left', strip).sprite, { x: -strip.left, y: 0 });
-  assert.equal(landing({ ...left, tucked: null }, [{ width: 100, height: SIZE }], 'left', strip).sprite.x, 100 - strip.left - REVEAL, '目标展开但视口放不下：按那一边的半藏位置，右对齐到视口');
-  assert.equal(windowFor(at(1300, 600, 'right'), visible).sprite, 0, '不给 strip 时仍是贴边整块');
+  const right = { ...windowFor(at(1300, 600, 'right'), visible), tucked: 'right' }, left = { ...windowFor(at(100, 600, 'left'), visible), tucked: 'left' };
+  assert.deepEqual(right.rect, { x: visible.width - DOCK_W, y: 600 - SIZE, width: DOCK_W, height: CHAR_H });
+  for (const [g, side] of [[right, 'right'], [left, 'left']]) {
+    const shown = landing(g, [g.rect], strip), open = windowFor(untuck(at(g.rect.x + SIZE, 600, side), visible), visible);
+    assert.deepEqual(shown.shown, { ...g.clip, y: 0 }, `贴${side === 'left' ? '左' : '右'}：只露出贴边的那一条`);
+    assert.equal(shown.sprite.x + strip[side], g.clip.x, '露出的正是素材里那一截');
+    assert.deepEqual(hitOf(shown), [{ id: 'butler', ...g.clip }]);
+    assert.deepEqual([open.rect, open.sprite], [g.rect, side === 'left' ? SAFE : PAD], '探出后仍在同一个窗口里，离边 SAFE');
+  }
+  assert.notDeepEqual(windowFor(untuck(at(1300, 600, 'right'), visible), visible, 80).rect, right.rect, '要头顶那块时走带气泡的窗口');
 });
 
 // MARK: 随机事件序列
@@ -809,12 +817,13 @@ test('半藏时窗口只露出 32 点：sprite 按 STRIPS 偏移，贴左贴右�
 //    layout 与视口生效谁先；WebKit 睡眠唤醒后先恢复 rAF 还是先提交视口（睡眠期间页面一侧的事件全部积压，醒来后与 rAF 随机交错）；睡眠期间换屏。
 //  - 帧图一侧：预载与显示是两个元素，load / error 都是异步事件；这里把预载的完成或失败、素材坏掉与恢复、时间流逝都当作随机送达的事件（显示端出错在设置 src 的同一步里处理，真实里是下一个任务）。
 //  - 不判：重载后到启动完成之间页面里的默认摆位（那一段只有首帧的静态图，由 R2 判）。
-// 规则：R1 页面里小人和头顶那块在视口内、半藏露出的那一条里角色像素达标；R2 每一步显示的都是有效图，加载就绪后在有限步内从占位切回角色；
-// R3 每一步宿主手上实际生效的命中区域都严格等于页面已应用（写进 DOM）的那份呈现算出来的（hitOf(page.at)）；静止后窗口在屏上、命中区域对得上；
+// 规则：R1 页面里小人和头顶那块在视口内、半藏时页面裁出的正是露出的那一条且角色像素达标；R2 每一步显示的都是有效图，加载就绪后在有限步内从占位切回角色；
+// R3 每一步宿主手上实际生效的命中区域都严格等于页面已应用（写进 DOM）的那份呈现算出来的（hitOf(page.at)）；静止后窗口在屏上、角色不藏着，命中区域按实际裁切对得上；
 // R4 重读屏幕不把角色挪出它本来所在的屏；R7 拿到屏幕列表之前不提交窗口（不按后备屏幕摆），每次提交的窗口都在页面读到的某块屏的可见区内；
 // R8 启动之前来的手势被忽略、不抛错（screens() 迟迟不回、失败、返回 [] 时手势照样随机送达）；
 // R9 拖动中与松手后，角色落在「指针减抓取偏移」的候选所在的那块屏上（候选在屏缝里就是最近的屏），贴边半藏按那块屏的左右边判，不被锁在原来的屏；
-// R10 首次放置的屏就是宿主窗口此刻所在的屏（窗口在非主屏也一样），读不到窗口矩形（place({}) 失败）才是主屏。
+// R10 首次放置的屏就是宿主窗口此刻所在的屏（窗口在非主屏也一样），读不到窗口矩形（place({}) 失败）才是主屏；
+// R11 按屏幕坐标逐步看：半藏条只贴在页面画这一帧时角色所在屏那一侧的边上（宿主同步改窗口、回包与视口晚到时也一样），展开的角色一出现就完整（strayStrip）。
 const STEPS = 80, SETTLE = 200, SEEDS = process.env.BUTLER_SEED ? [Number(process.env.BUTLER_SEED)] : [2349, ...Array.from({ length: 99 }, (_, i) => 101 + i * 37)];
 const ALL_HOSTS = [{ name: 'clamp', clamp: true, sync: false }, { name: 'exact', clamp: false, sync: false }, { name: 'clamp+sync', clamp: true, sync: true }, { name: 'exact+sync', clamp: false, sync: true },
   { name: 'exact+sync+view', clamp: false, sync: true, view: true }, { name: 'ios', clamp: false, sync: true, phone: true }];
@@ -853,6 +862,21 @@ const crossing = (a, b) => {
 };
 const sameRect = (a, b) => a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 const within = (v, x, y) => x >= v.x && x < v.x + v.width && y >= v.y && y < v.y + v.height;
+/**
+ * R11 按屏幕坐标看页面画出的角色（`host` 是宿主此刻的实际窗口，`view` 是屏幕上实际可见的视口，`desk` 是页面画这一帧时角色所在屏的可见区，`strip` 是显示的那张图露出哪一截）：
+ * 半藏呈现时露出的那一条（精灵框第 strip[边] 列起的 REVEAL 列）必须整条可见、贴在 desk 那一侧的屏幕边上，不能被窗口带到屏幕中部；
+ * 展开呈现时整只角色都在视口里，不能只露出一截；藏着（过渡中 `shown` 为 null）什么都不画。违规返回说明（屏幕点与 @3x 像素），否则 null。
+ */
+function strayStrip(at, host, view, desk, strip) {
+  const sprite = { x: host.x + at.sprite.x, y: host.y + at.sprite.y, width: SIZE, height: SIZE };
+  if (at.shown === null) return null;
+  if (!at.tucked) return isOn(sprite, view) ? null : `R11 展开的角色 ${JSON.stringify(sprite)} 没有整只落在视口 ${JSON.stringify(view)} 里：只露出一截`;
+  const x = sprite.x + strip[at.tucked], seen = crossing({ x, y: sprite.y, width: REVEAL, height: SIZE }, view);
+  const edge = at.tucked === 'right' ? desk.x + desk.width - REVEAL : desk.x;
+  if (seen?.width === REVEAL && x === edge) return null;
+  return `R11 半藏条画在屏幕 x=${x}..${x + REVEAL}（@3x ${x * 3}..${(x + REVEAL) * 3}px，可见 ${seen ? `${seen.x}..${seen.x + seen.width}` : '无'}），窗口 ${JSON.stringify(host)}、视口 ${JSON.stringify(view)}；`
+    + `它应贴在屏幕${at.tucked === 'right' ? '右' : '左'}边 x=${edge}..${edge + REVEAL}`;
+}
 // 独立于 pickVisible 的预期：候选脚底 `anchor` 的框中心落在哪块屏的可见区就是哪块；中心不在任何屏上、框也不碰任何屏时取离中心最近的；框压着屏缝的不判（undefined）。
 function expectedScreen(anchor, screens) {
   const cx = anchor.x, cy = anchor.foot - SIZE / 2, box = { x: anchor.x - SIZE / 2, y: anchor.foot - SIZE, width: SIZE, height: SIZE }, all = screens.map(s => s.visible);
@@ -983,7 +1007,7 @@ function createWorld(seed, host) {
     const page = world.page, panel = page.panel && !page.boot.butler.tucked ? page.panel : 0;
     page.tick++; world.clock += 16;
     ({ g: page.g, at: page.at } = paint({ sprites: page.sprites, queue: page.queue, butler: page.boot.butler, visible: desk(), panelHeight: panel, character: page.character, state: stateOf(page), tick: page.tick }));
-    page.drawnOn = page.boot.screens; page.dirty = false;
+    page.drawnOn = page.boot.screens; page.deskDrawn = desk(); page.dirty = false;
     page.queue.applied(page.at);
   };
   // 重载：旧页面还没生效的 place 随页面作废、已生效的留下；旧页面的图片、屏幕与计时随页面消失；新页面一创建视口就等于窗口，只有首帧的静态图，等启动完成才有角色（待真机证实：宿主是否真会丢掉旧页面未生效的 place，若不丢，
@@ -1101,6 +1125,8 @@ function createWorld(seed, host) {
     assert.ok(!world.violation, world.violation);
     // R3：页面画过一帧之后，每一步宿主手上实际生效的命中区域都严格等于页面此刻已应用的那份呈现算出来的。
     if (page.at) assert.deepEqual(world.hit, hitOf(page.at), `R3 宿主手上的命中区域与页面已应用的呈现 ${JSON.stringify(page.at)} 不一致`);
+    // R11：按屏幕坐标，半藏条只贴在页面画这一帧时角色所在屏那一侧的边上，展开的角色一出现就完整（见 strayStrip）。
+    if (page.at) assert.equal(strayStrip(page.at, world.host, view, page.deskDrawn, stripOf(page.displayed)), null);
     // R2：每一步显示的都是有效图——有图、不是加载失败的图、真实帧必须是已经预载好的；首帧（页面一创建）起就是这样。
     assert.ok(page.displayed, 'R2 <img> 的 src 是空的：没有显示任何图');
     // R6：首次配置到达的那一步里（还没有任何一帧 rAF），就已经请求了该角色 idle 的第一帧；不管那时屏幕列表回了没有、页面启动了没有。
@@ -1112,9 +1138,8 @@ function createWorld(seed, host) {
     }
     assert.ok(page.displayOk, `R2 显示的是加载失败的图 ${label(page.displayed)}（显示端出错后没有退回上一张好帧或占位）`);
     assert.ok(isPlaceholder(page.displayed) || page.loaded.has(page.displayed), `R2 显示了还没加载好的帧 ${page.displayed}（新帧没就绪前应继续显示上一张好帧或占位）`);
-    // R1：页面里小人和头顶那块任何时刻都落在宿主当前实际视口内。呈现成展开就必须整个落在视口里；呈现成半藏至少露出 REVEAL，
-    // 露出的整高那一条里角色的不透明像素至少占 MIN_REVEAL_FILL，
-    // 而且半藏只能是目标就是半藏，或视口还放不下整只小人（目标展开时要等视口放得下才切到展开）。
+    // R1：页面里小人和头顶那块任何时刻都落在宿主当前实际视口内。呈现成展开就必须整个落在视口里，页面不裁切；呈现成半藏时页面裁出的正是素材里该露出的那一条，
+    // 它整条落在视口里，整高那一条里角色的不透明像素至少占 MIN_REVEAL_FILL；藏着（过渡中 shown 为 null）什么都不画，静止后不许藏着由 R3 判。
     // 页面重载后到第一帧之前（page.at 还没有）只有首帧那一张图：宿主保留着窄窗口时，按实际显示的像素判，视口里该有的角色像素同样要达标。
     if (!page.at) {
       const sprite = { x: world.host.x + page.first.x, y: world.host.y + page.first.y, width: SIZE, height: SIZE }, seen = crossing(sprite, view);
@@ -1124,16 +1149,20 @@ function createWorld(seed, host) {
       }
     }
     if (page.at) {
-      const sprite = { x: world.host.x + page.at.sprite.x, y: world.host.y + page.at.sprite.y, width: SIZE, height: SIZE }, shown = crossing(sprite, view);
+      const sprite = { x: world.host.x + page.at.sprite.x, y: world.host.y + page.at.sprite.y, width: SIZE, height: SIZE };
       if (page.at.tucked) {
-        assert.ok(shown && shown.width >= REVEAL, `R1 半藏的小人 ${JSON.stringify(sprite)} 在视口 ${JSON.stringify(view)} 里${shown ? `只露出 ${shown.width}×${shown.height}` : '完全看不见'}`);
-        const from = stripOf(page.displayed)[page.at.tucked], seen = crossing({ x: sprite.x + from, y: sprite.y, width: REVEAL, height: SIZE }, view);   // 露出的那一条：素材里从 from 列起的 REVEAL 列
+        const from = stripOf(page.displayed)[page.at.tucked], strip = { x: page.at.sprite.x + from, y: page.at.sprite.y, width: REVEAL, height: SIZE };   // 露出的那一条：素材里从 from 列起的 REVEAL 列
+        assert.deepEqual(page.at.shown, strip, `R1 半藏时页面裁出的 ${JSON.stringify(page.at.shown)} 不是素材第 ${from} 列起的那一条 ${JSON.stringify(strip)}`);
+        const seen = crossing({ ...strip, x: world.host.x + strip.x, y: world.host.y + strip.y }, view);
         assert.ok(seen && seen.width >= REVEAL, `R1 半藏时素材第 ${from} 列起的那一条 ${JSON.stringify({ x: sprite.x + from, y: sprite.y })} 没有整条落在视口 ${JSON.stringify(view)} 里`);
         if (seen.height >= SIZE) {
           const fill = opaqueIn(page.displayed, { x: from, y: 0, width: REVEAL, height: SIZE });
           assert.ok(fill >= MIN_REVEAL_FILL, `R1 半藏露出的那一条（${label(page.displayed)} 第 ${from} 列起的 ${REVEAL} 列）里角色像素只占 ${(fill * 100).toFixed(0)}%，低于 ${MIN_REVEAL_FILL * 100}%`);
         }
-      } else assert.ok(isOn(sprite, view), `R1 展开的小人 ${JSON.stringify(sprite)} 没有整个落在视口 ${JSON.stringify(view)} 里`);
+      } else if (page.at.shown) {
+        assert.deepEqual(page.at.shown, { ...page.at.sprite, width: SIZE, height: SIZE }, 'R1 展开时页面不该裁切角色');
+        assert.ok(isOn(sprite, view), `R1 展开的小人 ${JSON.stringify(sprite)} 没有整个落在视口 ${JSON.stringify(view)} 里`);
+      }
       if (page.at.bubble) {
         const bubble = { ...page.at.bubble, x: world.host.x + page.at.bubble.x, y: world.host.y + page.at.bubble.y };
         assert.ok(isOn(bubble, view), `R1 头顶那块 ${JSON.stringify(bubble)} 出了视口 ${JSON.stringify(view)}`);
@@ -1147,14 +1176,18 @@ function createWorld(seed, host) {
       if (!waiting()) assert.ok(world.screens.some(s => isOn(world.host, s.visible)), `R3 窗口 ${JSON.stringify(world.host)} 不在任何一块屏的可见区内：${JSON.stringify(world.screens.map(s => s.visible))}`);
       const local = { x: 0, y: 0, width: view.width, height: view.height }, box = page.at.sprite;
       assert.ok(world.hit, 'R3 还没有提交过命中区域');
-      assert.equal(Boolean(page.at.tucked), view.width < SIZE || view.height < SIZE, `R3 呈现的半藏 ${page.at.tucked} 与实际窗口 ${JSON.stringify(view)} 不配套：半藏只在窗口放不下整只小人时呈现`);
+      // 按实际裁切与命中区域判：只有实际窗口放不下整只小人时才藏着；半藏时角色那块命中区域就是页面裁出的那一条（贴边窗口里其余透明处都穿过去），展开时在角色框里。
+      assert.ok(page.at.shown || view.width < SIZE || view.height < SIZE, `R3 静止后角色还藏着，实际窗口 ${JSON.stringify(view)} 放得下整只小人`);
       for (const h of world.hit) assert.ok(isOn(h, local), `R3 命中区域 ${JSON.stringify(h)} 出了视口 ${JSON.stringify(local)}`);
-      const core = page.at.tucked ? { ...box, width: SIZE, height: SIZE } : { x: box.x + SIZE * 0.35, y: box.y + SIZE * 0.2, width: SIZE * 0.3, height: SIZE * 0.6 }, seen = crossing(core, local);
+      const body = world.hit.find(h => h.id === 'butler');
+      if (page.at.tucked) assert.deepEqual(body, { id: 'butler', ...page.at.shown }, `R3 半藏时角色的命中区域 ${JSON.stringify(body)} 不是露出的那一条 ${JSON.stringify(page.at.shown)}`);
+      else if (page.at.shown) assert.ok(body && isOn(body, page.at.shown), `R3 展开时角色的命中区域 ${JSON.stringify(body)} 不在角色框 ${JSON.stringify(page.at.shown)} 里`);
+      const core = page.at.tucked ? page.at.shown : { x: box.x + SIZE * 0.35, y: box.y + SIZE * 0.2, width: SIZE * 0.3, height: SIZE * 0.6 }, seen = page.at.shown && crossing(core, local);
       assert.ok(!seen || world.hit.some(h => h.id === 'butler' && isOn(seen, h)), `R3 命中区域 ${JSON.stringify(world.hit)} 没有盖住小人的可点部分 ${JSON.stringify(seen)}`);
       assert.deepEqual(world.hit.find(h => h.id === 'panel') ?? null, page.at.bubble && { id: 'panel', ...page.at.bubble }, 'R3 头顶那块的命中区域与页面画出的不是同一份');
       if (!waiting() && sameRect(world.host, page.g.rect)) {
         assert.equal(page.at.tucked, page.boot.butler.tucked, 'R3 静止后呈现的半藏与目标不一致');
-        assert.deepEqual(page.at.sprite, { x: page.g.sprite, y: page.g.foot.y - SIZE }, 'R3 静止后小人没有摆到最终位置');
+        assert.deepEqual(page.at.sprite, { x: page.at.tucked ? page.g.clip.x - stripOf(page.displayed)[page.at.tucked] : page.g.sprite, y: page.g.foot.y - SIZE }, 'R3 静止后小人没有摆到最终位置');
         assert.deepEqual(page.at.bubble, page.g.bubble, 'R3 静止后头顶那块没有摆出来');
       }
     }
@@ -1190,6 +1223,47 @@ async function runSequence(seed, host) {
     : page.sprites.src !== wanted(page) && !world.images.length ? `R2 素材都恢复、帧图都加载完了，页面仍显示 ${label(page.sprites.src)}，没有切回 ${wanted(page)}`
       : '送完所有事件后系统一直没有静止下来');
 }
+
+// R11 的确定性用例（复现 iPhone 上展开时闪一下半截角色）：宿主在 place 调用的当下就改窗口（UIWindow.frame），回包与 WebKit 视口都晚到；
+// 右侧半藏静止后轻点展开，逐个事件按屏幕坐标判：半藏条只在右边，展开的角色一出现就完整，展开不发 place。
+test('iPhone 右侧半藏 → 轻点展开（宿主同步改窗口，回包与视口晚到）：每一步半藏条都贴着屏幕右边，展开的角色一出现就完整，不发 place', async () => {
+  const desk = { x: 0, y: 0, width: 382, height: 678 }, strip = stripOf(spriteFrame('codi', 'idle'));
+  let host = { x: desk.width - REVEAL, y: 347, width: REVEAL, height: SIZE }, view = sizeOf(host), drawn = null;     // 宿主保留着上次半藏的窄窗口
+  const replies = [], places = [], trace = [];
+  const queue = geometryQueue({
+    place: rect => { places.push(rect); host = { ...rect }; return new Promise(resolve => replies.push(() => resolve({ ...rect }))); },
+    layout: async () => {}, view: () => view,
+  });
+  const boot = startup({ phone: true });
+  boot.read([{ main: true, visible: desk }], host);
+  const look = label => {
+    trace.push(label);
+    const seen = { x: host.x, y: host.y, width: Math.min(host.width, view.width), height: Math.min(host.height, view.height) };
+    assert.equal(strayStrip(drawn, host, seen, desk, strip), null, `${trace.join(' → ')}`);
+  };
+  const frame = label => { drawn = present(queue, boot.butler, desk, 0, strip).at; queue.applied(drawn); look(label); };
+  const reply = async label => { replies.shift()(); await flush(); look(label); };
+  const resize = label => { view = sizeOf(host); look(label); };
+  frame('半藏的第一帧');
+  while (replies.length || view.width !== host.width || view.height !== host.height) {
+    if (replies.length) await reply('回包');
+    if (view.width !== host.width || view.height !== host.height) resize('视口生效');
+    frame('下一帧');
+  }
+  frame('半藏静止');
+  assert.equal(drawn.tucked, 'right');
+  const before = places.length;
+  untuck(boot.butler, desk);
+  frame('轻点后的第一帧（宿主当下改窗口）');
+  frame('回包与视口都还没到');
+  if (replies.length) await reply('回包先到');
+  resize('视口生效');
+  frame('视口生效后的一帧');
+  if (replies.length) await reply('回包');
+  frame('展开静止');
+  assert.equal(drawn.tucked, null, '展开了');
+  assert.equal(places.length, before, `轻点展开不发 place（发了 ${JSON.stringify(places.slice(before))}）`);
+});
 
 test(`随机事件序列（${SEEDS.length} 条 × ${STEPS} 步 × 宿主 ${HOSTS.map(h => h.name).join('、')}）：页面摆位始终在实际视口内，命中区域就是画出的那份，静止后窗口在屏上`, async () => {
   for (const host of HOSTS) for (const seed of SEEDS) await runSequence(seed, host);

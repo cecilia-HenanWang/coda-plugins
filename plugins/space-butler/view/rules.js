@@ -4,6 +4,7 @@
 export const SIZE = 128, PAD = 8, REVEAL = 32, TUCK_AT = 40, SAFE = 48;
 export const BUBBLE_W = 280, CARET = 8, MIN_BUBBLE = 72, MAX_SURFACES = 8;
 export const CHAR_H = SIZE + PAD;                   // 角色所占窗口高度：角色框加脚下的 PAD
+export const DOCK_W = PAD + SIZE + SAFE;            // 贴边窗口的宽度：半藏与就近展开共用，放得下探出后离边 SAFE 的整只角色
 export const SETTINGS_HINT = '前往 Coda → 设置 → 插件 → 空间管家';
 
 const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
@@ -186,17 +187,21 @@ export const panelWidth = visible => Math.max(SIZE, Math.min(BUBBLE_W, visible.w
  * 窗口与里面各物的位置。窗底恒为 `foot + PAD`（脚底在屏幕上不动）；`panelHeight` 是头顶那块（输入框、菜单……）想要的高度，
  * 不要时为 0。返回 `rect`（屏幕上的窗口）、`foot`（脚底在窗口里的位置）、`sprite`（角色框在窗口里的左边）、
  * `bubble`（头顶那块在窗口里的位置，没有则 null）、`caret`（尖角在窗口里的 x）、`flipped`（空间太小翻到了脚下）、
- * `limited`（高度被屏幕顶边限住，里面该自己滚动）。半藏时 `sprite` 按 `strip`（露出素材的哪一截，见 STRIPS）偏移。
+ * `limited`（高度被屏幕顶边限住，里面该自己滚动）、`clip`（半藏时露出的那一条在窗口里的位置，否则 null）。
+ * 半藏和轻点探出后的就近站位（untuck 的位置、没有头顶那块）共用同一个贴边窗口：一边贴住屏幕边、宽 DOCK_W，`sprite` 都是探出后的站位，
+ * 两者只差 `clip`，收起与展开在页面里当帧完成、不发 place。半藏时角色框按露出哪一截（STRIPS）偏移由 landing 算。
  */
-export function windowFor(butler, visible, panelHeight = 0, strip = EDGE_STRIP) {
-  const { x, foot } = butler;
-  if (butler.tucked) {
-    const left = butler.tucked === 'left', spriteX = 0 - strip[butler.tucked];
-    return { rect: { x: left ? visible.x : visible.x + visible.width - REVEAL, y: foot - SIZE, width: REVEAL, height: SIZE },
-      foot: { x: spriteX + SIZE / 2, y: SIZE }, sprite: spriteX, bubble: null, caret: null, flipped: false, limited: false };
+export function windowFor(butler, visible, panelHeight = 0) {
+  const { x, foot, tucked } = butler;
+  const dock = tucked ?? (panelHeight > 0 ? null : x === visible.x + SAFE + SIZE / 2 ? 'left' : x === visible.x + visible.width - SAFE - SIZE / 2 ? 'right' : null);
+  if (dock) {
+    const left = dock === 'left', sprite = left ? SAFE : PAD;
+    return { rect: { x: left ? visible.x : visible.x + visible.width - DOCK_W, y: foot - SIZE, width: DOCK_W, height: CHAR_H },
+      foot: { x: sprite + SIZE / 2, y: SIZE }, sprite, clip: tucked ? { x: left ? 0 : DOCK_W - REVEAL, y: 0, width: REVEAL, height: SIZE } : null,
+      bubble: null, caret: null, flipped: false, limited: false };
   }
   const width = panelHeight > 0 ? panelWidth(visible) : SIZE + 2 * PAD, left = clamp(x - width / 2, visible.x, Math.max(visible.x, visible.x + visible.width - width));
-  const base = { sprite: x - left - SIZE / 2, bubble: null, caret: null, flipped: false, limited: false };
+  const base = { sprite: x - left - SIZE / 2, clip: null, bubble: null, caret: null, flipped: false, limited: false };
   const bottom = foot + PAD;
   if (panelHeight <= 0) return { ...base, rect: { x: left, y: bottom - CHAR_H, width, height: CHAR_H }, foot: { x: x - left, y: foot - (bottom - CHAR_H) } };
   const caret = clamp(x - left, 16, width - 16);
@@ -228,10 +233,10 @@ export function surfaces(size, rects) {
   return out.slice(0, MAX_SURFACES);
 }
 
-/** 此刻可点的地方：半藏时是露出的那一条，站着时是角色的轮廓，加上头顶那块（有的话）。 */
+/** 此刻可点的地方：半藏时是露出的那一条（`clip`），站着时是角色的轮廓，加上头顶那块（有的话）；贴边窗口里其余透明的地方都穿过去。 */
 export function hitSurfaces(geometry) {
-  const { rect, bubble, foot, tucked } = geometry, size = { width: rect.width, height: rect.height };
-  const body = tucked ? { id: 'butler', x: 0, y: 0, width: rect.width, height: rect.height }
+  const { rect, bubble, foot, tucked, clip } = geometry, size = { width: rect.width, height: rect.height };
+  const body = tucked ? { id: 'butler', ...clip }
     : { id: 'butler', x: foot.x - SIZE * 0.3, y: foot.y - SIZE * 0.92, width: SIZE * 0.6, height: SIZE * 0.87 };
   return surfaces(size, [body, ...(bubble ? [{ id: 'panel', ...bubble }] : [])]);
 }
@@ -342,24 +347,28 @@ export function menuModel(state) {
 const lie = (at, length, room) => room >= length ? clamp(at, 0, room - length) : clamp(at, room - length, 0);
 
 /**
- * 几何 `g`（windowFor 的结果，带 `tucked`：目标是不是半藏）此刻在页面里（相对窗口左上角）该怎么呈现，必须在 `sizes` 里的每个视口尺寸里都不出界。
- * `sizes` 是窗口此刻可能有的尺寸：当前实际视口、可能已经生效的在飞提交、最终要的窗口。
- * 目标状态与呈现状态分开：目标要展开，但共同的视口还放不下整只小人时，仍按半藏呈现（`side` 是上一次半藏的那一边），视口放得下才切到展开。
- * 头顶那块（连尖角）放不下就先藏起来。返回 `{ sprite: {x, y}, bubble, caret, tucked, size }`：`bubble` 是 g.bubble 或 null（藏着），
- * `caret` 是尖角在页面里的位置（随头顶那块，已含翻转），`tucked` 是呈现的半藏边，`size` 是呈现所用的视口尺寸（命中区域也按它算）。
- * 页面画头顶那块和尖角只看这份，不看目标几何：恢复旧摆位时画出来的与命中区域是同一份。
+ * 几何 `g`（windowFor 的结果，带 `tucked`：目标是不是半藏）此刻在页面里（相对窗口左上角）该怎么呈现，必须在 `windows` 里的每个窗口里都对。
+ * `windows` 是窗口此刻可能的样子 `{ x, width, height }`：当前实际的（`x` 是宿主确认过的原点，不知道就没有；尺寸取实际视口）、可能已经生效的在飞提交、最终要的窗口。
+ * 页面里的东西跟着窗口原点走：半藏的那一条只在每个可能的窗口原点都与目标相同、也都放得下它时才画，这样它在屏幕上始终贴着目标那一侧的屏幕边；
+ * 否则（窗口要挪、视口还没跟上）放得下整只就画整只（`lie(g.sprite)`），放不下就先藏起来（`shown` 为 null），绝不把那一条带到屏幕中部。
+ * 头顶那块（连尖角）放不下就先藏起来。返回 `{ sprite: {x, y}, shown, tucked, size, bubble, caret }`：`shown` 是露出的部分（半藏时是那一条，展开时是整个角色框，藏着为 null），
+ * `tucked` 是呈现的半藏边，`size` 是呈现所用的视口尺寸（命中区域也按它算），`bubble` 是 g.bubble 或 null（藏着），`caret` 是尖角在页面里的位置（随头顶那块，已含翻转）。
+ * 页面画角色的裁切、头顶那块和尖角只看这份，不看目标几何：恢复旧摆位时画出来的与命中区域是同一份。
  * 半藏呈现的位置按此刻的 `strip`（显示的那张图露出哪一截）算，不按提交时的：恢复旧摆位时图可能已经换了角色。
  */
-export function landing(g, sizes, side = 'right', strip = EDGE_STRIP) {
-  const width = Math.min(...sizes.map(s => s.width)), height = Math.min(...sizes.map(s => s.height));
-  const tucked = g.tucked || (width >= SIZE && height >= SIZE ? null : side), b = g.bubble, y = lie(g.foot.y - SIZE, SIZE, height);
-  const sprite = { x: tucked ? (tucked === 'left' ? width - strip.left - REVEAL : 0 - strip.right) : lie(g.sprite, SIZE, width), y };
-  const bubble = b && b.x >= 0 && b.y >= 0 && b.x + b.width <= width && b.y + b.height <= height ? b : null;
-  return { sprite, tucked, size: { width, height }, bubble, caret: bubble && { x: g.caret, y: g.flipped ? b.y : b.y + b.height } };
+export function landing(g, windows, strip = EDGE_STRIP) {
+  const width = Math.min(...windows.map(s => s.width)), height = Math.min(...windows.map(s => s.height)), b = g.bubble, y = lie(g.foot.y - SIZE, SIZE, height);
+  const size = { width, height }, still = windows.every(w => w.x === g.rect.x) && height >= SIZE;
+  if (g.tucked && still && width >= g.clip.x + REVEAL) {
+    return { sprite: { x: g.clip.x - strip[g.tucked], y }, shown: { ...g.clip, y }, tucked: g.tucked, size, bubble: null, caret: null };
+  }
+  if (width < SIZE || height < SIZE) return { sprite: { x: 0, y }, shown: null, tucked: null, size, bubble: null, caret: null };
+  const sprite = { x: lie(g.sprite, SIZE, width), y }, bubble = b && b.x >= 0 && b.y >= 0 && b.x + b.width <= width && b.y + b.height <= height ? b : null;
+  return { sprite, shown: { ...sprite, width: SIZE, height: SIZE }, tucked: null, size, bubble, caret: bubble && { x: g.caret, y: g.flipped ? b.y : b.y + b.height } };
 }
 
-/** 呈现 `at`（landing 的结果）对应的命中区域：与页面里摆的小人和头顶那块同一份，且不出视口。 */
-export const hitOf = at => hitSurfaces({ rect: at.size, foot: { x: at.sprite.x + SIZE / 2, y: at.sprite.y + SIZE }, bubble: at.bubble, tucked: at.tucked });
+/** 呈现 `at`（landing 的结果）对应的命中区域：与页面里摆的小人（半藏时只是露出的那一条）和头顶那块同一份，且不出视口；藏着时一处都不接。 */
+export const hitOf = at => at.shown ? hitSurfaces({ rect: at.size, foot: { x: at.sprite.x + SIZE / 2, y: at.sprite.y + SIZE }, bubble: at.bubble, tucked: at.tucked, clip: at.shown }) : [];
 
 /**
  * 几何提交：一次只有一个 place 在飞；在飞的期间来的新几何只留最新一个，旧的不会盖过新的。
@@ -374,13 +383,15 @@ export const hitOf = at => hitSurfaces({ rect: at.size, foot: { x: at.sprite.x +
  * 扩窗时页面里的东西留在当前实际视口内，同样先命中区域后 place，视口生效后（回传的矩形与视口尺寸都到位）才挪到最终位置。
  */
 export function geometryQueue({ place, layout, view }) {
-  let look = EDGE_STRIP, actual = null, maybe = null, latest = null, confirmed = null, placed = null, laid = null, side = 'right';
+  let look = EDGE_STRIP, actual = null, maybe = null, latest = null, confirmed = null, placed = null, laid = null;
   let wanted = false, busy = false, failed = false, restoring = false, idle = Promise.resolve();
-  const now = () => {
+  const now = () => {                                                         // 此刻的窗口：宿主确认过的原点（还没确认过就不知道）与实际视口
     const seen = view();
-    return actual ? { width: Math.min(actual.width, seen.width), height: Math.min(actual.height, seen.height) } : seen;
+    return actual ? { x: actual.x, width: Math.min(actual.width, seen.width), height: Math.min(actual.height, seen.height) } : seen;
   };
-  const current = () => restoring ? landing(confirmed ?? { ...latest, tucked: null }, [now()], side, look) : landing(latest, [now(), ...(maybe ? [maybe] : []), latest.rect], side, look);
+  // 恢复旧摆位时，旧的半藏只在旧窗口仍贴着现在要贴的那条边（原点与最新目标相同）时才画；换了屏、边挪走了就按整只摆在旧窗口里。
+  const restore = () => !confirmed ? { ...latest, tucked: null } : confirmed.rect.x === latest.rect.x ? confirmed : { ...confirmed, tucked: null };
+  const current = () => restoring ? landing(restore(), [now()], look) : landing(latest, [now(), ...(maybe ? [maybe] : []), latest.rect], look);
   const drain = async () => {
     busy = true;
     while (wanted) {
@@ -403,7 +414,6 @@ export function geometryQueue({ place, layout, view }) {
     show(g, strip = EDGE_STRIP) {
       latest = g; look = strip;
       restoring = failed; failed = false;
-      if (g.tucked) side = g.tucked;
       return current();
     },
     applied(at) {
@@ -417,7 +427,7 @@ export function geometryQueue({ place, layout, view }) {
 
 /** 一帧的摆位：角色与头顶那块的窗口几何 `g`，与页面里现在该摆的位置 `at`（几何登记给提交队列，页面写进 DOM 后再 `queue.applied(at)`）；半藏露出 `strip` 那一截。 */
 export function present(queue, butler, visible, panelHeight, strip) {
-  const g = windowFor(butler, visible, panelHeight, strip);
+  const g = windowFor(butler, visible, panelHeight);
   return { g, at: queue.show({ ...g, tucked: butler.tucked }, strip) };
 }
 

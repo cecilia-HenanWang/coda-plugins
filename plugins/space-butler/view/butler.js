@@ -100,9 +100,12 @@ function draw() {
   const { at } = paint({ sprites, queue, butler, visible: d, panelHeight: panel ? natural : 0, character, state, tick });
   const me = $('butler');
   me.style.left = `${at.sprite.x}px`; me.style.top = `${at.sprite.y}px`; me.dataset.tucked = at.tucked ?? '';
+  me.style.visibility = at.shown ? '' : 'hidden';                                          // 过渡中放不下就先藏着
+  const cut = at.tucked && { left: at.shown.x - at.sprite.x, right: SIZE - (at.shown.x - at.sprite.x + at.shown.width) };   // 半藏：贴边窗口里只露出那一条
+  me.style.clipPath = cut ? `inset(0 ${cut.right}px 0 ${cut.left}px)` : '';
   const badgeStyle = $('badge').style;                                                     // 红点贴在露出的那一条里
-  badgeStyle.left = at.tucked === 'right' ? `${2 - at.sprite.x}px` : at.tucked ? 'auto' : '';
-  badgeStyle.right = at.tucked === 'left' ? `${2 + at.sprite.x + SIZE - at.size.width}px` : at.tucked ? 'auto' : '';
+  badgeStyle.left = at.tucked === 'right' ? `${2 + cut.left}px` : at.tucked ? 'auto' : '';
+  badgeStyle.right = at.tucked === 'left' ? `${2 + cut.right}px` : at.tucked ? 'auto' : '';
   const badge = badgeOf(world.pendingCount);
   $('badge').hidden = !badge.show; $('badge').textContent = badge.text; $('badge').classList.toggle('unknown', badge.unknown);
   const style = $('panel').style;                                          // 头顶那块与尖角只按呈现的那份画（at），与命中区域同源
