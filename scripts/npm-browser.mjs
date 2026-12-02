@@ -1,0 +1,204 @@
+#!/usr/bin/env node
+// 经 macOS 原生 Safari 的无障碍树观测 npm 登录页，并只点两个白名单按钮。
+// 不接触任何密码或密钥，不提供点击 Cloudflare / 人机验证复选框或任意按钮的入口。
+//   node scripts/npm-browser.mjs observe
+//   node scripts/npm-browser.mjs open <https://www.npmjs.com/...>
+//   node scripts/npm-browser.mjs press-web-button <Sign In|Use security key>
+//   node scripts/npm-browser.mjs press-passkey-continue
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { accessSync, constants, readFileSync, renameSync, rmSync } from 'node:fs';
+import { mkdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const SAFARI = 'com.apple.Safari';
+const HELPER = 'com.apple.AuthenticationServices.Helper';
+const SOURCE = fileURLToPath(new URL('./safari-ax.swift', import.meta.url));
+export const WEB_BUTTONS = Object.freeze(['Sign In', 'Use security key']);
+const CONTINUE = ['继续', 'Continue'];
+const CHALLENGE_TITLE = /^(请稍候|Just a moment)\s*(…|\.{2,})?$/i;
+const CHALLENGE_WIDGET = /Cloudflare|安全质询|security challenge/i;
+const HUMAN_CHECKBOX = /请验证您是真人|Verify you are human/i;
+const BIDI = /[⁦-⁩‪-‮‎‏؜]/g;
+const SIGN_IN_TARGETS = [/登录[“"']([^”"']*)[”"']/gu, /Sign in to (?:[“"']([^”"']*)[”"']|([^\s“”"']+))/giu];
+const TOKEN = /[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*/gu;
+
+// 只放行 https://www.npmjs.com/...；返回规范化后的地址，否则抛出。
+export function validateNpmAuthUrl(rawUrl) {
+  let url;
+  try { url = new URL(rawUrl); } catch { throw new Error('地址无法解析'); }
+  if (url.protocol !== 'https:') throw new Error('地址必须是 https');
+  if (url.hostname !== 'www.npmjs.com' || url.port) throw new Error('地址主机必须是 www.npmjs.com');
+  if (url.username || url.password) throw new Error('地址不能带用户信息');
+  return url.href;
+}
+
+function npmUrl(raw) {
+  try { return new URL(validateNpmAuthUrl(raw)); } catch { return null; }
+}
+
+// 去掉双向隔离符后：登录目标站点必须恰好是 npmjs.com，且文本里不能出现其他带点的域名。
+function mentionsOnlyNpmjs(texts) {
+  const text = texts.join(' ').replace(BIDI, '');
+  const targets = SIGN_IN_TARGETS.flatMap(pattern => [...text.matchAll(pattern)].map(match => (match[1] ?? match[2].replace(/[?.!]+$/, '')).trim().toLowerCase()));
+  const dotted = text.match(TOKEN)?.map(t => t.toLowerCase()).filter(t => t.includes('.')) ?? [];
+  return targets.length > 0 && targets.every(t => t === 'npmjs.com') && dotted.length > 0 && dotted.every(t => t === 'npmjs.com');
+}
+
+const named = (button, name) => button?.title?.trim() === name || button?.description?.trim() === name;
+const isSecure = field => field?.role === 'AXSecureTextField' || field?.subrole === 'AXSecureTextField';
+const list = value => Array.isArray(value) ? value : [];
+
+function classifySheet(snapshot) {
+  const sheet = snapshot.sheet;
+  if (list(snapshot.helperPids).length === 0) return ['unknown', '存在附属 Sheet，但 AuthenticationServices.Helper 没有运行'];
+  if (sheet.sheets !== 1) return ['unknown', '焦点窗口的附属 Sheet 不止一个'];
+  const enabled = list(sheet.secureFields).filter(field => field?.enabled);
+  if (enabled.length > 1) return ['unknown', 'Sheet 里有多个启用的密码框'];
+  if (enabled.length === 1) {
+    const [field] = enabled;
+    if (field.helperOwned !== true || field.bundleId !== HELPER) return ['unknown', 'Sheet 里的密码框不归属 AuthenticationServices.Helper'];
+    if (field.linkedToSafariWindow !== true) return ['unknown', 'Sheet 里的密码框的父链没有连回 Safari 窗口'];
+    return ['passkey-password-ready', 'Passkey 弹窗已出现归属系统 Helper 的唯一密码框，等待本人输入'];
+  }
+  if (list(sheet.secureFields).length > 0) return ['unknown', 'Sheet 里的密码框未启用'];
+  if (sheet.choiceControls > 0) return ['unknown', 'Sheet 含多凭据选择控件'];
+  if (!mentionsOnlyNpmjs(list(sheet.texts))) return ['unknown', 'Sheet 文本没有精确指向独立域名 npmjs.com'];
+  const buttons = list(sheet.buttons).filter(title => CONTINUE.includes(title?.trim()));
+  if (buttons.length !== 1) return ['unknown', `Sheet 内「继续/Continue」按钮有 ${buttons.length} 个，需要恰好 1 个`];
+  return ['passkey-confirm', 'Passkey 确认弹窗指向 npmjs.com，且有唯一的继续按钮'];
+}
+
+export function classifySnapshot(snapshot) {
+  const [state, reason] = classify(snapshot);
+  return { state, reason };
+}
+
+function classify(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') return ['unknown', '快照不是对象'];
+  if (snapshot.axTrusted === false) return ['unknown', '没有辅助功能权限'];
+  if (snapshot.incomplete === true) return ['unknown', `无障碍树扫描不完整（${snapshot.incompleteReason ?? '原因未知'}）`];
+  if (snapshot.frontBundle !== SAFARI) return ['unknown', '前台应用不是 Safari'];
+  const url = npmUrl(snapshot.url);
+  if (!url) return ['unknown', '活动网页不是 https://www.npmjs.com'];
+  const web = snapshot.web ?? {};
+  const checkboxes = list(web.checkboxes), fields = list(web.textFields), buttons = list(web.buttons);
+
+  const titled = [snapshot.windowTitle, snapshot.webTitle].some(title => CHALLENGE_TITLE.test(title?.trim() ?? ''));
+  const widget = list(web.embeddedAreas).some(area => CHALLENGE_WIDGET.test(`${area?.description ?? ''} ${area?.title ?? ''}`));
+  const human = checkboxes.some(box => HUMAN_CHECKBOX.test(`${box?.title ?? ''} ${box?.description ?? ''}`));
+  if ((titled && widget) || human) return ['cloudflare-turnstile', '检测到 Cloudflare 安全质询，需要本人完成'];
+  if (titled || widget) return ['unknown', 'Cloudflare 质询特征不完整，无法确认是已知挑战'];
+
+  if (snapshot.sheet) return classifySheet(snapshot);
+
+  const path = url.pathname;
+  if (/^\/login\/webauthn(\/|$)/.test(path) || /^\/auth\/cli\//.test(path)) {
+    const matches = buttons.filter(button => named(button, 'Use security key'));
+    return matches.length === 1
+      ? ['npm-security-key', '安全密钥页面有唯一的 Use security key 按钮']
+      : ['unknown', `Use security key 按钮有 ${matches.length} 个，需要恰好 1 个`];
+  }
+  if (/^\/login(\/|$)/.test(path)) {
+    const secure = fields.filter(isSecure), plain = fields.filter(field => !isSecure(field));
+    const signIn = buttons.filter(button => named(button, 'Sign In'));
+    return secure.length === 1 && plain.length === 1 && signIn.length === 1
+      ? ['npm-login', '登录页有唯一的用户名框、密码框和 Sign In 按钮']
+      : ['unknown', `登录页元素不唯一（用户名框 ${plain.length}、密码框 ${secure.length}、Sign In ${signIn.length}）`];
+  }
+  return ['unknown', '页面不是已知的 npm 登录步骤'];
+}
+
+export function execFileResult(file, args, { timeout = 120_000 } = {}) {
+  return new Promise(resolve => {
+    execFile(file, args, { timeout, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
+      resolve({ status: error ? (typeof error.code === 'number' ? error.code : 1) : 0, stdout, stderr });
+    });
+  });
+}
+
+function isExecutable(path) {
+  try { accessSync(path, constants.X_OK); return true; } catch { return false; }
+}
+
+// 按源码哈希把 safari-ax.swift 编译到临时目录；同一份源码只编译一次。
+export async function compileHelper({ exec = execFileResult, source = SOURCE, cacheRoot = tmpdir(), platform = process.platform } = {}) {
+  if (platform !== 'darwin') throw new Error('Safari 无障碍工具只能在 macOS 运行');
+  const dir = join(cacheRoot, `coda-safari-ax-${createHash('sha256').update(readFileSync(source)).digest('hex').slice(0, 16)}`);
+  const out = join(dir, 'safari-ax');
+  if (isExecutable(out)) return out;
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const temp = `${out}.${randomUUID()}.tmp`;
+  const result = await exec('/usr/bin/xcrun', ['--sdk', 'macosx', 'swiftc', '-O', source, '-o', temp]);
+  if (result.status !== 0) {
+    rmSync(temp, { force: true });
+    throw new Error(`编译 safari-ax.swift 失败：${result.stderr.trim()}`);
+  }
+  if (isExecutable(out)) rmSync(temp, { force: true });
+  else renameSync(temp, out);
+  return out;
+}
+
+// runner(command, args) → { status, stdout, stderr }；command 为 'open'（打开地址）或 'safari-ax'（AX 工具）。
+export function createRunner({ compile = compileHelper, exec = execFileResult } = {}) {
+  let helper;
+  return async (command, args) => {
+    if (command === 'open') return exec('/usr/bin/open', args);
+    helper ??= await compile();
+    return exec(helper, args);
+  };
+}
+
+function parseJson(result, what) {
+  if (result.status !== 0) {
+    let reason = result.stderr?.trim();
+    try { reason = JSON.parse(result.stdout).reason ?? reason; } catch { /* 用 stderr */ }
+    throw new Error(`${what}失败：${reason || `退出码 ${result.status}`}`);
+  }
+  try { return JSON.parse(result.stdout); } catch { throw new Error(`${what}的输出不是 JSON`); }
+}
+
+export async function openAuthUrl(url, runner) {
+  const href = validateNpmAuthUrl(url);
+  const result = await runner('open', ['-b', SAFARI, href]);
+  if (result.status !== 0) throw new Error(`用 Safari 打开地址失败：${result.stderr?.trim() || `退出码 ${result.status}`}`);
+  return { ok: true, url: href };
+}
+
+export async function observeSafari(runner) {
+  const snapshot = parseJson(await runner('safari-ax', ['snapshot']), '读取 Safari 快照');
+  return { ...classifySnapshot(snapshot), snapshot };
+}
+
+const REQUIRED_STATE = { 'Sign In': 'npm-login', 'Use security key': 'npm-security-key' };
+
+export async function pressWebButton(button, runner) {
+  if (!WEB_BUTTONS.includes(button)) throw new Error(`只允许点击 ${WEB_BUTTONS.join(' / ')}`);
+  const { state, reason } = await observeSafari(runner);
+  if (state !== REQUIRED_STATE[button]) throw new Error(`当前状态是 ${state}，不点击 ${button}：${reason}`);
+  return parseJson(await runner('safari-ax', ['press-web-button', button]), `点击 ${button}`);
+}
+
+export async function pressPasskeyContinue(runner) {
+  const { state, reason } = await observeSafari(runner);
+  if (state !== 'passkey-confirm') throw new Error(`当前状态是 ${state}，不点击继续：${reason}`);
+  return parseJson(await runner('safari-ax', ['press-passkey-continue']), '点击 Passkey 继续');
+}
+
+export async function main(argv = process.argv.slice(2), runner = createRunner()) {
+  const [command, arg, ...rest] = argv;
+  const usage = () => { throw new Error('用法：observe | open <url> | press-web-button <Sign In|Use security key> | press-passkey-continue'); };
+  if (rest.length) usage();
+  if (command === 'observe' && arg === undefined) return observeSafari(runner);
+  if (command === 'open' && arg !== undefined) return openAuthUrl(arg, runner);
+  if (command === 'press-web-button' && arg !== undefined) return pressWebButton(arg, runner);
+  if (command === 'press-passkey-continue' && arg === undefined) return pressPasskeyContinue(runner);
+  return usage();
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  try { console.log(JSON.stringify(await main())); }
+  catch (error) { console.log(JSON.stringify({ ok: false, error: error.message })); process.exitCode = 1; }
+}
