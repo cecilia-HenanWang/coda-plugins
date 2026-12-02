@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { cliAuthId, createRunner, observeSafari, openAuthUrl, pressPasskeyContinue, pressWebButton, validateNpmAuthUrl } from './npm-browser.mjs';
+import { ptyCommand } from './npm-pty.mjs';
 import { REGISTRY, REGISTRY_FLAGS, REPO, WORKFLOW, assertOwned, deprecateInput, packages, registryVersion, selectPackages } from './publish-npm.mjs';
 
 const PUBLISH = fileURLToPath(new URL('./publish-npm.mjs', import.meta.url));
@@ -128,7 +129,7 @@ export function unpackSecretHandles(text) {
 // 夹在 npm notice 等日志或回显里的 Login at: 不算。
 const AUTH_TITLE = /^(?:Login at|Authenticate your account at):?(?:\s+(https:\/\/www\.npmjs\.com\/\S*))?$/;
 const CONTROL = /\x1b\[[0-9;?]*[ -\/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f]/g;
-const ECHO_EOF = /^\^D\x08*/;
+const ECHO_EOF = /^(?:\^D\x08*|\^@)+/;
 const clean = line => line.replace(ECHO_EOF, '').replace(CONTROL, '').trim();
 
 // npm 打印「<标题>:\n<链接>」；链接也可能和标题同一行。返回是否还在等标题后的链接。
@@ -144,15 +145,6 @@ function scanLine(line, pending, onUrl) {
   if (!match[1]) return true;
   onUrl(match[1]);
   return false;
-}
-
-const quote = arg => `'${arg.replaceAll("'", "'\\''")}'`;
-
-// npm 只有 stdin 与 stdout 都是 TTY 时才走 otplease 的网页二次验证（npm lib/utils/auth.js），所以登录与写操作放进 script(1) 的真 PTY。
-// 子进程在 script 新开的会话里；script 被结束时 PTY 挂断，子进程随之收到 SIGHUP。util-linux 的 script 要 -e 才传回退出码。
-export function ptyCommand(cmd, args, platform = process.platform) {
-  if (platform === 'darwin') return ['/usr/bin/script', ['-q', '/dev/null', cmd, ...args]];
-  return ['script', ['-q', '-e', '-c', [cmd, ...args].map(quote).join(' '), '/dev/null']];
 }
 
 // 子进程自成进程组，中止时整组 TERM，宽限后 KILL；输出实时转到本步骤日志并逐行扫描授权链接。
@@ -235,7 +227,7 @@ export async function runCli({ mode, name, version, message }, {
     // 一项一个 argv 元素：以 - 开头的废弃说明也不会被 parseArgs 当成选项。
     const args = mode === 'bootstrap' ? ['--bootstrap', `--package=${name}`]
       : ['--deprecate', `--package=${name}`, `--version=${version}`, `--message=${message}`];
-    // bootstrap 占位发布一结束，publish-npm.mjs 就打印标记行：立刻结算已打开的授权，后面较慢的 trust 请求不再被当成还在等浏览器。
+    // bootstrap 占位与 trust list 各结束时结算已打开的授权，后续请求不再观测旧页面。
     await exec(publish[0], [...publish.slice(1), ...args], `publish-npm.mjs --${mode} `, true, settle);
     settle();
     result = { ok: true, exitCode: 0, error: null, phase };
