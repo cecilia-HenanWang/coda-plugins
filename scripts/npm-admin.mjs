@@ -12,7 +12,7 @@
 // 唯一带命令行参数的是 verify-system-auth --seq=<n> --auth-id=<id>（poll-step 给出 system_auth 时输出的 auth_seq 与 auth_id）。
 import { spawn as spawnChild, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -247,8 +247,9 @@ export async function runCli({ mode, name, version, message }, {
     writeState(dir, FILES.done, result);
   } finally {
     clearInterval(watch);
-    // 没登录上且 npmrc 仍是空的：没有可撤销的 token，npm logout 只会报 ENEEDAUTH。npm login 写了 token 却没走到 whoami 时照常注销。
-    const cleanup = loggedIn || statSync(npmrc, { throwIfNoEntry: false })?.size > 0
+    // npm login 写了 token 却没正常结束（如被中止）也算已登录；只按 loggedIn 注销，没有 token 时 npm logout 只会报 ENEEDAUTH。只匹配，不记录内容。
+    if (!loggedIn) loggedIn = /^[^#\r\n]*:_authToken\s*=\s*\S/m.test(readFileSync(npmrc, 'utf8'));
+    const cleanup = loggedIn
       ? { loggedIn, logoutAttempted: true, logoutOk: false, logoutError: null }
       : { loggedIn, logoutAttempted: false, logoutOk: true, logoutError: '' };
     try {
@@ -281,13 +282,16 @@ export function safariBrowser(runner = createRunner()) {
   };
 }
 
-export const POLL_LIMITS = Object.freeze({ interval: 1000, settle: 3000, grace: 10_000, actedGrace: 30_000, total: 45 * 60_000, steps: 80, repeats: 3 });
+export const POLL_LIMITS = Object.freeze({
+  interval: 1000, settle: 3000, grace: 10_000, actedGrace: 30_000, loginGrace: 15_000, total: 45 * 60_000, steps: 80, repeats: 3,
+});
 
 // 一次调用推进到流程要做的下一件事：done / verify_human / need_credentials / fill_login / system_auth / abort。
 // need_credentials 另带 credentials：reuse 先试本会话已存的凭据，request 直接弹 secret-request。
 // browser-state.json 记已打开的 seq 与其授权标识、本 seq 各动作的次数、是否已动手。只在已打开的 seq 还没被 auth-settled.json 标成完成时观测页面；
 // 完成后旧页面停在哪里都不管，只等新链接或 cli-done。页面无法识别时每一轮仍先看 cli-done 与新链接；
 // 持续无法识别超过宽限（动手前 grace，动手后授权页多半已跳到结果页，给 CLI 稍长的 actedGrace）就放弃。
+// 提交登录后首次又见登录页起算 loginGrace：登录请求可能还在处理，宽限内继续等跳转，过了宽限才算登录被拒。
 export async function pollStep({ dir, browser, now = Date.now, sleep = delay, limits = POLL_LIMITS }) {
   const state = readState(dir, FILES.state) ?? { startedAt: now(), steps: 0, seq: 0, credentials: false, acted: false, asks: {} };
   state.steps++;
@@ -305,7 +309,7 @@ export async function pollStep({ dir, browser, now = Date.now, sleep = delay, li
       const auth = readState(dir, FILES.auth);
       if (auth && auth.seq > state.seq) {
         await browser.open(auth.url);
-        Object.assign(state, { seq: auth.seq, authId: cliAuthId(auth.url), acted: false, asks: {} });
+        Object.assign(state, { seq: auth.seq, authId: cliAuthId(auth.url), acted: false, asks: {}, loginSince: null });
         save();
         unknownSince = null;
         await sleep(limits.settle);
@@ -321,10 +325,15 @@ export async function pollStep({ dir, browser, now = Date.now, sleep = delay, li
           case 'cloudflare-turnstile':
             return over('verify_human') ? abort(`人机验证后仍是 Cloudflare 质询：${page.reason}`) : reply('verify_human', page.reason);
           case 'npm-login': {
-            // 用复用的已存凭据提交后又回到登录页：会话里存的凭据多半不对，弹一次 secret-request 覆盖它；要过新凭据还回到这里才放弃。
+            if (state.asks.login) {
+              state.loginSince ??= now();
+              if (now() - state.loginSince < limits.loginGrace) break;
+            }
+            // 用复用的已存凭据提交后超过宽限仍在登录页：会话里存的凭据多半不对，弹一次 secret-request 覆盖它；要过新凭据还停在这里才放弃。
             const again = over('login');
             if (again && !(state.reusedSubmitted && !state.requestedFresh)) return abort('提交登录后又回到 npm 登录页，用户名或密码可能不对');
             state.acted = true;
+            state.loginSince = null;
             if (again) return { ...reply('need_credentials', page.reason), credentials: 'request' };
             return state.credentials ? reply('fill_login', page.reason) : { ...reply('need_credentials', page.reason), credentials: 'reuse' };
           }

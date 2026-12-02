@@ -25,8 +25,9 @@ const HUMAN_CHECKBOX = /请验证您是真人|Verify you are human/i;
 const BIDI = /[⁦-⁩‪-‮‎‏؜]/g;
 const SIGN_IN_TARGETS = [/登录[“"']([^”"']*)[”"']/gu, /Sign in to (?:[“"']([^”"']*)[”"']|([^\s“”"']+))/giu];
 const TOKEN = /[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*/gu;
-// 凭据名常是邮箱（如 user@gmail.com）：查冲突域名前先去掉，不把邮箱的域名当成别的站点。
-const EMAIL = /[^@\s“”"']+@[A-Za-z0-9.-]+/gu;
+// 凭据名常是邮箱（如 user@example.com）：查冲突域名前先去掉，不把邮箱的域名当成别的站点。
+// 只认前后都以起止、空白或引号（后边界另含常见标点）隔开的严格邮箱，scheme://user@host/path 里的主机照旧参与冲突检查。
+const EMAIL = /(?<![^\s“”"'])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?![^\s“”"'?？!！,，。])/g;
 
 // 只放行 https://www.npmjs.com/...；返回规范化后的地址，否则抛出。
 export function validateNpmAuthUrl(rawUrl) {
@@ -94,8 +95,9 @@ function classifySheet(snapshot) {
   return ['passkey-confirm', 'Passkey 确认弹窗指向 npmjs.com，且有唯一的继续按钮'];
 }
 
-// 脱敏的现场摘要：外站路径整体打码；www.npmjs.com 只留前两段，只照写短的纯小写字母路由名（cli 之后的段一律打码），
-// 不含查询参数、授权标识与任何文本内容。
+// 脱敏的现场摘要：外站路径整体打码；www.npmjs.com 只留前两段，只照写短的纯小写字母路由名（cli 与动态资源 package、org、settings、~
+// 之后的段一律打码），不含查询参数、授权标识与任何文本内容。
+const DYNAMIC = new Set(['cli', 'package', 'org', 'settings', '~']);
 function scene(snapshot) {
   let host = null, path = null;
   try {
@@ -103,7 +105,7 @@ function scene(snapshot) {
     host = url.hostname || null;
     const parts = url.pathname.split('/').filter(Boolean).slice(0, 2);
     path = host !== 'www.npmjs.com' ? '<redacted>'
-      : `/${parts.map((part, i) => parts[i - 1] !== 'cli' && /^[a-z][a-z-]{0,23}$/.test(part) ? part : '<redacted>').join('/')}`;
+      : `/${parts.map((part, i) => !DYNAMIC.has(parts[i - 1]) && /^[a-z][a-z-]{0,23}$/.test(part) ? part : '<redacted>').join('/')}`;
   } catch { /* 没有可解析的地址 */ }
   const sheet = snapshot.sheet;
   const secure = list(sheet?.secureFields).length + list(snapshot.web?.textFields).filter(isSecure).length;

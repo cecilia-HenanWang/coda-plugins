@@ -105,7 +105,24 @@ func ancestors<E>(_ e: E, _ t: Tree<E>) -> [E] {
     return chain
 }
 
-func hasParentChain(_ e: AXUIElement, to target: AXUIElement) -> Bool { ancestors(e, ax).contains { CFEqual($0, target) } }
+// 页面与 Sheet 扫描读的属性：真机读 AXUIElement（AXRole / AXChildren / AXSheets 读取出错记进 gaps），逻辑验证读模拟节点。
+struct Reader<E> {
+    let tree: Tree<E>
+    let role: (E, Gaps) -> String
+    let children: (E, Gaps) -> [E]
+    let sheets: (E, Gaps) -> [E]
+    let text: (E, String) -> String?
+    let url: (E) -> String?
+    let rect: (E) -> Any
+    let enabled: (E) -> Bool
+    let owner: (E) -> String?
+}
+
+let axReader = Reader<AXUIElement>(tree: ax, role: role, children: children,
+                                   sheets: { read($0, "AXSheets", $1) as? [AXUIElement] ?? [] }, text: text, url: urlString, rect: rect,
+                                   enabled: { (attr($0, "AXEnabled") as? Bool) ?? false }, owner: { bundleId(of: $0) })
+
+func hasParentChain<E>(_ e: E, to target: E, _ t: Tree<E>) -> Bool { ancestors(e, t).contains { t.same($0, target) } }
 
 // target 是否就是 root 或在它的子树里：按 AXChildren 向下，限深度与节点数。
 func subtree<E>(_ root: E, contains target: E, _ t: Tree<E>) -> Bool {
@@ -140,102 +157,110 @@ func attached<E>(_ sheet: E, to window: E, _ t: Tree<E>) -> Bool {
     ancestors(sheet, t).contains { t.same($0, window) } || t.sheets(window).contains { t.same($0, sheet) }
 }
 
-func buttonName(_ e: AXUIElement) -> String { text(e, "AXTitle") ?? text(e, "AXDescription") ?? "" }
-
-final class Page {
+final class Page<E> {
+    let r: Reader<E>
     var url: String?
     var title: String?
     var found = false
     var areas: [[String: Any]] = []
     var checkboxes: [[String: Any]] = []
     var fields: [[String: Any]] = []
-    var buttons: [(title: String?, description: String?, element: AXUIElement)] = []
-    var sheets: [AXUIElement] = []
+    var buttons: [(title: String?, description: String?, element: E)] = []
+    var sheets: [E] = []
     var nodes = 0
     let gaps = Gaps()
 
-    func walk(_ e: AXUIElement, _ depth: Int, _ web: Int) {
+    init(_ r: Reader<E>) { self.r = r }
+
+    func walk(_ e: E, _ depth: Int, _ web: Int) {
         guard withinLimits(depth, nodes, gaps) else { return }
         nodes += 1
-        let role = role(e, gaps)
+        let role = r.role(e, gaps)
         var inner = web
         switch role {
         case "AXSheet" where web == 0:
-            if !sheets.contains(where: { CFEqual($0, e) }) { sheets.append(e) }
+            if !sheets.contains(where: { r.tree.same($0, e) }) { sheets.append(e) }
             return
         case "AXWebArea":
             if web == 0 {
                 if found { return }
                 found = true
-                url = urlString(e)
-                title = text(e, "AXTitle")
+                url = r.url(e)
+                title = r.text(e, "AXTitle")
             } else {
-                areas.append(["description": json(text(e, "AXDescription")), "title": json(text(e, "AXTitle")), "rect": rect(e)])
+                areas.append(["description": json(r.text(e, "AXDescription")), "title": json(r.text(e, "AXTitle")), "rect": r.rect(e)])
             }
             inner += 1
         case "AXCheckBox" where web > 0:
-            checkboxes.append(["title": json(text(e, "AXTitle")), "description": json(text(e, "AXDescription"))])
+            checkboxes.append(["title": json(r.text(e, "AXTitle")), "description": json(r.text(e, "AXDescription"))])
         case "AXTextField" where web > 0, "AXSecureTextField" where web > 0:
-            let subrole = text(e, "AXSubrole")
-            fields.append(["role": role, "subrole": json(subrole), "id": json(text(e, "AXDOMIdentifier")),
-                           "placeholder": json(text(e, "AXPlaceholderValue")),
-                           "label": json(text(e, "AXTitle") ?? text(e, "AXDescription")),
-                           "enabled": (attr(e, "AXEnabled") as? Bool) ?? false])
+            let subrole = r.text(e, "AXSubrole")
+            fields.append(["role": role, "subrole": json(subrole), "id": json(r.text(e, "AXDOMIdentifier")),
+                           "placeholder": json(r.text(e, "AXPlaceholderValue")),
+                           "label": json(r.text(e, "AXTitle") ?? r.text(e, "AXDescription")),
+                           "enabled": r.enabled(e)])
         case "AXButton" where web > 0:
-            buttons.append((text(e, "AXTitle"), text(e, "AXDescription"), e))
+            buttons.append((r.text(e, "AXTitle"), r.text(e, "AXDescription"), e))
         default: break
         }
-        for c in children(e, gaps) { walk(c, depth + 1, inner) }
+        for c in r.children(e, gaps) { walk(c, depth + 1, inner) }
     }
 }
 
-struct SheetScan {
+struct SheetScan<E> {
     var count = 0
     var texts: [String] = []
     var buttons: [String] = []
-    var buttonElements: [(name: String, element: AXUIElement)] = []
+    var buttonElements: [(name: String, element: E)] = []
     var secure: [[String: Any]] = []
     var choiceControls = 0
     var attachedToWindow = false
 }
 
-func scanSheets(_ sheets: [AXUIElement], window: AXUIElement, gaps: Gaps) -> SheetScan {
-    var scan = SheetScan(count: sheets.count)
-    scan.attachedToWindow = sheets.allSatisfy { attached($0, to: window, ax) }
+// sheets 是顶层 Sheet，只有它们计数并核对挂在窗口上；nested 是另外要扫的起点（顶层 Sheet 的 AXSheets、焦点 Sheet 本身）。
+// 起点按元素身份去重，遍历中遇到别的起点就留给它自己扫，同一个 Sheet 只扫一次。
+func scanSheets<E>(_ sheets: [E], nested: [E], window: E, _ r: Reader<E>, gaps: Gaps) -> SheetScan<E> {
+    var scan = SheetScan<E>(count: sheets.count)
+    scan.attachedToWindow = sheets.allSatisfy { attached($0, to: window, r.tree) }
+    var roots: [E] = []
+    for s in sheets + nested where !roots.contains(where: { r.tree.same($0, s) }) { roots.append(s) }
     var nodes = 0
-    func walk(_ e: AXUIElement, _ depth: Int) {
+    func walk(_ e: E, _ depth: Int) {
         guard withinLimits(depth, nodes, gaps) else { return }
         nodes += 1
-        let role = role(e, gaps)
+        let role = r.role(e, gaps)
         if role == "AXWebArea" { return }
-        if role == "AXStaticText" { if let t = text(e, "AXValue") { scan.texts.append(t) } }
+        if role == "AXSheet" && roots.contains(where: { r.tree.same($0, e) }) { return }
+        if role == "AXStaticText" { if let t = r.text(e, "AXValue") { scan.texts.append(t) } }
         else if role == "AXButton" {
-            let name = buttonName(e)
+            let name = r.text(e, "AXTitle") ?? r.text(e, "AXDescription") ?? ""
             scan.buttons.append(name)
             scan.buttonElements.append((name, e))
-        } else if isSecure(role, text(e, "AXSubrole")) {
-            let owner = bundleId(of: e)
+        } else if isSecure(role, r.text(e, "AXSubrole")) {
+            let owner = r.owner(e)
             scan.secure.append(["bundleId": json(owner), "helperOwned": owner == K.helper,
-                                "linkedToSafariWindow": hasParentChain(e, to: window),
-                                "enabled": (attr(e, "AXEnabled") as? Bool) ?? false])
+                                "linkedToSafariWindow": hasParentChain(e, to: window, r.tree),
+                                "enabled": r.enabled(e)])
         } else if K.choiceRoles.contains(role) { scan.choiceControls += 1 }
-        for c in children(e, gaps) { walk(c, depth + 1) }
+        for c in r.children(e, gaps) { walk(c, depth + 1) }
     }
-    for s in sheets {
-        for name in ["AXTitle", "AXDescription"] { if let t = text(s, name) { scan.texts.append(t) } }
-        for c in children(s, gaps) { walk(c, 0) }
+    for s in roots {
+        for name in ["AXTitle", "AXDescription"] { if let t = r.text(s, name) { scan.texts.append(t) } }
+        for c in r.children(s, gaps) { walk(c, 0) }
     }
     return scan
 }
 
-struct Observation {
+struct Observation<E> {
     var trusted = false
     var front: String?
     var safariRunning = false
     var windowTitle: String?
-    var page = Page()
-    var sheet: SheetScan?
+    var page: Page<E>
+    var sheet: SheetScan<E>?
     var helperPids: [Int] = []
+
+    init(_ r: Reader<E>) { page = Page(r) }
 
     func report() -> [String: Any] {
         let web: [String: Any] = ["embeddedAreas": page.areas, "checkboxes": page.checkboxes, "textFields": page.fields,
@@ -252,8 +277,27 @@ struct Observation {
     }
 }
 
-func observe() -> Observation {
-    var o = Observation()
+// 宿主窗口的网页与附属 Sheet：真机与逻辑验证共用。嵌套的焦点 Sheet 不另算一个，但一定会被扫描。
+func inspect<E>(_ o: inout Observation<E>, focused: E?, main: E?, windows: [E]) {
+    let r = o.page.r
+    guard let window = hostWindow(focused: focused, main: main, windows: windows, r.tree) else {
+        if focused != nil { o.page.gaps.note("焦点元素找不到宿主 AXWindow") }
+        return
+    }
+    o.windowTitle = r.text(window, "AXTitle")
+    o.page.walk(window, 0, 0)
+    for s in r.sheets(window, o.page.gaps) where !o.page.sheets.contains(where: { r.tree.same($0, s) }) {
+        o.page.sheets.append(s)
+    }
+    let top = withFocusedSheet(o.page.sheets, focused: focused, r.tree)
+    if top.isEmpty { return }
+    let focusedSheet = focused.flatMap { r.tree.role($0) == "AXSheet" ? $0 : nil }
+    let nested = top.flatMap { r.sheets($0, o.page.gaps) } + [focusedSheet].compactMap { $0 }
+    o.sheet = scanSheets(top, nested: nested, window: window, r, gaps: o.page.gaps)
+}
+
+func observe() -> Observation<AXUIElement> {
+    var o = Observation(axReader)
     o.trusted = AXIsProcessTrusted()
     o.front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
     o.helperPids = NSRunningApplication.runningApplications(withBundleIdentifier: K.helper).map { Int($0.processIdentifier) }
@@ -264,17 +308,7 @@ func observe() -> Observation {
     AXUIElementSetMessagingTimeout(app, 3)
     let focused = attr(app, "AXFocusedWindow").map { $0 as! AXUIElement }
     let main = attr(app, "AXMainWindow").map { $0 as! AXUIElement }
-    guard let window = hostWindow(focused: focused, main: main, windows: attr(app, "AXWindows") as? [AXUIElement] ?? [], ax) else {
-        if focused != nil { o.page.gaps.note("焦点元素找不到宿主 AXWindow") }
-        return o
-    }
-    o.windowTitle = text(window, "AXTitle")
-    o.page.walk(window, 0, 0)
-    for s in (read(window, "AXSheets", o.page.gaps) as? [AXUIElement]) ?? [] where !o.page.sheets.contains(where: { CFEqual($0, s) }) {
-        o.page.sheets.append(s)
-    }
-    o.page.sheets = withFocusedSheet(o.page.sheets, focused: focused, ax)
-    if !o.page.sheets.isEmpty { o.sheet = scanSheets(o.page.sheets, window: window, gaps: o.page.gaps) }
+    inspect(&o, focused: focused, main: main, windows: attr(app, "AXWindows") as? [AXUIElement] ?? [])
     return o
 }
 
@@ -298,7 +332,8 @@ func cliAuthId(_ raw: String?) -> String? {
     return c.queryItems?.first(where: { $0.name == "next" })?.value.flatMap(cliPathId)
 }
 
-// 去掉双向隔离/嵌入符后：登录目标站点必须恰好是 npmjs.com，且去掉邮箱凭据（如 user@gmail.com）后文本里不能出现其他带点的域名。
+// 去掉双向隔离/嵌入符后：登录目标站点必须恰好是 npmjs.com，且去掉邮箱凭据（如 user@example.com）后文本里不能出现其他带点的域名。
+// 邮箱只认前后以起止、空白或引号（后边界另含常见标点）隔开的严格形式，scheme://user@host/path 里的主机照旧参与冲突检查。
 // 与 npm-browser.mjs 的同名函数一致。
 func mentionsOnlyNpmjs(_ texts: [String]) -> Bool {
     var s = texts.joined(separator: " ")
@@ -306,7 +341,7 @@ func mentionsOnlyNpmjs(_ texts: [String]) -> Bool {
         s = s.replacingOccurrences(of: u, with: "")
     }
     let ns = s as NSString
-    let email = try! NSRegularExpression(pattern: #"[^@\s“”"']+@[A-Za-z0-9.-]+"#)
+    let email = try! NSRegularExpression(pattern: #"(?<![^\s“”"'])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?![^\s“”"'?？!！,，。])"#)
     let rest = email.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: ns.length), withTemplate: " ") as NSString
     let re = try! NSRegularExpression(pattern: #"[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*"#)
     let dotted = re.matches(in: rest as String, range: NSRange(location: 0, length: rest.length))
@@ -335,7 +370,7 @@ func press(_ element: AXUIElement, _ label: String) -> Never {
     exit(0)
 }
 
-func requireSafariFront(_ o: Observation, _ expected: String) {
+func requireSafariFront(_ o: Observation<AXUIElement>, _ expected: String) {
     if !o.trusted { fail("没有辅助功能权限") }
     if let reason = o.page.gaps.reason { fail("无障碍树扫描不完整：\(reason)") }
     if o.front != K.safari { fail("前台应用不是 Safari") }

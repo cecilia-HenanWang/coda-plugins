@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import {
-  FILES, SAVED_FILE, SAVED_HANDLES, finish, main, pollStep, preflight, readState, runCli, safariBrowser, submitLogin, unpackSecretHandles, verifyBootstrap, verifySystemAuth,
+  FILES, POLL_LIMITS, SAVED_FILE, SAVED_HANDLES, finish, main, pollStep, preflight, readState, runCli, safariBrowser, submitLogin, unpackSecretHandles, verifyBootstrap, verifySystemAuth,
   writeAbort, writeState,
 } from '../scripts/npm-admin.mjs';
 
@@ -328,7 +328,7 @@ test('run-cli 见到 browser-abort.json 立即结束子进程、logout 并清理
   assert.deepEqual(readState(h.dir, FILES.done), result);
   await h.dead();
   assert.deepEqual(h.calls().map(line => line.split(' ')[0]), ['login', 'logout'], 'npm login 已写 token、还没走到 whoami 也照常注销');
-  assert.deepEqual(readState(h.dir, FILES.cleanup), { loggedIn: false, logoutAttempted: true, logoutOk: true, logoutError: null });
+  assert.deepEqual(readState(h.dir, FILES.cleanup), { loggedIn: true, logoutAttempted: true, logoutOk: true, logoutError: null }, '有 _authToken 即算已登录');
   assert.deepEqual(readdirSync(h.tmpRoot), []);
   assert.deepEqual(h.leaked(), []);
 });
@@ -354,6 +354,18 @@ test('run-cli 登录前中止且 npmrc 仍为空：不跑 npm logout、不报 EN
     assert.equal(error.message, '浏览器侧中止：人机验证没有完成（declined）');
     return true;
   });
+});
+
+test('run-cli 登录中止时 npmrc 非空但只有注释、没有 _authToken：不算已登录、不跑 npm logout', async () => {
+  const h = cliHarness('comment');
+  const running = runCli({ mode: 'bootstrap', name: NAME }, h.options);
+  await until(() => readState(h.dir, FILES.auth), 'auth-url.json');
+  writeAbort(h.dir, '用户取消');
+  assert.equal((await running).phase, 'login');
+  await h.dead();
+  assert.deepEqual(h.calls().map(line => line.split(' ')[0]), ['login'], '没有调用 npm logout');
+  assert.deepEqual(readState(h.dir, FILES.cleanup), { loggedIn: false, logoutAttempted: false, logoutOk: true, logoutError: '' });
+  assert.deepEqual(readdirSync(h.tmpRoot), []);
 });
 
 test('run-cli 已登录后中止：照常 npm logout 并删除临时目录', async () => {
@@ -384,7 +396,7 @@ test('run-cli 收到中止信号（SIGTERM）同样结束子进程并清理', as
 });
 
 // 假观测器：按顺序给出页面状态，用完后一直给最后一个；假时钟让 sleep 立即返回。
-function pollHarness(pages, { onSleep } = {}) {
+function pollHarness(pages, { onSleep, limits } = {}) {
   const dir = join(temp(), 'npm-admin'), calls = [];
   let time = 0;
   const browser = {
@@ -398,9 +410,9 @@ function pollHarness(pages, { onSleep } = {}) {
     press: async (button, id) => { calls.push(['press', button, id]); },
     continuePasskey: async id => { calls.push(['continue', id]); },
   };
-  const poll = () => pollStep({ dir, browser, now: () => time, sleep: async ms => { time += ms; onSleep?.(time); } });
+  const poll = () => pollStep({ dir, browser, now: () => time, sleep: async ms => { time += ms; onSleep?.(time); }, limits });
   const auth = seq => writeState(dir, FILES.auth, { seq, url: `https://www.npmjs.com/login?next=/login/cli/${seq}`, phase: 'login' });
-  return { dir, calls, poll, auth, browser };
+  return { dir, calls, poll, auth, browser, time: () => time };
 }
 
 test('poll-step：Cloudflare 质询交给 verify-human', async () => {
@@ -430,21 +442,40 @@ test('poll-step：首次登录要凭据，同一链接再回登录页放弃，�
   assert.equal(readState(second.dir, FILES.abort), null);
 });
 
-test('poll-step：复用的已存凭据提交后仍回到 npm-login，改要一次新凭据；新凭据提交后再回来才放弃', async t => {
+test('poll-step：复用的已存凭据提交后超过登录宽限仍停在 npm-login，改要一次新凭据；新凭据提交后再超宽限才放弃', async t => {
   t.mock.method(console, 'log', () => {});
-  const h = pollHarness(['npm-login']), env = { CODA_ARTIFACTS: dirname(h.dir) };
+  const loginGrace = 20_000;
+  const h = pollHarness(['npm-login'], { limits: { ...POLL_LIMITS, loginGrace } }), env = { CODA_ARTIFACTS: dirname(h.dir) };
   h.auth(1);
   assert.deepEqual(await h.poll(), { action: 'need_credentials', reason: '页面 npm-login', credentials: 'reuse' }, '首次先试本会话已存的凭据');
   await main(['reuse-secrets'], env);
   await submitLogin(h.dir, h.browser);
   assert.equal(readState(h.dir, FILES.state).reusedSubmitted, true);
+  let since = h.time();
   assert.deepEqual(await h.poll(), { action: 'need_credentials', reason: '页面 npm-login', credentials: 'request' }, '已存的凭据被拒：要一次新凭据');
+  assert.ok(h.time() - since >= loginGrace, '登录宽限内不弹 secret-request');
   assert.equal(readState(h.dir, FILES.abort), null);
   await main(['unpack-secrets'], { ...env, SECRETS: JSON.stringify(SAVED_HANDLES) });
   await submitLogin(h.dir, h.browser);
+  since = h.time();
   assert.equal((await h.poll()).action, 'abort', '新凭据也被拒才放弃');
+  assert.ok(h.time() - since >= loginGrace, '新凭据提交后同样等满登录宽限');
   assert.match(readState(h.dir, FILES.abort).reason, /用户名或密码可能不对/);
   assert.deepEqual(h.calls.filter(([verb]) => verb === 'press'), [['press', 'Sign In', '1'], ['press', 'Sign In', '1']]);
+});
+
+test('poll-step：复用凭据提交后登录宽限内暂时仍见 npm-login，随后跳到安全密钥页：不弹 secret-request', async t => {
+  t.mock.method(console, 'log', () => {});
+  const h = pollHarness(['npm-login', 'npm-login', 'npm-login', 'npm-login', 'npm-security-key', 'passkey-confirm', 'passkey-password-ready']);
+  const env = { CODA_ARTIFACTS: dirname(h.dir) };
+  h.auth(1);
+  assert.equal((await h.poll()).credentials, 'reuse');
+  await main(['reuse-secrets'], env);
+  await submitLogin(h.dir, h.browser);
+  assert.deepEqual(await h.poll(), { action: 'system_auth', reason: '页面 passkey-password-ready', auth_seq: 1, auth_id: '1' });
+  assert.equal(readState(h.dir, FILES.state).asks.login, 1, '没有再要凭据');
+  assert.deepEqual(h.calls.filter(([verb]) => verb !== 'observe').slice(1), [['press', 'Sign In', '1'], ['press', 'Use security key', '1'], ['continue', '1']]);
+  assert.equal(readState(h.dir, FILES.abort), null);
 });
 
 test('poll-step：自己点安全密钥与 Passkey 继续，密码框就绪时交给系统代填', async () => {

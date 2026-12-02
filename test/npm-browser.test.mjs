@@ -33,25 +33,28 @@ const state = (value, id = ID) => classifySnapshot(value, id).state;
 
 // Passkey 确认弹窗文案 → 是否精确指向 npmjs.com；JS 分类与 safari-ax.swift 的 mentionsOnlyNpmjs 用同一张表核对。
 const MENTIONS = [
-  [['通过“fan624009652@gmail.com”的通行密钥登录“\u2066npmjs.com\u2069”？'], true],
+  [['通过“user123@example.com”的通行密钥登录“\u2066npmjs.com\u2069”？'], true],
   [['通过“a.b@corp.example.com”的通行密钥登录“npmjs.com”？'], true],
   [['Sign in to "npmjs.com" with passkey "user@gmail.com"'], true],
   [['通过“Safari”的通行密钥登录“⁦npmjs.com⁩”？'], true],
   [['Do you want to sign in to “⁦npmjs.com⁩” with your passkey?'], true],
   [['通过“\u2066npmjs.com\u2069”的通行密钥登录“\u2066npmjs.com\u2069”？'], true],
   [['Sign in to npmjs.com?'], true],
-  [['通过“fan624009652@gmail.com”的通行密钥登录“evil-npmjs.com”？'], false],
-  [['通过“fan624009652@gmail.com”的通行密钥登录“npmjs.com.evil.com”？'], false],
-  [['通过“fan624009652@gmail.com”的通行密钥登录“”？'], false],
+  [['通过“user123@example.com”的通行密钥登录“evil-npmjs.com”？'], false],
+  [['通过“user123@example.com”的通行密钥登录“npmjs.com.evil.com”？'], false],
+  [['通过“user123@example.com”的通行密钥登录“”？'], false],
   [['通过“user@npmjs.com”的通行密钥登录“evil.test”？'], false],
   [['通过“npmjs.com”的通行密钥登录“”？'], false],
   [['通过“npmjs.com”的通行密钥登录“evil.test”？'], false],
-  [['通过“fan@gmail.com”的通行密钥登录“npmjs.com”？', '另见 evil.test'], false],
+  [['通过“alice.dev@example.org”的通行密钥登录“npmjs.com”？', '另见 evil.test'], false],
   [['Sign in to “evil.test” with your passkey “npmjs.com”?'], false],
   [['Sign in to "npmjs.com@localhost"'], false],
   [['Sign in to "npmjs.com/path"'], false],
   [['Sign in to npmjs.com@localhost with your passkey?'], false],
   [['Sign in to npmjs.com/path'], false],
+  // 含 @ 的冲突 URL 不能被当成邮箱剥掉
+  [['通过“Safari”的通行密钥登录“npmjs.com”？', 'https://user@evil.test/x'], false],
+  [['Sign in to “npmjs.com” with your passkey?', '见 https://user123@example.com@evil.test/x'], false],
   [['npmjs.com'], false],
   [[], false],
 ];
@@ -124,6 +127,13 @@ test('unknown 原因附带脱敏现场：不含查询参数与授权标识', () 
   assert.ok(!token.reason.includes('privateToken'), token.reason);
   assert.match(classifySnapshot(keyPage(`https://www.npmjs.com/escalate/webauthn${NEXT}`), OTHER).reason, /path=\/escalate\/webauthn,/, '路由名照写');
   assert.match(classifySnapshot(snapshot({ url: 'https://www.npmjs.com/cli/abc' }), ID).reason, /path=\/cli\/<redacted>,/, 'cli 之后一律打码');
+  for (const [url, path] of [['package/private-package', '/package/<redacted>'], ['org/my-org', '/org/<redacted>'],
+    ['settings/someone/tokens', '/settings/<redacted>'], ['~/someone', '/<redacted>/<redacted>']]) {
+    const reason = classifySnapshot(snapshot({ url: `https://www.npmjs.com/${url}` }), ID).reason;
+    assert.ok(reason.includes(`path=${path},`), reason);
+    assert.ok(!/private-package|my-org|someone/.test(reason), reason);
+  }
+  assert.match(classifySnapshot(snapshot({ url: 'https://www.npmjs.com/login/webauthn' }), ID).reason, /path=\/login\/webauthn,/, '认证路由照写');
   const hex = 'a8f29e4c0d7b13f5c6e824ad';
   const offsite = classifySnapshot(snapshot({ url: `https://example.test/reset/${hex}` }), ID).reason;
   assert.match(offsite, /host=example\.test, path=<redacted>,/, '外站路径整体打码');
@@ -207,7 +217,7 @@ test('passkey-password-ready：密码框属于 Helper 但弹窗文案明确登�
   assert.equal(state(ready(['Sign in to “⁦example.org⁩” with your passkey?'])), 'unknown');
   assert.match(classifySnapshot(ready(['Sign in to example.org?']), ID).reason, /非 npmjs\.com 站点/);
   assert.equal(state(ready(['通过“Safari”的通行密钥登录“npmjs.com”？'])), 'passkey-password-ready');
-  assert.equal(state(ready(['leavan@example.com', '请输入密码'])), 'passkey-password-ready', '真机密码框页只显示账号、不重复域名');
+  assert.equal(state(ready(['alice.dev@example.org', '请输入密码'])), 'passkey-password-ready', '真机密码框页只显示账号、不重复域名');
   assert.equal(state(ready([])), 'passkey-password-ready');
 });
 
@@ -390,9 +400,31 @@ final class N {
     var parent: N?
     var children: [N] = []
     var sheets: [N] = []
-    init(_ name: String, _ role: String, _ parent: N? = nil) { self.name = name; self.role = role; self.parent = parent; parent?.children.append(self) }
+    var attrs: [String: String] = [:]
+    init(_ name: String, _ role: String, _ parent: N? = nil, _ attrs: [String: String] = [:]) {
+        self.name = name; self.role = role; self.parent = parent; self.attrs = attrs; parent?.children.append(self)
+    }
 }
 let mock = Tree<N>(role: { $0.role }, parent: { $0.parent }, children: { $0.children }, sheets: { $0.sheets }, same: { $0 === $1 })
+let mockReader = Reader<N>(tree: mock, role: { n, _ in n.role }, children: { n, _ in n.children }, sheets: { n, _ in n.sheets },
+                           text: { $0.attrs[$1] }, url: { $0.attrs["AXURL"] }, rect: { _ in NSNull() }, enabled: { _ in true }, owner: { $0.attrs["owner"] })
+
+// 同一次观测：宿主窗口带 AXWebArea(AXURL)；外层 Sheet 列在窗口 AXSheets，内层焦点 Sheet 的 AXParent 指向外层，
+// 但外层只通过 AXSheets 暴露它（不在 AXChildren 里）；内层含密码框、按钮与文案。
+func nestedObservation(_ url: String) -> [String: Any] {
+    let app = N("app", "AXApplication"), window = N("window", "AXWindow", app, ["AXTitle": "npm"])
+    _ = N("web", "AXWebArea", window, ["AXURL": url])
+    let outer = N("outer", "AXSheet", window), inner = N("inner", "AXSheet")
+    inner.parent = outer
+    outer.sheets = [inner]
+    window.sheets = [outer]
+    _ = N("text", "AXStaticText", inner, ["AXValue": "通过“Safari”的通行密钥登录“npmjs.com”？"])
+    _ = N("pw", "AXTextField", inner, ["AXSubrole": "AXSecureTextField", "owner": "com.apple.AuthenticationServices.Helper"])
+    _ = N("ok", "AXButton", inner, ["AXTitle": "继续"])
+    var o = Observation(mockReader)
+    inspect(&o, focused: inner, main: window, windows: [window])
+    return o.report()
+}
 
 // 真机结构：AXApplication → AXWindow → AXSheet（顶层，列在 AXSheets）→ AXSheet（嵌套）；另有一个无关窗口。
 // innerLinked: false 时内层 Sheet 的 AXParent 不可达，只能从外层 Sheet 的 AXChildren 找到它。
@@ -410,14 +442,14 @@ func scene(focus: String, linked: Bool = true, innerLinked: Bool = true, listed:
 }
 
 let cases = try! JSONSerialization.jsonObject(with: Data(CommandLine.arguments[1].utf8)) as! [[String]]
-emit(["mentions": cases.map(mentionsOnlyNpmjs), "scenes": [
+emit(["mentions": cases.map(mentionsOnlyNpmjs), "nested": nestedObservation(CommandLine.arguments[2]), "scenes": [
     "outer": scene(focus: "outer"), "inner": scene(focus: "inner"), "unlinked": scene(focus: "outer", linked: false),
     "unlisted": scene(focus: "outer", listed: false), "innerUnlinked": scene(focus: "inner", linked: false, innerLinked: false), "orphan": scene(focus: "orphan", mainIsOther: false),
     "window": scene(focus: "window"), "none": scene(focus: "none", mainIsOther: false), "loop": scene(focus: "loop", mainIsOther: false),
 ]])
 `;
 
-test('macOS：safari-ax.swift 焦点落在 AXSheet 时解析到宿主窗口且 Sheet 只算一个；mentionsOnlyNpmjs 与 JS 一致', { skip: process.platform !== 'darwin' }, () => {
+test('macOS：safari-ax.swift 焦点落在 AXSheet 时解析到宿主窗口且 Sheet 只算一个、嵌套焦点 Sheet 照常扫描；mentionsOnlyNpmjs 与 JS 一致', { skip: process.platform !== 'darwin' }, () => {
   const root = mkdtempSync(join(tmpdir(), 'npm-browser-swift-logic-'));
   try {
     const source = readFileSync(new URL('../scripts/safari-ax.swift', import.meta.url), 'utf8');
@@ -427,9 +459,17 @@ test('macOS：safari-ax.swift 焦点落在 AXSheet 时解析到宿主窗口且 S
     writeFileSync(main, source.slice(0, cut) + SWIFT_HARNESS);
     const built = spawnSync('/usr/bin/xcrun', ['--sdk', 'macosx', 'swiftc', main, '-o', bin], { encoding: 'utf8' });
     assert.equal(built.status, 0, built.stderr);
-    const run = spawnSync(bin, [JSON.stringify(MENTIONS.map(([texts]) => texts))], { encoding: 'utf8' });
+    const url = `https://www.npmjs.com/login/webauthn${NEXT}`;
+    const run = spawnSync(bin, [JSON.stringify(MENTIONS.map(([texts]) => texts)), url], { encoding: 'utf8' });
     assert.equal(run.status, 0, run.stderr);
-    const { mentions, scenes } = JSON.parse(run.stdout);
+    const { mentions, nested, scenes } = JSON.parse(run.stdout);
+    assert.equal(nested.url, url, '宿主窗口的网页地址照常读到');
+    assert.equal(nested.sheet.sheets, 1, '内层焦点 Sheet 不另算一个');
+    assert.deepEqual(nested.sheet.buttons, ['继续'], '只经 AXSheets 暴露的内层焦点 Sheet 也被扫描');
+    assert.deepEqual(nested.sheet.texts, ['通过“Safari”的通行密钥登录“npmjs.com”？']);
+    assert.deepEqual(nested.sheet.secureFields, [{ bundleId: HELPER, helperOwned: true, linkedToSafariWindow: true, enabled: true }]);
+    assert.equal(nested.sheet.attachedToWindow, true);
+    assert.equal(classifySnapshot({ ...nested, axTrusted: true, frontBundle: 'com.apple.Safari', helperPids: [1] }, ID).state, 'passkey-password-ready');
     MENTIONS.forEach(([texts, ok], i) => assert.equal(mentions[i], ok, JSON.stringify(texts)));
     const one = { host: 'window', sheets: 1, attached: true };
     assert.deepEqual(scenes.outer, one, '焦点是顶层 Sheet');
