@@ -517,3 +517,58 @@ test('the App Secrets are read by the script Coda runs with the plugin\'s secret
   const failing = { spawn: async () => ({ stdin: null, stdout: null, stderr: null, exited: Promise.resolve({ code: 1, signal: null }) }) };
   await assert.rejects(spawnSecrets(failing), error => !leaks(error.message).length);
 });
+
+const ID_A = '0a1b2c3d-1111-4222-8333-444455556666', ID_B = '9f8e7d6c-5555-4444-8333-222211110000';
+const addressOf = id => `coda://feishu-1account-21/${id}`;
+
+test('a record address routes to exactly that record (any case), whichever other machine hosts an account of the same alias', async t => {
+  const h = await host(t);
+  const c = consumer(t, [{ host: h, location: 'mac-a', id: ID_A, owner: 'a-backend' }, { host: h, location: 'mac-b', id: ID_B, owner: 'b-backend' }]);
+  await assert.rejects(c.router.lease('work'), { code: 'conflict' });
+  const lease = await c.router.lease(addressOf(ID_B.toUpperCase()));
+  assert.equal(lease.account, 'work'); assert.equal(lease.appSecret, SECRET);
+  assert.deepEqual(c.opened.map(([id]) => id), [ID_B]);
+  // Each record has its own lease kept, and a record that goes away or changes drops only its own.
+  await c.router.lease(addressOf(ID_A));
+  assert.deepEqual([...c.router.cache.keys()].sort(), [ID_A, ID_B].sort());
+  assert.equal(await c.router.lease(addressOf(ID_B)), lease);
+  assert.equal(c.opened.length, 2, 'the second asked for again from the cache');
+  c.records[0].spec.sessionVersion = 'signed-in-again';
+  await c.router.lease(addressOf(ID_B));
+  assert.deepEqual([...c.router.cache.keys()], [ID_B], 'the record signed in again is forgotten, the other kept');
+  // Status by address is no conflict either, and says which host it is.
+  const status = await c.router.status(addressOf(ID_A));
+  assert.equal(status.online, true); assert.equal(status.host, 'mac-a'); assert.equal(status.account, 'work');
+  assert.equal(c.opened.length, 3);
+});
+
+test('a record address of an offline host, of no record, or not a record address of this plugin is said clearly and never taken for an alias', async t => {
+  const h = await host(t);
+  const c = consumer(t, [{ host: h, alias: 'work', location: 'mac-old', id: ID_A, owner: 'old-backend' }, { host: h, location: 'mac-new', id: ID_B, owner: 'new-backend' }],
+    { machines: [{ owner: 'old-backend', offline: true }] });
+  await assert.rejects(c.router.lease(addressOf(ID_A)), error => error.code === 'host_offline' && /work/.test(error.message) && /mac-old/.test(error.message));
+  await assert.rejects(c.router.status(addressOf(ID_A)), { code: 'host_offline' });
+  await assert.rejects(c.router.lease(addressOf('11111111-2222-4333-8444-555555555555')),
+    error => error.code === 'no_account' && /feishu\.account/.test(error.message) && /work/.test(error.message));
+  for (const bad of [`${addressOf(ID_B)}?x=1`, `${addressOf(ID_B)}#f`, `${addressOf(ID_B)}/more`, `coda://other-1kind-1/${ID_B}`, 'coda://feishu-1account-21/work', 'coda://', 'CODA://OTHER-1KIND-1/work'])
+    await assert.rejects(c.router.lease(bad), error => error.code === 'bad_account' && /feishu\.account/.test(error.message), bad);
+  assert.deepEqual(c.opened, []);
+  assert.equal((await c.router.lease(addressOf(ID_B))).account, 'work');
+  assert.deepEqual(c.opened.map(([id]) => id), [ID_B]);
+  assert.equal((await c.router.status(addressOf(ID_B).toUpperCase())).host, 'mac-new', 'the scheme and the kind in any case');
+});
+
+test('no account asked for with two ready records of one alias on two machines is ambiguous, and with one ready it is that record', async t => {
+  const h = await host(t);
+  const two = consumer(t, [{ host: h, location: 'mac-a', id: ID_A, owner: 'a-backend' }, { host: h, location: 'mac-b', id: ID_B, owner: 'b-backend' }]);
+  await assert.rejects(two.router.lease(''), error => error.code === 'ambiguous_account' && /mac-a/.test(error.message) && /mac-b/.test(error.message) && /点选/.test(error.message));
+  await assert.rejects(two.router.status(), { code: 'ambiguous_account' });
+  const one = consumer(t, [{ host: h, location: 'mac-a', id: ID_A, owner: 'a-backend' }, { host: h, location: 'mac-b', id: ID_B, owner: 'b-backend', state: 'signed_out' }]);
+  assert.equal((await one.router.lease('')).account, 'work');
+  assert.deepEqual(one.opened.map(([id]) => id), [ID_A]);
+  // An alias, as an old setting or CODA_FEISHU_ACCOUNT leaves it, still works as before, and the default setting may be an address.
+  const alias = consumer(t, [{ host: h, location: 'mac-a', id: ID_A, owner: 'a-backend' }], { settings: { 'feishu.account': addressOf(ID_A) } });
+  assert.equal((await alias.router.lease('work')).account, 'work');
+  assert.equal((await alias.router.lease()).account, 'work');
+  assert.equal(resolveAccount({ CODA_FEISHU_ACCOUNT: ` ${addressOf(ID_A)} ` }), addressOf(ID_A));
+});

@@ -1,10 +1,11 @@
-// Where this machine's `feishu-cli` takes its Feishu account from: the account asked for (the alias Coda resolved for the
-// directory, its Tag or the machine), else, when none was asked for at all (not even ''), this machine's `feishu.account`;
-// with neither, the only signed-in one of the space; and the one machine whose `feishu/account@1` record hosts it, the records
-// of machines Coda says are offline (`coda/machine@1`) left out. A record of this machine is leased by this process's hub
-// (lib/hub.mjs) directly, with the same refresher; another's over its stream `lease`, one request and one answer. Only an
+// Where this machine's `feishu-cli` takes its Feishu account from: the account asked for (what Coda resolved for the directory,
+// its Tag or the machine: the address of a `feishu/account@1` record picked in the settings, or an alias), else, when none was
+// asked for at all (not even ''), this machine's `feishu.account`; with neither, the only signed-in one of the space; and the one
+// machine whose `feishu/account@1` record hosts it (an address names the record itself, so another machine's one of the same
+// alias is no conflict), the records of machines Coda says are offline (`coda/machine@1`) left out. A record of this machine is leased
+// by this process's hub (lib/hub.mjs) directly, with the same refresher; another's over its stream `lease`, one request and one answer. Only an
 // account whose record says it is ready (and, with no refresh_token, is still before its `usableUntil`) is leased. A lease is
-// kept in memory only, apart by account, host, App ID, site, sign-in (`sessionVersion`) and App Secret (`secretVersion`), used
+// kept in memory only, by its record and apart by host, App ID, site, sign-in (`sessionVersion`) and App Secret (`secretVersion`), used
 // again while it has more than two minutes left; each time the records are read, a lease whose account is no longer ready, no
 // longer online on one machine, signed in again or given another App Secret is forgotten, whichever account is asked for.
 // Nothing of it is written. No other login takes the place of a host that cannot be reached.
@@ -26,6 +27,8 @@ const NOT_READY = {
 const stateOf = (record, now) => record.spec.state === 'ready' && typeof record.spec.usableUntil === 'number' && record.spec.usableUntil <= now
   ? 'needs_sign_in' : record.spec.state;
 const notReady = (alias, record, now) => said(NOT_READY[stateOf(record, now)](alias, record.location), 'not_ready', 409);
+// The address of a `feishu/account@1` record, which a `coda-record` setting holds.
+const ADDRESS = /^coda:\/\/feishu-1account-21\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 // What a lease kept is of: its host's record, the app, the site, the sign-in and the App Secret.
 const keyOf = record => JSON.stringify([record.owner, record.id, record.spec.appId ?? '', record.spec.site ?? '', record.spec.sessionVersion ?? '',
   record.spec.secretVersion ?? '']);
@@ -45,19 +48,28 @@ export class FeishuRouter {
     const offline = new Set(machines.filter(machine => machine.status?.offline === true).map(machine => machine.owner));
     const all = listed.filter(entry => text(entry.spec?.account)), records = all.filter(entry => entry.local || !offline.has(entry.owner));
     const aliases = [...new Set(records.map(entry => entry.spec.account))].sort();
-    for (const [kept, { key }] of this.cache) {
-      const hosts = records.filter(entry => entry.spec.account === kept);
-      if (hosts.length !== 1 || stateOf(hosts[0], this.now()) !== 'ready' || keyOf(hosts[0]) !== key) this.cache.delete(kept);
+    for (const [id, { key }] of this.cache) {
+      const kept = records.find(entry => entry.id === id);
+      if (!kept || stateOf(kept, this.now()) !== 'ready' || keyOf(kept) !== key) this.cache.delete(id);
     }
-    let alias = (requested === undefined ? String(this.defaultAccount() ?? '') : requested).trim();
+    const alias = (requested === undefined ? String(this.defaultAccount() ?? '') : requested).trim();
     if (!alias) {
-      const ready = [...new Set(records.filter(entry => stateOf(entry, this.now()) === 'ready').map(entry => entry.spec.account))].sort();
+      const ready = records.filter(entry => stateOf(entry, this.now()) === 'ready');
       if (ready.length > 1)
-        throw said(`空间里有多个飞书账号（${ready.join('、')}）：请在飞书插件设置「默认账号」（feishu.account）里填要用的别名，可按 Tag 或目录覆盖`, 'ambiguous_account', 409);
+        throw said(`空间里有多个飞书账号（${ready.map(entry => `${entry.spec.account}@${entry.location}`).join('、')}）：请在飞书插件设置「默认账号」（feishu.account）里点选要用的账号，可按 Tag 或目录覆盖`, 'ambiguous_account', 409);
       if (!ready.length)
-        throw said(aliases.length ? `空间里的飞书账号（${aliases.join('、')}）都还不能用：请到托管机的「资源」页登录，或在「默认账号」（feishu.account）里指定一个`
+        throw said(aliases.length ? `空间里的飞书账号（${aliases.join('、')}）都还不能用：请到托管机的「资源」页登录，或在「默认账号」（feishu.account）里点选一个`
           : '空间里没有托管飞书账号的机器：请先在一台常驻机器的飞书插件设置里打开「托管飞书登录」并添加账号', 'no_account', 404);
-      alias = ready[0];
+      return { alias: ready[0].spec.account, record: ready[0] };
+    }
+    if (/^coda:\/\//i.test(alias)) {
+      const uuid = ADDRESS.exec(alias)?.[1].toLowerCase();
+      if (!uuid) throw said(`「${alias}」不是飞书账号的记录地址（应为 coda://feishu-1account-21/<UUID>）：请在「默认账号」（feishu.account）里重新点选`, 'bad_account', 400);
+      const found = records.find(entry => entry.id.toLowerCase() === uuid);
+      if (found) return { alias: found.spec.account, record: found };
+      const away = all.find(entry => entry.id.toLowerCase() === uuid);
+      if (away) throw said(`飞书账号「${away.spec.account}」的托管机（${away.location}）离线：等它上线后再试`, 'host_offline', 503);
+      throw said(`空间里没有这条飞书账号记录（${alias}）：请在「默认账号」（feishu.account）里重新点选${aliases.length ? `（在线账号：${aliases.join('、')}）` : ''}`, 'no_account', 404);
     }
     const hosts = records.filter(entry => entry.spec.account === alias);
     if (hosts.length > 1)
@@ -69,14 +81,17 @@ export class FeishuRouter {
       throw said(`空间里没有在线的机器托管飞书账号「${alias}」${aliases.length ? `（现有：${aliases.join('、')}）` : ''}：检查别名，或托管机是否在线`, 'no_account', 404);
     return { alias, record: hosts[0] };
   }
-  // A lease of the account; the one kept (by alias, `{ key, lease }`) while it is of the same host, app, site and sign-in.
+  // A lease of the account; the one kept (by record id, `{ key, lease }`) while it is of the same host, app, site and sign-in.
   async lease(requested) {
     const generation = this.generation, { alias, record } = await this.route(requested);
+    return this.#leaseRecord(alias, record, generation);
+  }
+  async #leaseRecord(alias, record, generation) {
     if (stateOf(record, this.now()) !== 'ready') throw notReady(alias, record, this.now());
-    const key = keyOf(record), kept = this.cache.get(alias);
+    const key = keyOf(record), kept = this.cache.get(record.id);
     if (kept?.key === key && kept.lease.expiresAt - this.now() > REUSE_MS) return kept.lease;
     const lease = record.local ? await this.#local(alias) : await this.#remote(alias, record);
-    if (generation === this.generation) this.cache.set(alias, { key, lease });
+    if (generation === this.generation) this.cache.set(record.id, { key, lease });
     return lease;
   }
   #local(alias) {
@@ -106,11 +121,11 @@ export class FeishuRouter {
   // What `feishu-cli auth status` shows: the account routed to, its host, user and site, and whether a lease can be had now and
   // until when. No token or secret.
   async status(requested) {
-    const { alias, record } = await this.route(requested);
+    const generation = this.generation, { alias, record } = await this.route(requested);
     const base = { account: alias, host: record.location, local: Boolean(record.local), site: record.spec.site ?? '', state: stateOf(record, this.now()) ?? '',
       userName: record.spec.userName ?? '' };
     try {
-      const lease = await this.lease(alias);
+      const lease = await this.#leaseRecord(alias, record, generation);
       return { ...base, userName: lease.userName || base.userName, online: true, expiresAt: lease.expiresAt };
     } catch (error) {
       return { ...base, online: false, error: error?.safe ? toJSON(error) : { code: 'internal', message: '飞书账号服务出错' } };
