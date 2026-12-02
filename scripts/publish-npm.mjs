@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Default: publish versions not on npm yet. --bootstrap: reserve missing names at 0.0.0 and configure trusted publishing.
 // Run bootstrap only after publish.yml is on main, then dispatch it within npm's two-day validation window.
-import { execFileSync, spawnSync } from 'node:child_process';
+// --package <name> narrows any mode to one package of this repo. --deprecate --package <name> --version <v> --message <m>
+// deprecates exactly one version and verifies it; the package may already be gone from plugins/.
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -13,11 +15,14 @@ const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const REGISTRY = 'https://registry.npmjs.org';
 const REPO = 'coda-console/coda-plugins';
 const WORKFLOW = 'publish.yml';
+const NAME = /^@coda-console\/[a-z][a-z0-9-]*$/;
+// A user or isolated .npmrc may point the @coda-console scope elsewhere; the scope flag wins over it and keeps the npmrc credentials.
+const REGISTRY_FLAGS = [`--registry=${REGISTRY}`, `--@coda-console:registry=${REGISTRY}`];
 
 export function packages(root = ROOT) {
   return readdirSync(join(root, 'plugins')).sort().map(id => `plugins/${id}`).map(path => {
     const dir = resolve(root, path), manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
-    if (!/^@coda-console\/[a-z][a-z0-9-]*$/.test(manifest.name) || manifest.publishConfig?.access !== 'public')
+    if (!NAME.test(manifest.name) || manifest.publishConfig?.access !== 'public')
       throw new Error(`${path} 没有公开的 @coda-console 包名`);
     return { dir, manifest };
   });
@@ -25,7 +30,7 @@ export function packages(root = ROOT) {
 
 // Only a registry 404 means absent; authentication, network and server failures must stop the release.
 export function published(spec, run = spawnSync) {
-  const result = run('npm', ['view', spec, 'version', '--json', `--registry=${REGISTRY}`], { encoding: 'utf8' });
+  const result = run('npm', ['view', spec, 'version', '--json', ...REGISTRY_FLAGS], { encoding: 'utf8' });
   if (result.status === 0) return true;
   let error;
   try { error = JSON.parse(result.stdout).error; } catch {}
@@ -39,7 +44,7 @@ const EXISTS = /Cannot publish over previously staged version|You cannot publish
 // The registry can lag behind a version published moments ago, so `published` says absent. If npm then refuses it as existing,
 // it is published; any other failure stops the release.
 export function publish(spec, cwd, run = spawnSync) {
-  const result = run('npm', ['publish', '--access=public', '--ignore-scripts', `--registry=${REGISTRY}`], { cwd, encoding: 'utf8' });
+  const result = run('npm', ['publish', '--access=public', '--ignore-scripts', ...REGISTRY_FLAGS], { cwd, encoding: 'utf8' });
   if (result.stdout) process.stdout.write(result.stdout);
   if (result.stderr) process.stderr.write(result.stderr);
   if (result.status === 0) return false;
@@ -49,43 +54,135 @@ export function publish(spec, cwd, run = spawnSync) {
   return true;
 }
 
-const npm = (args, cwd) => execFileSync('npm', [...args, `--registry=${REGISTRY}`], { cwd, stdio: 'inherit' });
+// With --package, the name must be one of this repo's public packages; nothing else is touched.
+export function selectPackages(all, name) {
+  if (name === undefined) return all;
+  const found = all.filter(({ manifest }) => manifest.name === name);
+  if (!found.length) throw new Error(`--package ${JSON.stringify(name)} 不在本仓公开包清单里：${all.map(({ manifest }) => manifest.name).join('、')}`);
+  return found;
+}
 
-async function main() {
-  const { values: { bootstrap, 'dry-run': dryRun } } = parseArgs({ options: { bootstrap: { type: 'boolean' }, 'dry-run': { type: 'boolean' } } });
-  for (const { dir, manifest } of packages()) {
-    const { name, version } = manifest;
-    if (dryRun) {
-      console.log(`${name}@${version}`);
-      npm(['pack', '--dry-run', '--ignore-scripts'], dir);
-      continue;
+// Runs npm with the caller's environment (npm_config_* included) and output; a non-zero exit stops the run.
+const npm = (run, args, cwd, what, positionals = []) => {
+  const result = run('npm', [...args, ...REGISTRY_FLAGS, ...positionals], { cwd, stdio: 'inherit', encoding: 'utf8' });
+  if (result.status !== 0) throw new Error(`${what} 失败：${result.error?.message ?? `npm 退出码 ${result.status}`}`);
+};
+
+// `npm trust list --json` prints nothing when empty; otherwise npm 11 prints one pretty-printed object per connection
+// ({ id, type, file, repository, environment?, permissions }). Accept that, an array or a single object; refuse anything else.
+export function parseTrust(output) {
+  const text = output.trim(), values = [];
+  const bad = () => new Error(`无法解析 npm trust list 输出：${text}`);
+  for (let i = 0; i < text.length;) {
+    if (/\s/.test(text[i])) { i++; continue; }
+    if (text[i] !== '{' && text[i] !== '[') throw bad();
+    let depth = 0, inString = false, end = i;
+    for (; end < text.length; end++) {
+      const c = text[end];
+      if (inString) { if (c === '\\') end++; else if (c === '"') inString = false; }
+      else if (c === '"') inString = true;
+      else if (c === '{' || c === '[') depth++;
+      else if ((c === '}' || c === ']') && --depth === 0) break;
     }
-    if (!bootstrap) {
-      if (published(`${name}@${version}`)) { console.log(`${name}@${version} 已发布，跳过`); continue; }
-      publish(`${name}@${version}`, dir);
-      continue;
-    }
-    if (!published(name)) {
-      const stage = mkdtempSync(join(tmpdir(), 'coda-npm-bootstrap-'));
-      try {
-        writeFileSync(join(stage, 'package.json'), `${JSON.stringify({ name, version: '0.0.0', description: 'Reserved for the first Coda plugin release.',
-          license: 'MIT', repository: manifest.repository, publishConfig: { access: 'public' } }, null, 2)}\n`);
-        writeFileSync(join(stage, 'README.md'), `# ${name}\n\nBootstrap placeholder. The usable release will be published by ${REPO}.\n`);
-        writeFileSync(join(stage, 'LICENSE'), readFileSync(join(ROOT, 'LICENSE')));
-        npm(['publish', '--access=public', '--tag=bootstrap', '--ignore-scripts'], stage);
-      } finally { rmSync(stage, { recursive: true, force: true }); }
-    }
-    // npm trust list --json prints nothing when empty and one JSON object per existing connection.
-    const trust = execFileSync('npm', ['trust', 'list', name, '--json', `--registry=${REGISTRY}`], { encoding: 'utf8' }).trim();
-    if (!trust) {
-      npm(['trust', 'github', name, '--repo', REPO, '--file', WORKFLOW, '--allow-publish', '--yes'], dir);
-    } else {
-      // Do not replace an existing trust connection automatically.
-      console.log(`${name} 已有可信发布配置，请核对：${trust}`);
-    }
-    await delay(2000);
+    try { values.push(...[JSON.parse(text.slice(i, end + 1))].flat()); } catch { throw bad(); }
+    i = end + 1;
   }
-  if (bootstrap && !dryRun) console.log('首发占位与配置已处理。请核对所有可信发布配置，再立即运行 gh workflow run publish.yml --repo coda-console/coda-plugins --ref main。');
+  if (values.some(value => !value || typeof value !== 'object' || Array.isArray(value))) throw bad();
+  return values.map(value => ({
+    type: value.type,
+    repository: value.repository ?? value.claims?.repository,
+    file: value.file ?? value.claims?.workflow_ref?.file,
+    environment: value.environment ?? value.claims?.environment,
+    permissions: [...(value.permissions ?? []), ...(value.allowPublish === true ? ['createPackage'] : [])],
+  }));
+}
+
+function trustDifferences(trust) {
+  const differences = [];
+  if (trust.type !== 'github') differences.push(`provider：预期 github，实际 ${trust.type}`);
+  if (trust.repository !== REPO) differences.push(`repository：预期 ${REPO}，实际 ${trust.repository}`);
+  if (trust.file !== WORKFLOW) differences.push(`workflow file：预期 ${WORKFLOW}，实际 ${trust.file}`);
+  if (trust.environment) differences.push(`environment：预期 无，实际 ${trust.environment}`);
+  if (!trust.permissions.includes('createPackage')) differences.push(`permissions：预期含 createPackage，实际 ${trust.permissions.join(',') || '无'}`);
+  return differences;
+}
+
+// Reserve a missing name with a 0.0.0 placeholder, then make sure its trust connection is this repo's publish.yml and nothing else.
+export function bootstrap({ dir, manifest: { name, repository } }, run = spawnSync) {
+  if (!published(name, run)) {
+    const stage = mkdtempSync(join(tmpdir(), 'coda-npm-bootstrap-'));
+    try {
+      writeFileSync(join(stage, 'package.json'), `${JSON.stringify({ name, version: '0.0.0', description: 'Reserved for the first Coda plugin release.',
+        license: 'MIT', repository, publishConfig: { access: 'public' } }, null, 2)}\n`);
+      writeFileSync(join(stage, 'README.md'), `# ${name}\n\nBootstrap placeholder. The usable release will be published by ${REPO}.\n`);
+      writeFileSync(join(stage, 'LICENSE'), readFileSync(join(ROOT, 'LICENSE')));
+      npm(run, ['publish', '--access=public', '--tag=bootstrap', '--ignore-scripts'], stage, `发布 ${name}@0.0.0 占位`);
+    } finally { rmSync(stage, { recursive: true, force: true }); }
+  }
+  const listed = run('npm', ['trust', 'list', name, '--json', ...REGISTRY_FLAGS], { encoding: 'utf8' });
+  if (listed.status !== 0) throw new Error(`读取 ${name} 可信发布配置失败：${listed.error?.message ?? listed.stderr ?? listed.stdout}`);
+  const trusts = parseTrust(listed.stdout ?? '');
+  if (!trusts.length) return npm(run, ['trust', 'github', name, '--repo', REPO, '--file', WORKFLOW, '--allow-publish', '--yes'], dir, `配置 ${name} 可信发布`);
+  const differences = trusts.flatMap(trustDifferences);
+  if (differences.length) throw new Error(`${name} 已有的可信发布配置与预期不符（预期 GitHub ${REPO} 的 ${WORKFLOW}，允许发布）：\n${differences.map(line => `  ${line}`).join('\n')}`);
+  console.log(`${name} 已有匹配的可信发布配置（GitHub ${REPO} ${WORKFLOW}），复用`);
+}
+
+// Exact SemVer 2.0.0 without build metadata: npm ignores `+build` and would match a different version.
+const EXACT_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-(0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$/;
+const ATTEMPTS = 5;
+
+// npm view --json redacts values that look like secrets, so read the public registry document of the version directly.
+async function registryVersion(name, version, fetch) {
+  const response = await fetch(`${REGISTRY}/${name.replace('/', '%2F')}/${encodeURIComponent(version)}`);
+  return response.status === 200 ? await response.json() : { status: response.status };
+}
+
+// Deprecate exactly one version that exists, then read it back; the registry may take a moment to show it. The package may be retired from plugins/.
+export async function deprecate({ name, version, message }, run = spawnSync, sleep = delay, fetch = globalThis.fetch) {
+  if (!NAME.test(name ?? '')) throw new Error(`--deprecate 需要 @coda-console/* 的 --package：${name}`);
+  if (!EXACT_VERSION.test(version ?? '')) throw new Error(`--deprecate 需要精确的单个 semver --version（不含 +build），不接受范围、通配符或 dist-tag：${version}`);
+  const text = message?.trim();
+  if (!text) throw new Error('--deprecate 需要非空的 --message');
+  const existing = await registryVersion(name, version, fetch);
+  if (existing.version !== version) throw new Error(`${name}@${version} 在 npm 上不存在（registry 返回 ${existing.status ?? JSON.stringify(existing.version)}）`);
+  npm(run, ['deprecate'], undefined, `废弃 ${name}@${version}`, ['--', `${name}@${version}`, text]);
+  let problem;
+  for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
+    try {
+      const data = await registryVersion(name, version, fetch);
+      if (data.version === version && data.deprecated === text) { console.log(`${name}@${version} 已废弃：${text}`); return; }
+      problem = data.version === version ? `实际 ${JSON.stringify(data.deprecated)}` : `读取失败：${data.status ?? data.version}`;
+    } catch (error) { problem = `读取失败：${error.message}`; }
+    if (attempt < ATTEMPTS) await sleep(2000);
+  }
+  throw new Error(`${name}@${version} 废弃核验失败：预期 ${JSON.stringify(text)}，${problem}`);
+}
+
+export async function main(argv = process.argv.slice(2), { run = spawnSync, sleep = delay, list = packages, fetch = globalThis.fetch } = {}) {
+  const { values } = parseArgs({ args: argv, options: { bootstrap: { type: 'boolean' }, 'dry-run': { type: 'boolean' }, package: { type: 'string' },
+    deprecate: { type: 'boolean' }, version: { type: 'string' }, message: { type: 'string' } } });
+  if (values.deprecate) {
+    if (values.bootstrap || values['dry-run']) throw new Error('--deprecate 不能与 --bootstrap、--dry-run 同用');
+    return deprecate({ name: values.package, version: values.version, message: values.message }, run, sleep, fetch);
+  }
+  if (values.version !== undefined || values.message !== undefined) throw new Error('--version、--message 只用于 --deprecate');
+  for (const { dir, manifest } of selectPackages(list(), values.package)) {
+    const { name, version } = manifest;
+    if (values['dry-run']) {
+      console.log(`${name}@${version}`);
+      npm(run, ['pack', '--dry-run', '--ignore-scripts'], dir, `打包检查 ${name}`);
+      continue;
+    }
+    if (!values.bootstrap) {
+      if (published(`${name}@${version}`, run)) { console.log(`${name}@${version} 已发布，跳过`); continue; }
+      publish(`${name}@${version}`, dir, run);
+      continue;
+    }
+    bootstrap({ dir, manifest }, run);
+    await sleep(2000);
+  }
+  if (values.bootstrap) console.log('首发占位与配置已处理。请核对所有可信发布配置，再立即运行 gh workflow run publish.yml --repo coda-console/coda-plugins --ref main。');
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main();
