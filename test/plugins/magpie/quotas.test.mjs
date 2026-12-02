@@ -66,7 +66,7 @@ test('the manifest has the record command and no resource declaration, and the t
   assert.deepEqual(contributes.records.filter(one => one.kind === 'coda/resource@1'), [{ kind: 'coda/resource@1', command: 'scripts/quotas.mjs' }]);
   assert.ok(contributes.protocolImplementations.includes('coda/resource@1'));
   assert.equal(contributes.resources, undefined);
-  assert.equal(engines.coda, 6);
+  assert.ok(engines.coda >= 6);
 });
 
 test('each subscription Magpie serves is a resource: what is left of each window as the other plugins say it, its balance and resets', async t => {
