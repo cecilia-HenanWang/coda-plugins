@@ -41,7 +41,7 @@ async function turn(t, updates, { error } = {}) {
   mkdirSync(join(home, '.local/bin'), { recursive: true });
   writeFileSync(join(home, '.local/bin/agy'), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fileURLToPath(new URL('./fixture.mjs', import.meta.url)))}\n`, { mode: 0o755 });
   const p = new AgentProcess({ onMessage: m => messages.push(m), command: manifest('antigravity').contributes.agents[0].command, cwd: home,
-    env: { ...process.env, HOME: home, CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('antigravity'), FAKE_AGY_TURN: JSON.stringify({ updates, error }) } });
+    env: { ...process.env, HOME: home, CODA_TOOLS: JSON.stringify({ agy: join(home, '.local/bin/agy') }), CODA_NODE: process.execPath, CODA_PLUGIN_PATH: pluginDir('antigravity'), FAKE_AGY_TURN: JSON.stringify({ updates, error }) } });
   t.after(async () => { await p.terminate(1500); p.kill(); rmSync(home, { recursive: true, force: true }); });
   const request = async (method, params) => (await p.request(method, params, { timeout: 5000 })).result;
   await request('initialize', { protocolVersion: 1, clientCapabilities: {} });
