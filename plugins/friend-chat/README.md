@@ -45,6 +45,55 @@
 - `read` 的游标就是 `localSeq`，消息按入库先后排，`after`、`before`、`limit` 照 `coda/session@1`；一页的 JSON 另限 768 KiB（宿主信封上限 1 MiB），放不下时最新页与 `before` 页少给较旧的、`after` 页少给较新的，至少一条，`more` 为 `true`；没有消息的页（含 `after` 之后没有新的）`cursor` 为 `null`；
 - 会话记录的 `status.head` 是最新的 `localSeq`，有新消息就一定前进；`post` 返回的 `cursor` 与 `head` 一致，Accord 的 watch 抢先入库了也不会重复。
 
+## 无群主群组（`lib/group-*.mjs`）
+
+- **群 ID**：`grp:` 加 SHA-256(`friend-chat:group:1\n` + 规范化 JSON `{ author, machine, nonce }`) 的前 32 位 hex，`nonce` 是 16～64 位小写 hex；不依赖任何事件，创建前就能算出。
+- **资格事件**（`create`、`admit`、`join`、`leave`）：种类 `friend-chat/group-event`，记录 ID `<群 ID>/m/<seq>`，记录体 `{ v: 1, group, seq, prevHash, type, sentAt, … }`。每个作者一条只含资格事件、从 1 起连续的自签链，`prevHash` 是本人上一条资格事件签名原件（`author/kind/id/version/body/sig/cert`）规范化 JSON 的 SHA-256。`create` 带 `nonce`、`title`；`admit` 带 `invitee`、`inviteeMachine`、`afterLeaveHash`；`join` 带 `admitHash`；`leave` 带 `lastEventSeq`。
+- **内容事件**（`text`、`profile`）：同一种类，记录 ID `<群 ID>/e/<termSeq>/<seq>`，记录体 `{ v: 1, group, seq, termHash, type, sentAt, … }`，不进资格链。`termHash` 是签发者这一任期的 `create`/`join` 的哈希，`termSeq` 是它在资格链上的 seq，`seq` 是任期内递增的正整数；`text` 带 `text`（≤ 16 KiB），`profile` 带 `title`、`revision`。所以过滤掉任何一条 `text` 都不会让资格链或别的事件断开。
+- **资格只看各人自己的资格链前缀**：`create` / `join` 入群、`leave` 退群都只能本人签；`admit` 的效力看邀请人签发它时是否在任期内，邀请人之后退群不连坐；一条邀请只能用一次；首次入群锁定签名机器，之后换机器签的一律拒收。
+- **重入须用退群之后签的邀请**：`admit.afterLeaveHash` 首次邀请为 `null`，重入时须等于受邀人最近一次 `leave` 的哈希；在职时预测不出将来的 `leave`，所以预签不出能重入的邀请。
+- **退群封存内容**：`leave.lastEventSeq` 是本任期发出的最后一条内容 seq（没有为 0）。之后只补收 `seq ≤ lastEventSeq` 的历史内容，超出的拒收；超出的若先于 `leave` 到，`leave` 落地后作废、不显示也不导出。
+- 同一批事件不论到达顺序，入账与可见结果都一样；缺前置（上一条资格事件、所引 `admit`、内容的任期）的进每群至多 512 条的待决池，前置落地后级联重检。同一资格 seq（或同一任期的内容 seq）另一条原件按首见为准拒收，记为冲突。
+- **群名**：未作废的 `profile` 里 `revision` 最高者胜，同 `revision` 取哈希字典序最大者；没有时用 `create` 的。
+- **邻居快照**：种类 `friend-chat/group-neighbors`，记录 ID `<群 ID>/neighbors`，`{ v: 1, group, type: 'neighbors', termHash, seq, updatedAt, peers }`；只收活跃成员锁定机器签的、属于其当前任期的，每人只留 `seq` 最高的一条，不进永久日志，退群即清，重入后旧任期的一律拒收。
+- **拉黑只影响读**：验收不看拉黑；对外同步页跳过被拉黑者的 `text`、资格链完整照给，游标照样推进过跳过的；读消息隐藏被拉黑者的发言，跨空洞凑满一页；会话 `head` 单独记在 `state.json` 的 `headSeq`（见下）。
+- **落盘**：`roots/<个人身份的哈希>/groups/<群的哈希>/events.ndjson` 每条已验收原件一行、只追加，重启重放恢复同样的 `localSeq`；末尾半截行按原始字节起点截掉，其余完整行必须直接入账，否则报带行号的损坏错误。`state.json`（邻居快照、同步元数据与 `headSeq`）临时文件加 rename 原子替换。一批写入中任一步失败，日志截回这批之前，内存从磁盘重建。
+
+## 群聊会话（`coda/session@1`）
+
+群引擎与私聊服务同启同停（`main.mjs`），投影由私聊服务统一维护：私聊与群聊共用一份 `coda/session@1` 记录集，首次整份 `replace`、之后只写变了的、撤下没了的，所以互不覆盖。群里有新入账、群名变了、拉黑名单变了、换了个人身份，都会重算投影。切换个人身份后，原身份的群会话暂时撤下（群聊只投影当前个人身份的群，历史文件不动），切回原身份后恢复。
+
+- **会话身份**：key 是 `<本机个人身份>:<群 ID>`（群 ID 以 `grp:` 开头，撞不上私聊的 `<本机个人身份>:<对方公钥>`），`spec.container` 是独立的群容器 `{ id: "<本机个人身份>:groups", title: "群聊" }`；`spec.title` 是当前收敛的群名，`status.participants` 是当前成员（本机标 `self`），`status.notify` 恒为 `true`。
+- **`status.state`**：在籍且本机个人证书有效为 `active`；已退群（原因「你已不在这个群里」）或证书过期暂不能签名为 `unreachable`，历史照读；已退群且本地没有过文本消息的不投影（有过就保留只读会话，不因历史发言此刻都被拉黑隐藏而撤下）。
+- **`status.head`**：已发布过的最大消息 `localSeq`，落盘在 `state.json` 的 `headSeq`，**只增不减**，重启不变、不会二次提醒。只有作者与签名机器都没被拉黑的新入账消息才推进它：拉黑某成员隐藏其历史发言时 `head` 不退（已读游标不失效），被拉黑者之后发来的消息不推进（不误触发未读与提醒），其他人的新消息 `localSeq` 更大、照常推进。
+- **`read`**：消息带 `sender`、`senderName`（退群者的历史发言也有名字）与 `parts`，按当前拉黑名单过滤并跨空洞翻页；一页的字节预算（768 KiB）按最终返回的消息对象算，放不下时少给，至少一条，`more` 为 `true`。
+- **`post`**：与私聊一样只收纯文本；同一个群的 `post` 一条接一条（落盘、发布 `head`、返回 `cursor` 做完下一条才开始），`cursor` 就是当时发布的 `head`。已退群或本机证书不能签名回 `invalid_state`（`effects: none`），不写入、不改 `head`。
+- **`provideSessions` 关闭**：撤下私聊与群聊两类投影，群同步引擎与待处理邀请照常；重开后立即恢复。
+- **代发只服务私聊**：`friend-chat-list` / `friend-chat-send` 只认容器是本机个人身份、参与者恰好两人的记录，群容器（`…:groups`）、`grp:` key 与没有容器的记录一律不列、不可选，两人群也不例外。
+
+## 群管理页（`view/`，视图 `groups`）
+
+目录聚合视图（清单 `directoryViews`），在「好友」页点「群聊」打开，会带上目标机器；页面顶部可切到空间里别的机器，读写都发给那台机器上的好友对话模块。外来文字（群名、成员名、公钥、错误信息）一律用 DOM API 渲染，不拼 HTML；手机窄屏优先，不依赖外部 CDN。
+
+- **状态栏**：当前机器、「刷新」与个人证书状态（与私聊同一口径：个人根签名且证书 `active`）。证书未生效或已过期时提示「暂不可新建/邀请/改名/退群，同步搬运与查看历史不受影响」，并停用这些按钮；拉黑、拒绝邀请、查看历史照常可用。没绑个人身份时提示去创建。
+- **待处理的群邀请**：群名、邀请人，提示「接受加入后可见邻居保留的历史消息」，「同意加入（签 join）」与「拒绝」。
+- **我的群聊**：新建群聊；点开一个群看成员（标「我」「直连可达 / 待同步名片 / 非直连」「已拉黑」、机器尾号、成员公布的群内邻居，非自己成员可拉黑）、改名、从直连未拉黑好友里邀请入群、退出群聊（二次确认：退群不解散群、不影响已拉入的人、重入需重新被邀请）。已退群但有历史的群标「已退群（只读历史）」，没有写入口。
+- **拉黑名单**：列出本机 Accord 原始 `status.blocked` 里的全部公钥（含不是好友的），可「解除拉黑」，也可输入 `ed25519:…` 按公钥拉黑。拉黑拦截该公钥的全部好友入口、隐藏其发言并不再转发，不代替移除好友。这份名单只在本插件读写，不进 `friends/machine@1`。
+
+后端动作在 `lib/group-view-bridge.mjs`，同时登记为 `coda.self.handle` 与 `groups` 视图的页面消息（`{ type, rid, … }` → `{ type: 'reply', rid, ok, value | error, effects, code }`）：
+
+| 动作 | 入参 | 说明 |
+| --- | --- | --- |
+| `groupSnapshot` | 无 | `{ root, machine, certActive, certUntil?, provideSessions, groups, pendingInvites, friends, blocked }`；`groups` 含在籍的群与有历史的已退群（成员带展示名、`self`、`link`（按（公钥，机器）对的直连状态：`ready` 直连可达（名片已发现或同步已建立）、`pending` 有直连通道、名片还在查、`no_card` 有直连通道但对方的群同步名片读不到、`none` 非直连；同一个人换了机器不算直连；自己为 `null`）、`blocked`、机器公钥，`neighbors` 为成员公布的邻居）；`friends` 是此刻可邀请的直连未拉黑、绑定了个人身份（`certified: true`）的好友（带 `channel`、`scope`；裸机器钥匙好友不列）；`blocked` 取自 `status.blocked`（`{ author, since, name }`） |
+| `groupCreate` | `{ title }` | 建群，回 `{ group }` |
+| `groupInvite` | `{ group, author, machine, channel, scope }` | 须与本机 Accord 此刻的某个绑定了个人身份（`certified: true`）的直连未拉黑好友通道完全一致，否则 `invalid_input`；签 `admit` 并落盘登记后立即回 `{ admitHash }`，投递在后台进行、送不到自动补投，对端确定性拒收（4xx，408、429 除外）就本次运行内不再投（重启后至多再试一次）（页面不会因对端网络卡住而超时） |
+| `groupAcceptInvite` / `groupDeclineInvite` | `{ group }` | 同意（签 `join`，落盘后立即返回，推给邀请人在后台进行）/ 拒绝待处理邀请 |
+| `groupRename` | `{ group, title }` | 签 `profile` 改群名 |
+| `groupLeave` | `{ group }` | 退群（签 `leave`，立即停掉该群同步；同群直连好友连同这条 `leave` 的哈希记进 `state.json` 的 `pendingLeavePeers`，后台带上本人资格链前缀补投，对方答 200 且这条 `leave` 已入账（`accepted` / `duplicate`）才划掉） |
+| `groupBlock` / `groupUnblock` | `{ author }` | 全局拉黑 / 解除一把 `ed25519:…` 公钥；不能拉黑自己的个人根或机器钥匙 |
+
+页面每次读快照都领递增代次，旧的读取晚到会被丢弃，10 秒自动轮询遇到还没回来的读取就跳过（写后刷新与切换机器仍作废旧读取）；写操作等不到回复时写明「请求已发出但响应超时，结果待确认，请刷新核对」，并立即重读核对。入参不合法一律 `invalid_input`（`effects: none`）；签发类动作在个人证书过期时由宿主回 `invalid_state`。
+
 ## 会话状态与 `unreachable`
 
 | 情形 | 有本地消息 | 没有本地消息 |
