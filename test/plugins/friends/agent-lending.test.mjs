@@ -143,7 +143,7 @@ async function setup(t, { dir, streamError, watchErrors = [] } = {}) {
 const catalogs = accord => accord.records.filter(r => r.kind === KIND_AGENTS);
 const read = async reader => new TextDecoder().decode((await reader.read()).value);
 
-test('the bridge protocol is valid, open to friends on exactly its four streams and to no plugin, and the manifest uses lend on coda/agent@1 at Level 42', () => {
+test('the bridge protocol is valid, open to friends on exactly its four streams and to no plugin, and the manifest uses lend on coda/agent@1 at Level 44', () => {
   const definition = manifest.contributes.protocols.find(one => one.name === BRIDGE);
   assert.equal(definitionProblem(definition, { namespace: 'friends', where: BRIDGE }), null);
   assert.deepEqual(Object.keys(definition.streams), ['acp-out', 'acp-in', 'project-in', 'project-out']);
@@ -158,7 +158,7 @@ test('the bridge protocol is valid, open to friends on exactly its four streams 
   assert.ok(manifest.contributes.protocolImplementations.includes(BRIDGE));
   assert.ok(manifest.contributes.reservedAccordKinds.includes(KIND_AGENTS));
   assert.deepEqual(manifest.uses[AGENT], ['read', 'lend']);
-  assert.equal(manifest.engines.coda, 42);
+  assert.equal(manifest.engines.coda, 44);
 });
 
 test('only Claude on this machine is granted, only to a machine of a friend bound now; nothing is written for a refusal, and the same grant again is the same row', async t => {
