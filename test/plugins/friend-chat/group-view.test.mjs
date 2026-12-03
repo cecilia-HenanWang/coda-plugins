@@ -277,20 +277,29 @@ test('快照带成员加好友状态与收到的申请，整份快照与各动�
   assert.deepEqual([one.requestId, one.requester, one.name, one.expires], [requestId, c.root, titleOf(c.root), sent.result.expires]);
   assert.deepEqual((await memberOf(view.a, group, c.root)).friend, { status: 'incoming', requestId, expires: sent.result.expires });
 
+  // 一次性收件私钥互认后即销毁，趁握手还没进行先取下。
+  const oneTimeKeys = Object.values((await secretsOf(c)).outgoingRequests ?? {}).map(one => one.recipientPrivateKey);
   const prepared = await view.a['friend-request-prepare']({ group, requestId });
   assert.deepEqual(Object.keys(prepared).toSorted(), ['expires', 'group', 'request', 'requestId', 'requester']);
   assert.deepEqual([prepared.group, prepared.requestId, prepared.requester, prepared.request.author], [group, requestId, c.root, c.root]);
   const { envelope, plaintext } = a.sealInvite(prepared);
   const approved = await view.a['friend-request-approve']({ group, requestId, envelope });
-  assert.deepEqual([approved.result.status, (await memberOf(view.a, group, c.root)).friend.status, (await view.a.groupSnapshot()).groups[0].incoming], ['invited', 'invited', []]);
+  assert.equal(approved.result.status, 'invited');
+  assert.deepEqual((await view.a.groupSnapshot()).groups[0].incoming, [], '审批后待处理的申请已消失');
 
-  const secrets = [(await secretsOf(a)).inboxKey.privateKey, (await secretsOf(c)).inboxKey.privateKey, ...Object.values((await secretsOf(c)).outgoingRequests ?? {}).map(one => one.recipientPrivateKey),
+  const secrets = [(await secretsOf(a)).inboxKey.privateKey, (await secretsOf(c)).inboxKey.privateKey, ...oneTimeKeys,
     plaintext.authKey, plaintext.bindingToken, plaintext.control].filter(Boolean);
   assert.ok(secrets.length >= 5);
-  const shown = JSON.stringify([sent, prepared, approved, await view.a.groupSnapshot(), await view.b.groupSnapshot(), await view.c.groupSnapshot()]);
-  for (const secret of secrets) assert.ok(!shown.includes(secret), '页面可见的数据里没有私钥与口令');
-  assert.ok(!/authKey|bindingToken|privateKey/i.test(shown));
+  // 握手进行到哪一步不定，页面可见的数据在每个阶段都不含私钥、口令与封套明文。
+  const noSecrets = async (...seen) => {
+    const shown = JSON.stringify([...seen, await view.a.groupSnapshot(), await view.b.groupSnapshot(), await view.c.groupSnapshot()]);
+    for (const secret of secrets) assert.ok(!shown.includes(secret), '页面可见的数据里没有私钥与口令');
+    assert.ok(!/authKey|bindingToken|privateKey/i.test(shown));
+  };
+  await noSecrets(sent, prepared, approved);
   await until(async () => (await memberOf(view.a, group, c.root)).friend.status === 'friend' && (await memberOf(view.c, group, a.root)).friend.status === 'friend', 'C 自动接入后互为好友');
+  assert.deepEqual((await view.a.groupSnapshot()).groups[0].incoming, []);
+  await noSecrets(sent, prepared, approved);
 });
 
 test('忽略申请后不再列出；已是好友、对方先申请（本人公钥较小）、同人重复申请回对应状态；入参拒绝', async t => {

@@ -188,13 +188,13 @@ test('A 拉黑 B 不破坏 C：A—B 长读立即断开，B 之后的发言 A �
   await a.engine.sendText(group, 'a1');
   await until(has(c, group, 'a1'), 'C 收到 a1');
   await until(has(e, group, 'c1'), 'E 经 A 收到 c1');
-  assert.ok((await c.texts(group)).includes('b 拉黑后'), 'C 自己照常收 B 的');
+  await until(has(c, group, 'b 拉黑后'), 'C 自己照常收 B 的');
   assert.ok(!(await a.texts(group)).includes('b 拉黑后'));
   assert.ok(!(await e.texts(group)).includes('b 拉黑后'), 'A 不替 B 传播');
   assert.equal(net.pipes(a, b), 0);
   assert.equal(await ask(b, a, 'sync', { body: { op: 'pull', group, limit: 10 } }).catch(error => error.code), 'not_found');
   // A 的邻居快照剔除了 B；取消拉黑后 B 的发言回来。
-  assert.deepEqual((await c.engine.getGroup(group)).neighbors[a.root], [c.root, e.root].sort());
+  await until(async () => JSON.stringify((await c.engine.getGroup(group)).neighbors[a.root]) === JSON.stringify([c.root, e.root].sort()), 'C 看到 A 的邻居快照已剔除 B');
   await a.engine.unblockAuthor(b.root);
   await until(async () => (await a.texts(group)).includes('b 拉黑前'), '取消拉黑后可见');
   await until(() => net.pipes(a, b) > 0, 'A—B 重新连上');

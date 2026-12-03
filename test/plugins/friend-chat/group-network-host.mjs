@@ -95,7 +95,14 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
         blocked: [...node.blocked].map(([author, since]) => ({ author, since })),
       } };
   }
-  const notify = node => { for (const listener of [...node.listeners]) listener({ type: 'MODIFIED', id: 'local', entry: entry(node) }); };
+  // 监听返回的 Promise（引擎把这次 Accord 变化对齐完才落定）记在 `node.told`，`node.settled()` 等它们落定。
+  const notify = node => {
+    for (const listener of [...node.listeners]) {
+      const told = Promise.resolve(listener({ type: 'MODIFIED', id: 'local', entry: entry(node) }));
+      node.told.add(told);
+      told.then(() => node.told.delete(told), () => node.told.delete(told));
+    }
+  };
 
   function verify(node, { record, checkCertNow }) {
     if (!RESERVED.has(record?.kind)) throw fail('forbidden', `种类 ${record?.kind} 不是插件 friend-chat 声明保留的，不能验`);
@@ -357,7 +364,7 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
     const cert = { from: START, until: START + certHours * HOUR };
     cert.sig = signText(keys.root.privateKey, canonicalJson({ key: keys.machine.key, from: cert.from, until: cert.until }));
     const node = { name, keys, root: keys.root.key, machine: keys.machine.key, cert, friends: new Set(), blocked: new Map(), listeners: new Set(),
-      signs: [], publishes: [], accepts: [], handshakes: [], calls: [], tunnelSeen: { relay: [], authorize: [], handle: [] }, links: new Map(), bindings: new Map(), extraFriends: [], faults: { accept: [], handshake: [], sign: [] }, holdCard, certified: true, online: true, handling: new Set(), engine: null, dir: await mkdtemp(join(tmpdir(), `friend-chat-group-${name}-`)) };
+      signs: [], publishes: [], accepts: [], handshakes: [], calls: [], tunnelSeen: { relay: [], authorize: [], handle: [] }, links: new Map(), bindings: new Map(), extraFriends: [], faults: { accept: [], handshake: [], sign: [] }, holdCard, certified: true, online: true, handling: new Set(), told: new Set(), engine: null, dir: await mkdtemp(join(tmpdir(), `friend-chat-group-${name}-`)) };
     // 这台后端：自己的后端 ID，记录 ID 由它派生。
     node.syncRecordId = derivedId(`backend:${randomUUID()}`, 'friend-chat', GROUP_SYNC, 'local');
     node.machineId = randomUUID();
@@ -428,6 +435,10 @@ export function groupNetwork(t, { clock = manualClock() } = {}) {
       node.keys.root = root;
       node.root = node.keys.root.key;
       cert.sig = signText(node.keys.root.privateKey, canonicalJson({ key: node.machine, from: cert.from, until: cert.until }));
+    };
+    // 只给测试用：等到至今每次 Accord 通知，本端引擎都处理完（身份切换、对齐、隧道任期都已落定；成败都不抛出）。
+    node.settled = async () => {
+      while (node.told.size) await Promise.allSettled([...node.told]);
     };
     node.start = async () => {
       const timing = { now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer };
