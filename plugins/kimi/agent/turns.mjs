@@ -7,7 +7,10 @@
 // first of Coda's prompts' turns that began after it was sent. A prompt whose turn failed is answered with that failure
 // (errors.mjs), which Kimi's ACP answers as `end_turn`. What is said in a goal's turn or a held prompt's is told as
 // this session's updates; a turn from before this agent process (`startedAt`) is another process's and is not told.
+// What a prompt's turn's steps used (the wire's `usage.record`, summed by the turn) is told with that prompt's answer
+// (usage.mjs), held with it when the answer is; a failed answer says none.
 import { failedAnswer, turnFailure } from './errors.mjs';
+import { sumUsage, withUsage } from './usage.mjs';
 
 const CONTINUES = '目标未完成前，每轮结束后自动继续';
 // How Kimi's ACP answers a turn that ended so.
@@ -17,8 +20,10 @@ export class KimiTurns {
   constructor({ sessionId, startedAt = 0 }) {
     this.sessionId = sessionId; this.startedAt = startedAt;
     // The goal as told ({ id, active, state, turn, failure }) and as the wire last left it. Main turns going, those whose content is
-    // told, the last Coda prompt's turn seen, and the prompts held.
+    // told, the last Coda prompt's turn seen, the prompts held, and what each user turn's steps used (its id), told with
+    // the answer of the prompt whose turn it ran.
     this.goal = null; this.latest = null; this.going = new Set(); this.telling = new Set(); this.user = null; this.held = [];
+    this.spent = new Map();
     // The id of the compaction going, told as `compaction_update` (docs/agent-protocol.md): Kimi's ACP says it in text only.
     this.compaction = null;
   }
@@ -39,6 +44,7 @@ export class KimiTurns {
       else if (entry.type === 'turn') this.begin(entry, told);
       else if (entry.type === 'ended') this.end(entry, told);
       else if (entry.type === 'compaction') this.compact(entry, told);
+      else if (entry.type === 'usage') this.spent.set(entry.turnId, sumUsage(this.spent.get(entry.turnId), entry.usage));
       else if (entry.type === 'update' && this.telling.has(entry.turnId)) told.push(update(this.sessionId, entry.update));
     }
     return told;
@@ -96,13 +102,25 @@ export class KimiTurns {
     const i = this.held.findIndex(h => h.turnId === turnId);
     if (i >= 0) {
       const { answer } = this.held.splice(i, 1)[0];
-      told.push(failure ? failedAnswer(answer, failure) : answered(answer, STOPPED[reason] ?? 'end_turn'));
-    }
+      // The held answer is told once the turn that ran it ended, with what that turn's steps used.
+      const usage = this.spent.get(turnId) ?? null;
+      this.spent.delete(turnId);
+      told.push(failure ? failedAnswer(answer, failure) : withUsage(answered(answer, STOPPED[reason] ?? 'end_turn'), usage));
+    } else if (failure) this.spent.delete(turnId);
   }
   // How the turn of the prompt sent at `sentAt` failed, once it ended so; null otherwise. For an answer not held.
   failure(sentAt) {
     const user = this.user;
     return user && !user.claimed && user.ended && user.time >= sentAt ? user.failure : null;
+  }
+  // What the turn of the prompt sent at `sentAt` used, once that turn ended; null otherwise. For an answer not held, and
+  // taken once, with the answer that follows the turn it ran. A turn from before the prompt was sent is not its own.
+  take(sentAt) {
+    const user = this.user;
+    if (!user || user.claimed || !user.ended || user.time < sentAt) return null;
+    const usage = this.spent.get(user.turnId) ?? null;
+    this.spent.delete(user.turnId);
+    return usage;
   }
   // The goal's turn is over: it waits for the next, or ends, and the goal that replaced it is told.
   settle(told) {
@@ -121,9 +139,10 @@ export class KimiTurns {
     told.push(wait({ sessionId: this.sessionId, waitId: this.goal.id, state, ...more }));
   }
   // Coda stopped: Kimi's ACP cannot stop a turn it does not drive, so a held prompt is answered as stopped now, and what its
-  // turn says if it still runs is not told.
+  // turn says if it still runs is not told. What a still-running turn used is never any answer's.
   cancel() {
     for (const held of this.held) this.telling.delete(held.turnId);
+    this.spent.clear();
     return this.held.splice(0).map(held => answered(held.answer, 'cancelled'));
   }
   // The files no longer read as understood: the goal ends, and held answers are passed on as Kimi gave them.
@@ -131,7 +150,7 @@ export class KimiTurns {
     const told = [];
     if (this.compaction) this.compact({ phase: 'cancel' }, told);
     if (open(this.goal)) { this.goal.turn = undefined; this.say(told, 'failed'); }
-    this.going.clear(); this.telling.clear(); this.user = null;
+    this.going.clear(); this.telling.clear(); this.user = null; this.spent.clear();
     return [...told, ...this.held.splice(0).map(held => held.answer)];
   }
 }

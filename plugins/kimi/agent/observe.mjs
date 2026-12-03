@@ -3,6 +3,7 @@ import { open, readdir, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { KimiSubagentBridge, loopUpdate } from './subagents.mjs';
+import { wireUsage } from './usage.mjs';
 
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const identifier = value => typeof value === 'string' && /^[\w-]+$/.test(value);
@@ -48,7 +49,9 @@ export function kimiSession({ sessionId, cwd, env = {}, version, startedAt = 0, 
   let directory;
   let subagents;
   // Lines of the main wire whose goal and turns were already given (`main`). The first look gives what it finds as of
-  // its end: the wire before it is another process's, or this one's from before it looked.
+  // its end: the wire before it is another process's, or this one's from before it looked — except that the turns this
+  // process began are replayed on top of it, so that what a prompt of Coda's used before the look read the wire is not
+  // left out of its answer.
   let given = null;
   return {
   // Calls `changed` whenever the session's files may have changed, and once its watches are in place; `lost` if one
@@ -77,7 +80,8 @@ export function kimiSession({ sessionId, cwd, env = {}, version, startedAt = 0, 
   // the schedule config that count uses (`schedule`), and what its subagents said since the last look, to `emit` as their
   // own sessions' updates. `main` is what the main wire added since the last look, in its order, for turns.mjs: the goal
   // as it changes, each main turn as it begins and ends (with the error a failed one ended with), and what is said in a
-  // goal's or Coda's prompt's turn (as ACP updates), and each compaction of its context as it begins and ends; it opens with the goal and the turns still going as of the last look. A cron's prompt and a goal's objective
+  // goal's or Coda's prompt's turn (as ACP updates), each step's usage of a Coda prompt's turn (`usage`, summed by the
+  // turn), and each compaction of its context as it begins and ends; it opens with the goal and the turns still going as of the last look. A cron's prompt and a goal's objective
   // do not leave here, only a short title cut from the first line. Null when the files are not this session's, or not laid
   // out as understood; a read that fails (a file being written) throws. A cron or goal event that is not the shape
   // understood is skipped, so one of them cannot hide the tasks.
@@ -146,10 +150,20 @@ export function kimiSession({ sessionId, cwd, env = {}, version, startedAt = 0, 
     // Main turns begun and not yet ended. Kimi writes the next turn's start before the end of the one it follows.
     const going = new Map();
     const main = [];
+    // The turns this process began are told on the first look by their starts, ends and usage, in the wire's order
+    // after the snapshot (a prompt of Coda's may have run and ended before the look read the wire): the snapshot tells
+    // the goal as of the wire's end and the turns of another process's still going, this process's own turns left to
+    // their own entries — a turn begun once enters the telling once, and a turn still going is not ended by the
+    // replay of one before it. A goal already ended is not told at all: Coda never knew of it, and a wait for it now
+    // would be a task with nothing behind it. Not what was said in the turns — the ACP has told that itself for a
+    // prompt's turn. The wire's turns from before this process (`startedAt`) are not told: another process's, whose
+    // conversation is not told again.
+    const own = given === null ? [] : null;
+    const mine = time => Number.isSafeInteger(time) && time >= startedAt;
     let turnEndedAt = 0, goal = null, loopTurn = null;
     const since = () => {
       if (goal) main.push({ type: 'goal', id: goal.id, title: goal.title, active: goal.active });
-      for (const [turnId, turn] of going) if (turn.kind) main.push({ type: 'turn', turnId, ...turn });
+      for (const [turnId, turn] of going) if (turn.kind && !mine(turn.time)) main.push({ type: 'turn', turnId, ...turn });
     };
     const from = given ?? lines.length;
     for (let i = 0; i < lines.length; i++) {
@@ -166,16 +180,33 @@ export function kimiSession({ sessionId, cwd, env = {}, version, startedAt = 0, 
           noteFire(crons, event, span.turn);
           const turn = { kind: turnKind(event.origin), time: event.time };
           going.set(event.turnId, turn);
-          if (fresh) main.push({ type: 'turn', turnId: event.turnId, ...turn });
+          const begun = { type: 'turn', turnId: event.turnId, ...turn };
+          if (fresh) main.push(begun);
+          else if (own && mine(event.time)) own.push(begun);
         }
       } else if (event.type === 'turn.ended') {
         if (event.agentId !== 'main' || !going.has(event.turnId) || !['completed', 'cancelled', 'failed', 'blocked'].includes(event.reason) ||
           !Number.isSafeInteger(event.time) || event.time <= 0) return unread('files:layout');
+        const turn = going.get(event.turnId);
         going.delete(event.turnId);
         turnEndedAt = event.time;
         for (const cron of crons.values()) if (cron.fireTurn === event.turnId) cron.fireEnded = true;
         if (span.turn?.turnId === event.turnId) span.turn = null;
-        if (fresh) main.push({ type: 'ended', turnId: event.turnId, reason: event.reason, ...(object(event.error) ? { error: event.error } : {}) });
+        const ended = { type: 'ended', turnId: event.turnId, reason: event.reason, ...(object(event.error) ? { error: event.error } : {}) };
+        if (fresh) main.push(ended);
+        else if (own && turn?.kind && mine(turn.time)) own.push(ended);
+      } else if (event.type === 'usage.record') {
+        // A step's usage as the wire records it, written in the turn it is used in (it names no turn; `usageScope` 'turn'),
+        // the only place it is counted: the `step.end` beside it says the same and is not read (subagents.mjs). Summed per
+        // turn (turns.mjs) and told with the answer of the prompt whose user turn used it. A turn of the goal's, a cron's
+        // or a subagent's belongs to no prompt of Coda's, and neither does a record that says no readable count.
+        const usage = event.agentId === 'main' && event.usageScope === 'turn' ? wireUsage(event.usage) : null;
+        const turn = span.turn ? going.get(span.turn.turnId) : undefined;
+        if (usage && turn?.kind === 'user') {
+          const counted = { type: 'usage', turnId: span.turn.turnId, usage };
+          if (fresh) main.push(counted);
+          else if (own && mine(turn.time)) own.push(counted);
+        }
       } else if (COMPACTION[event.type]) {
         if (fresh && event.agentId === 'main') main.push({ type: 'compaction', phase: COMPACTION[event.type], time: event.time });
       } else if (event.type === 'goal.create' || event.type === 'goal.update' || event.type === 'goal.clear') {
@@ -193,6 +224,7 @@ export function kimiSession({ sessionId, cwd, env = {}, version, startedAt = 0, 
       }
     }
     if (from >= lines.length) since();
+    if (own) main.push(...own);
     given = lines.length;
     return { tasks, turnEndedAt, main, schedule: await cronClock(home, env, signal),
       crons: [...crons.values()].map(publishCron) };

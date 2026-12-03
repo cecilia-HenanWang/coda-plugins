@@ -7,7 +7,8 @@ import { kimiDisplayNames } from './display.mjs';
 // The turns Kimi's ACP does not tell, its goal's and those of prompts it queued behind them, are told from its files too
 // (turns.mjs): an answer Kimi gave at once to a prompt in which it said nothing waits for that look, and is held if Kimi
 // has not run the prompt yet.
-// Nothing waits on a look longer than `hold`. CODA_DISABLE_RUNTIME_PATCHES=kimi leaves a plain relay. A known quota error in
+// Nothing waits on a look longer than `hold`. A successful prompt answer carries what its turn's steps used
+// (`usage.record` of its user turn on the wire, summed; usage.mjs), read by that same look. CODA_DISABLE_RUNTIME_PATCHES=kimi leaves a plain relay. A known quota error in
 // a prompt's answer is classified at this boundary (errors.mjs), without retrying or changing other errors; an `end_turn`
 // Kimi gave to a prompt whose turn its files say failed is passed on as that failure, and so is a -32000 to a prompt whose turn its files
 // say ended on a lost login (`auth.login_required`). A Kimi of the version checked whose files are not laid out as understood
@@ -15,6 +16,7 @@ import { kimiDisplayNames } from './display.mjs';
 // docs/agent-protocol.md「没适配的东西」): the user is told what goes unseen. So is another version of Kimi, whose files are not
 // read at all: it is told what that costs, as the others are: the tasks, subagents and crons are not shown, and a turn that failed may show as one that went well.
 import { classifyKimiError, failedAnswer } from './errors.mjs';
+import { withUsage } from './usage.mjs';
 import { SUPPORTED, kimiSession } from './observe.mjs';
 import { KimiWaits } from './waits.mjs';
 import { KimiTurns } from './turns.mjs';
@@ -88,6 +90,9 @@ export class KimiRelay {
       const failure = sent ? this.turns?.failure(sent.at) : null;
       if (failure && (message.result?.stopReason === 'end_turn' || failure.kind === 'auth_required' && message.error?.code === -32000))
         message = failedAnswer(message, failure);
+      // The answer says what its turn's steps used, taken once (turns.mjs); a failed answer, or one that already says its
+      // own usage, is passed on as it is.
+      if (sent) message = withUsage(message, this.turns?.take(sent.at) ?? null);
       this.say(message);
       const sessionId = asked && !('error' in message) ? message.result?.sessionId ?? asked.sessionId : undefined;
       if (typeof sessionId === 'string') this.begin(sessionId, asked.cwd);

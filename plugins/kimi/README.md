@@ -8,6 +8,8 @@ Kimi Code Agent：Coda 的入口在运行机的 kimi acp 与 Coda 之间转发�
 
 压缩上下文（自动，或用户的 `/compact`）：Kimi 的 ACP 只用一段文字说，所以读主 Agent 的 wire（`agents/main/wire.jsonl`）里的 `full_compaction.begin`、`full_compaction.complete`、`full_compaction.cancel`，按 ACP `compaction_update` 报给 Coda：开始 `in_progress`，完成 `completed`，取消 `failed`，同一次压缩用同一个 `compactionId`。和其余会话文件观察一样，只认核对过的 Kimi 版本；本进程启动前就开始的压缩只报结束。子 Agent 的压缩不报。
 
+每轮的 Token 用量（`agent/usage.mjs`）：Kimi 的 ACP 回执不带用量，所以读同一份主 wire 里的 `usage.record`（每步调一次模型记一条，`usageScope: "turn"`，不写轮次号，归它所在的轮），一轮多步累加，随该 prompt 的成功回执 `result.usage` 报给 Coda：`inputOther`→`inputTokens`、`output`→`outputTokens`、`inputCacheRead`→`cachedReadTokens`、`inputCacheCreation`→`cachedWriteTokens`（各按非负安全整数），`totalTokens` 为四项之和。这里报的是 Token 用量，不是会员费用：五小时／七天额度与会员余额是资源页「Kimi」另问 CLI 的，两者口径无关。相邻 `step.end` 里的相同用量不重复计；目标、定时与子 Agent 轮次的用量不属于任何 prompt，不报（子 Agent 的记在它自己的 wire 里）；回执自带的 `result.usage` 按 Coda `normalizeTurnUsage` 的同一契约逐项判定：无 breakdown 时顶层四项计数（及 `thoughtTokens`）须可读（非负安全整数）且至少一项在，有 breakdown 时顶层四项不读、只校验 `thoughtTokens`，breakdown 须为非空数组、每项有模型身份（`model` 单独，或 `service`（模型服务的 `coda://` 引用）配 `asked`/`served`）、自带可读计数、同模型合计不溢出，顶层 `service`/`asked`（如有）同样校验——判得过原样保留，判不过或空 usage 的整笔由该轮 wire 用量补报；失败回执不带用量；暂扣的答复等跑它的那一轮结束发时一并带上；多步或四项求和超出非负安全整数范围时整笔不上报（宁缺不失真）；本进程自己的轮次即使在入口第一次读 wire 前就已跑完，也照常计入——首看快照报 wire 末态，本进程轮次的开始、结束与用量按 wire 顺序补在其后，仍在跑的轮次不会被早一轮的结束切回 waiting，首读前已结束的目标从未向 Coda 登记、不再补发等待；启动前已在跑或已结束的轮次属于之前的进程，不计。
+
 ## 资源页：账号与额度
 
 资源页的「Kimi」显示这台机器上 Kimi CLI 的登录与额度，可从 Coda 安装和登录。

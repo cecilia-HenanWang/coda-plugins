@@ -1,5 +1,6 @@
 // The main turns Kimi's ACP does not tell (plugins/kimi/agent/turns.mjs), read from its main wire: its goal is a timer whose
-// turns are handled with what they say, and a Coda prompt Kimi queued behind one is answered once the turn that runs it ends.
+// turns are handled with what they say, a Coda prompt Kimi queued behind one is answered once the turn that runs it ends,
+// and what a prompt's turn's steps used (`usage.record`, usage.mjs) is told with its answer.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -267,4 +268,267 @@ test('a compaction going when the files stop reading as understood ends failed',
   turns.read([{ type: 'compaction', phase: 'begin', time: 1 }]);
   assert.deepEqual(turns.lost().map(m => m.params.update.status), ['failed']);
   assert.deepEqual(turns.lost(), []);
+});
+
+// A step's usage as the main wire records it: `usage.record`, of the turn it is written in (it names none), each field a
+// non-negative safe integer as the record says it.
+const used = (time, usage, more = {}) => [{ type: 'usage.record', usage, usageScope: 'turn', time, ...more }];
+
+test('an answer says what its turn\'s steps used, summed over them; the same numbers in step.end are not counted again', async t => {
+  const f = await layout(t);
+  const { r, out, prompt } = await relay(t, f);
+  prompt(2);
+  const ran = Date.now();
+  const first = { inputOther: 100, output: 20, inputCacheRead: 300, inputCacheCreation: 5 };
+  const second = { inputOther: 50, output: 10, inputCacheRead: 30, inputCacheCreation: 0 };
+  await f.write(...begin(2, ran, { kind: 'user' }),
+    ...used(ran, first), loop(2, ran, { type: 'step.end', step: 1, usage: first }),
+    ...used(ran, second), loop(2, ran, { type: 'step.end', step: 2, usage: second }),
+    ended(2, ran + 1));
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.deepEqual(out.at(-1).result, { stopReason: 'end_turn',
+    usage: { totalTokens: 515, inputTokens: 150, outputTokens: 30, cachedReadTokens: 330, cachedWriteTokens: 5 } });
+});
+
+test('a prompt queued behind a goal turn is answered with what the turn that ran it used, not the goal\'s', async t => {
+  const f = await layout(t);
+  const { r, out, looked, prompt } = await relay(t, f);
+  const now = Date.now();
+  await f.write(goal(now - 10), ...begin(1, now - 5));
+  await looked();
+  // The goal turn's own usage belongs to no prompt of Coda's.
+  await f.write(...used(now, { inputOther: 999, output: 99, inputCacheRead: 99, inputCacheCreation: 9 }));
+  prompt(2);
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.equal(out.some(m => m.id === 2), false);
+  const ran = Date.now() + 1;
+  await f.write(...begin(2, ran, { kind: 'user' }), ended(1, ran),
+    ...used(ran, { inputOther: 40, output: 4, inputCacheRead: 0, inputCacheCreation: 0 }), ended(2, ran + 1));
+  await looked();
+  assert.deepEqual(out.find(m => m.id === 2).result, { stopReason: 'end_turn',
+    usage: { totalTokens: 44, inputTokens: 40, outputTokens: 4, cachedReadTokens: 0, cachedWriteTokens: 0 } });
+});
+
+test('an answer that already says its own usage is passed on as it is', async t => {
+  const f = await layout(t);
+  const { r, out, prompt } = await relay(t, f);
+  prompt(2);
+  const ran = Date.now(), said = { totalTokens: 7, inputTokens: 3, outputTokens: 4 };
+  await f.write(...begin(2, ran, { kind: 'user' }), ...used(ran, { inputOther: 500, output: 50, inputCacheRead: 5, inputCacheCreation: 0 }), ended(2, ran + 1));
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn', usage: said } });
+  await r.drained();
+  assert.deepEqual(out.at(-1).result, { stopReason: 'end_turn', usage: said });
+});
+
+test('a turn from before the relay (a restart, a resume) counts for no answer: only what a prompt\'s own turn used is told', async t => {
+  const f = await layout(t);
+  await f.write(...begin(1, 10, { kind: 'user' }), ...used(11, { inputOther: 999, output: 99, inputCacheRead: 99, inputCacheCreation: 9 }), ended(1, 12));
+  const { r, out, prompt } = await relay(t, f);
+  prompt(2);
+  const ran = Date.now();
+  await f.write(...begin(2, ran, { kind: 'user' }), ...used(ran, { inputOther: 10, output: 1, inputCacheRead: 2, inputCacheCreation: 0 }), ended(2, ran + 1));
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.deepEqual(out.at(-1).result, { stopReason: 'end_turn',
+    usage: { totalTokens: 13, inputTokens: 10, outputTokens: 1, cachedReadTokens: 2, cachedWriteTokens: 0 } });
+});
+
+test('a prompt queued onto a turn already going is answered with what the turn that ran it used, not that going one\'s', async t => {
+  const f = await layout(t);
+  // A user turn from before the relay, still going as the first look finds it.
+  await f.write(...begin(1, 10, { kind: 'user' }));
+  const { r, out, looked, prompt } = await relay(t, f);
+  const now = Date.now();
+  await f.write(...used(now, { inputOther: 999, output: 99, inputCacheRead: 99, inputCacheCreation: 9 }));
+  prompt(2);
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.equal(out.some(m => m.id === 2), false);
+  const ran = Date.now() + 1;
+  await f.write(ended(1, ran), ...begin(2, ran, { kind: 'user' }),
+    ...used(ran, { inputOther: 10, output: 1, inputCacheRead: 2, inputCacheCreation: 0 }), ended(2, ran + 1));
+  await looked();
+  assert.deepEqual(out.find(m => m.id === 2).result, { stopReason: 'end_turn',
+    usage: { totalTokens: 13, inputTokens: 10, outputTokens: 1, cachedReadTokens: 2, cachedWriteTokens: 0 } });
+});
+
+test('a prompt whose turn failed is answered with that failure, no usage invented', async t => {
+  const f = await layout(t);
+  const { r, out, prompt } = await relay(t, f);
+  prompt(2);
+  const ran = Date.now();
+  await f.write(...begin(2, ran, { kind: 'user' }), ...used(ran, { inputOther: 500, output: 50, inputCacheRead: 5, inputCacheCreation: 0 }), failed(2, ran + 1, QUOTA));
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.deepEqual(out.at(-1), { jsonrpc: '2.0', id: 2,
+    error: { code: -32603, message: QUOTA.message, data: { _meta: { coda: { failure: { kind: 'quota_exhausted' } } } } } });
+});
+
+test('a usage record that says nothing readable is no record; one that says part of it says that part alone; other scopes, agents and turns are not this turn\'s', async t => {
+  const f = await layout(t);
+  const { r, out, prompt } = await relay(t, f);
+  prompt(2);
+  const ran = Date.now();
+  await f.write(...begin(2, ran, { kind: 'user' }),
+    { type: 'usage.record', usage: 'not a record', usageScope: 'turn', time: ran },
+    ...used(ran, { inputOther: -1, output: 2.5, inputCacheRead: 'x', inputCacheCreation: 1 }),
+    ...used(ran, { inputOther: 700, output: 0, inputCacheRead: 0, inputCacheCreation: 0 }, { usageScope: 'session' }),
+    ...used(ran, { inputOther: 800, output: 0, inputCacheRead: 0, inputCacheCreation: 0 }, { agentId: 'agent-1' }),
+    ...used(ran, { inputOther: 10, output: 2, inputCacheRead: 1, inputCacheCreation: 0 }),
+    ended(2, ran + 1),
+    ...used(ran + 2, { inputOther: 900, output: 0, inputCacheRead: 0, inputCacheCreation: 0 }));
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.deepEqual(out.at(-1).result, { stopReason: 'end_turn',
+    usage: { totalTokens: 14, inputTokens: 10, outputTokens: 2, cachedReadTokens: 1, cachedWriteTokens: 1 } });
+});
+
+// A first prompt of this process that ran and ended before the first look read the wire: the first look tells its
+// turn's start, end and usage after its snapshot (the answer that follows is answered with them), while the wire's
+// turns from before this process are told by nothing.
+test('the first look counts what this process\'s prompt used though its turn ran before the look read the wire; an earlier process\'s turn counts for no answer', async t => {
+  const f = await layout(t);
+  // An earlier process's turn, then this process's first prompt, both already on the wire as it is first read.
+  await f.write(...begin(1, 10, { kind: 'user' }), ...used(11, { inputOther: 999, output: 99, inputCacheRead: 99, inputCacheCreation: 9 }), ended(1, 12),
+    ...begin(2, 20, { kind: 'user' }), ...used(21, { inputOther: 10, output: 1, inputCacheRead: 2, inputCacheCreation: 0 }), ended(2, 22));
+  const startedAt = 15;
+  const session = kimiSession({ sessionId: SESSION, cwd: f.cwd, env: { KIMI_CODE_HOME: f.home }, version: '2.1.1', startedAt });
+  const turns = new KimiTurns({ sessionId: SESSION, startedAt });
+  const facts = await session.observe({ signal: new AbortController().signal });
+  assert.equal(turns.read(facts.main).length, 0);
+  assert.deepEqual(turns.take(18), { inputTokens: 10, outputTokens: 1, cachedReadTokens: 2, cachedWriteTokens: 0 });
+  assert.equal(turns.take(18), null);
+  // The same wire read by a process that started before either turn: both turns are its own, and its latest prompt's
+  // answer says what that prompt's turn used.
+  const turns2 = new KimiTurns({ sessionId: SESSION, startedAt: 5 });
+  turns2.read((await kimiSession({ sessionId: SESSION, cwd: f.cwd, env: { KIMI_CODE_HOME: f.home }, version: '2.1.1', startedAt: 5 })
+    .observe({ signal: new AbortController().signal })).main);
+  assert.deepEqual(turns2.take(19), { inputTokens: 10, outputTokens: 1, cachedReadTokens: 2, cachedWriteTokens: 0 });
+});
+
+// The relay end to end: the session answers first (the first look begins and is held at a gate, through the session
+// injection point), then the prompt, then the wire's telling of its turn — let through only once that write has
+// finished, so the first read counts the turn as its own. Nothing fresh is left for a later observe to happen to
+// tell instead.
+test('a first prompt that ran and ended before the first look read the wire is answered with what it used', async t => {
+  const f = await layout(t);
+  const out = [];
+  let letThrough;
+  const gate = new Promise(resolve => { letThrough = resolve; });
+  const held = kimiSession({ sessionId: SESSION, cwd: f.cwd, env: { KIMI_CODE_HOME: f.home }, version: '2.1.1', startedAt: 0 });
+  const r = new KimiRelay({ say: m => out.push(m), tell: () => {}, env: { KIMI_CODE_HOME: f.home }, startedAt: 0, every: 20, hold: 200,
+    session: () => ({ observe: async (...args) => { await gate; return held.observe(...args); }, watch: (...args) => held.watch?.(...args) }) });
+  t.after(() => r.close());
+  r.fromCoda({ jsonrpc: '2.0', id: 0, method: 'initialize', params: {} });
+  r.fromAgent({ jsonrpc: '2.0', id: 0, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: 'Kimi Code CLI', version: '2.1.1' } } });
+  r.fromCoda({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: f.cwd, mcpServers: [] } });
+  r.fromAgent({ jsonrpc: '2.0', id: 1, result: { sessionId: SESSION } });
+  const at = Date.now();
+  r.fromCoda({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: SESSION, prompt: [{ type: 'text', text: '查一下' }] } });
+  await f.write(...begin(1, at + 5, { kind: 'user' }), ...used(at + 5, { inputOther: 10, output: 2, inputCacheRead: 3, inputCacheCreation: 1 }), ended(1, at + 6));
+  letThrough();
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.deepEqual(out.at(-1), { jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn',
+    usage: { totalTokens: 16, inputTokens: 10, outputTokens: 2, cachedReadTokens: 3, cachedWriteTokens: 1 } } });
+});
+
+// What an answer says of its own usage Coda reads as its normalizeTurnUsage does: kept as it is where Coda accepts
+// it, told from the wire where Coda drops it. The samples' outcomes are the real normalizer's, cross-checked against
+// Coda's own domain/usage.mjs.
+test('an answer\'s own usage is kept only where Coda\'s normalizer keeps it; everything it drops is told from the wire', async t => {
+  const f = await layout(t);
+  const { r, out, prompt } = await relay(t, f);
+  const wire = { inputOther: 10, output: 1, inputCacheRead: 2, inputCacheCreation: 0 };
+  const told = { stopReason: 'end_turn', usage: { totalTokens: 13, inputTokens: 10, outputTokens: 1, cachedReadTokens: 2, cachedWriteTokens: 0 } };
+  const MAX = Number.MAX_SAFE_INTEGER, UUID = '01234567-89ab-cdef-0123-456789abcdef';
+  // What Coda drops whole: no count at all, a count that does not read, a breakdown that is present and not a
+  // non-empty array of items each naming a model and saying counts of their own, one model's sum past the safe
+  // integers, a `service` or `asked` that does not read, thoughts alone.
+  for (const [id, said] of [[2, {}], [3, { inputTokens: 'x', outputTokens: -1, cachedReadTokens: 1.5 }],
+    [4, { inputTokens: 3, outputTokens: -1 }], [5, { inputTokens: 3, breakdown: [] }],
+    [6, { inputTokens: 3, breakdown: null }], [7, { breakdown: 'not a list' }],
+    [8, { breakdown: [{ inputTokens: 5 }] }], [9, { breakdown: [{ model: 'x' }] }],
+    [10, { breakdown: [{ model: 'x', inputTokens: -1 }] }],
+    [11, { breakdown: [{ model: 'x', inputTokens: MAX }, { model: 'x', inputTokens: 1 }] }],
+    [12, { breakdown: [{ model: 'x', inputTokens: 5 }, { model: 'y', outputTokens: -1 }] }],
+    [13, { breakdown: [{ model: 'x', service: `coda://openai-completions/${UUID}`, inputTokens: 1 }] }],
+    [14, { service: `coda://machines/${UUID}`, inputTokens: 3 }], [15, { asked: '', inputTokens: 3 }],
+    [16, { thoughtTokens: 5 }], [17, { inputTokens: 3, thoughtTokens: -1 }]]) {
+    prompt(id);
+    const ran = Date.now();
+    await f.write(...begin(id, ran, { kind: 'user' }), ...used(ran, wire), ended(id, ran + 1));
+    r.fromAgent({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn', usage: said } });
+    await r.drained();
+    assert.deepEqual(out.at(-1).result, told, `answer ${id}`);
+  }
+  // What Coda keeps, as it is: counts that read with whatever beside them, thoughts beside counts, and a breakdown —
+  // then the top level's own counts are not read at all, one model's entries summed, thoughts stopping at the largest
+  // safe integer without dropping the counts.
+  for (const [id, said] of [[18, { inputTokens: 3, extra: 'kept' }], [19, { inputTokens: 3, thoughtTokens: 7 }],
+    [20, { inputTokens: -1, breakdown: [{ model: 'kimi-code/k3.1-pro', inputTokens: 5, outputTokens: 1 }] }],
+    [21, { breakdown: [{ model: 'kimi-code/k3.1-pro', inputTokens: 5, outputTokens: 1 }] }],
+    [22, { breakdown: [{ service: `coda://openai-completions/${UUID}`, asked: 'gpt-5', inputTokens: 1 },
+      { service: `coda://openai-completions/${UUID}`, asked: 'gpt-5', outputTokens: 2 }] }],
+    [23, { breakdown: [{ model: 'x', inputTokens: 1, thoughtTokens: MAX }, { model: 'x', inputTokens: 1, thoughtTokens: MAX }] }],
+    [24, { served: 'whatever', inputTokens: 3 }]]) {
+    prompt(id);
+    const ran = Date.now();
+    await f.write(...begin(id, ran, { kind: 'user' }), ...used(ran, wire), ended(id, ran + 1));
+    r.fromAgent({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn', usage: said } });
+    await r.drained();
+    assert.deepEqual(out.at(-1).result, { stopReason: 'end_turn', usage: said }, `answer ${id}`);
+  }
+});
+
+// The first look's telling keeps the wire's order among this process's turns: a turn ended and the next begun and
+// still going (Kimi writes the next turn's start before the end of the one it follows) are told so, and the turn
+// still going is not knocked back by the replay of the one before it.
+test('the first look tells a goal turn ended and the next going, each once, none knocked back to waiting', async t => {
+  const f = await layout(t), look = looker(f);
+  await f.write(goal(10), ...begin(1, 11), ...begin(2, 20), ended(1, 21));
+  assert.deepEqual((await look()).map(brief), [['wait', 'g1', 'waiting'], ['wait', 'g1', 'handling'],
+    ['wait', 'g1', 'waiting'], ['wait', 'g1', 'handling']]);
+  assert.deepEqual((await look()).map(brief), []);
+});
+
+// A goal that ended before the first look read the wire was never told to Coda: it is not registered now either — no
+// wait for it, no turn of its told, no empty background task left behind.
+test('a goal ended before the first look read the wire is not registered', async t => {
+  const f = await layout(t), look = looker(f);
+  await f.write(goal(10), ...begin(1, 11), ended(1, 12), { type: 'goal.update', goalId: 'g1', status: 'complete', time: 13 });
+  assert.deepEqual((await look()).map(brief), []);
+  assert.deepEqual((await look()).map(brief), []);
+});
+
+// Sums stay within what Coda counts: a count or total that left the non-negative safe integers is told not at all.
+test('sums that leave the non-negative safe integers are not told at all, not distorted', async t => {
+  const f = await layout(t);
+  const { r, out, prompt } = await relay(t, f);
+  prompt(2);
+  let ran = Date.now();
+  await f.write(...begin(2, ran, { kind: 'user' }),
+    ...used(ran, { inputOther: Number.MAX_SAFE_INTEGER - 1, output: 1, inputCacheRead: 0, inputCacheCreation: 0 }),
+    ...used(ran, { inputOther: 5, output: 0, inputCacheRead: 0, inputCacheCreation: 0 }),
+    ended(2, ran + 1));
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.deepEqual(out.at(-1).result, { stopReason: 'end_turn' });
+  prompt(3);
+  ran = Date.now();
+  const each = 2 ** 52;
+  await f.write(...begin(3, ran, { kind: 'user' }), ...used(ran, { inputOther: each, output: each, inputCacheRead: each, inputCacheCreation: each }), ended(3, ran + 1));
+  r.fromAgent({ jsonrpc: '2.0', id: 3, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.deepEqual(out.at(-1).result, { stopReason: 'end_turn' });
+  prompt(4);
+  ran = Date.now();
+  await f.write(...begin(4, ran, { kind: 'user' }),
+    ...used(ran, { inputOther: Number.MAX_SAFE_INTEGER, output: 0, inputCacheRead: 0, inputCacheCreation: 0 }), ended(4, ran + 1));
+  r.fromAgent({ jsonrpc: '2.0', id: 4, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.deepEqual(out.at(-1).result, { stopReason: 'end_turn',
+    usage: { totalTokens: Number.MAX_SAFE_INTEGER, inputTokens: Number.MAX_SAFE_INTEGER, outputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0 } });
 });
