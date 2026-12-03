@@ -5,9 +5,10 @@
 // - 定向目录：每台受授机器一条 friends/rpc-agents，本机机器钥匙签，受众恰是那台的机器钥匙；列出授给它的 Agent（授权号与那条 Agent 记录的 spec），
 //   并写明本机好友桥记录的 ID。授出、撤销与 Agent 记录变化时重发或撤回；发不出去的记下来，Accord 变化与定时兜底时再补。
 //   Agent 记录没订阅上的，定时重试，订阅上后把有效授权的目录全核对一遍。
-// - 好友桥：本插件持有一条 friends/agent-bridge@1（key local），对好友开放四条流 acp-out、acp-in、project-in、project-out。来访者只认宿主给的
+// - 好友桥：本插件持有一条 friends/agent-bridge@1（key local），对好友开放六条流 acp-out、acp-in、project-in、project-out、attachment-in、file-out。来访者只认宿主给的
 //   `ctx.caller.friend.machine`；请求带的授权号须是授给这台机器、没撤、由本机此刻的机器钥匙授出的那份。通过后以本插件身份开那份授权指向的
 //   coda/agent@1 记录的同名流（lend 权限组），查询串里 `grant` 填这份授权号，其余参数照转；请求体与响应体原样双向转，任一方走了另一方随之放手。
+//   照转的头见 passHeaders：有请求体的带 content-type；file-out 另把请求的 Range 带过去，把应答的 Content-Range、Content-Length、Accept-Ranges 带回。
 // - 撤权：先把授权持久标为已撤（之后的新连接读到就拒），再中止这份授权正在转的流，然后调 coda/agent@1 的 `forget({ grant })`（寻址这份授权指向的那条
 //   Agent 记录，记录不在的 not_found 照收），最后重发或撤回定向目录。启动时对每份已撤的授权重放一次 forget。
 //   好友表里原来有的机器不见了（移除了它的最后一条通道，或拉黑后通道不再带它的 machine）：授给它的每份授权照这样撤，判断同远程执行授权的失效。
@@ -25,9 +26,16 @@ export const AGENT = 'coda/agent@1', BRIDGE = 'friends/agent-bridge@1', BRIDGE_K
 export const LENDABLE = Object.freeze(['claude-sdk']);
 // 能借出的 Agent 记录：本机持有、Coda 自己写的（条目的 plugin 是持有它的插件，Coda 自己的为 coda；别的插件也能实现 coda/agent@1，spec 是它自报的）、spec.agent 在 LENDABLE 里。
 const lendable = entry => entry?.local === true && entry.plugin === 'coda' && LENDABLE.includes(entry.spec?.agent);
-// 桥的四条流；请求方带请求体的两条（write 形状）。
-export const BRIDGE_STREAMS = Object.freeze(['acp-out', 'acp-in', 'project-in', 'project-out']);
-export const WRITES = new Set(['acp-in', 'project-in']);
+// 桥的六条流；请求方带请求体的三条（write 形状）。
+export const BRIDGE_STREAMS = Object.freeze(['acp-out', 'acp-in', 'project-in', 'project-out', 'attachment-in', 'file-out']);
+export const WRITES = new Set(['acp-in', 'project-in', 'attachment-in']);
+// 一条流照转的头（好友桥与借用端网关共用）：请求头带过去、应答头带回来，没有的不带。有请求体的带 content-type；
+// file-out 认 Range：请求的 Range 带过去，应答的状态由调用方照抄，分段应答的头一并带回。
+const REQUEST_HEADERS = { 'file-out': ['range'] }, RESPONSE_HEADERS = { 'file-out': ['content-type', 'content-range', 'content-length', 'accept-ranges'] };
+export function passHeaders(name, direction, headers) {
+  const names = direction === 'request' ? (WRITES.has(name) ? ['content-type'] : REQUEST_HEADERS[name] ?? []) : RESPONSE_HEADERS[name] ?? ['content-type'];
+  return Object.fromEntries(names.flatMap(one => { const value = headers?.get(one); return value ? [[one, value]] : []; }));
+}
 
 const message = e => String(e?.message ?? e);
 
@@ -36,7 +44,7 @@ const message = e => String(e?.message ?? e);
  * 定向目录或 forget 没做成用 `onError` 报出（默认写到 stderr），目录留待下次补；授予、撤销时没做成的也写进它们的返回。
  */
 export function createLending(coda, { store, signRpc, retractRpc, onAccord, now = Date.now, timers = globalThis, pollMs = POLL_MS, onError = e => console.error(e.message) } = {}) {
-  // `ready`：桥记录建好、四条流都登记上；`down`：没就绪的那个启动错误。`watched`：已订阅本机 Agent 记录的变化。`lastMachines`：上次看到的好友表里的机器。
+  // `ready`：桥记录建好、六条流都登记上；`down`：没就绪的那个启动错误。`watched`：已订阅本机 Agent 记录的变化。`lastMachines`：上次看到的好友表里的机器。
   let stopped = false, bridgeId = null, timer = null, chain = Promise.resolve(), ready = false, down = null, watched = false, lastMachines = null;
   const handles = [];
   const active = new Map(); // 请求带的授权号 → 正在转的流各自的 AbortController
@@ -187,7 +195,6 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
   // ---- 好友桥 ----
 
   const refused = () => fail('forbidden', '没有这份 Agent 授权，或它不是给这台机器的');
-  const contentType = headers => { const type = headers?.get('content-type'); return type ? { 'content-type': type } : {}; };
 
   // 一次来访：先登记中止的手柄、再读授权，撤权落盘之后来的读得到已撤，落盘之前登记的会被撤权中止。
   async function bridge(name, request, { input, caller, signal }) {
@@ -205,8 +212,8 @@ export function createLending(coda, { store, signRpc, retractRpc, onAccord, now 
       if (!ok || stopped || controller.signal.aborted) throw refused();
       const { grant, ...rest } = input, both = AbortSignal.any([signal, controller.signal]);
       const upstream = await coda.openStream({ kind: AGENT, id: row.agent }, name, { search: `?${new URLSearchParams({ ...rest, grant: row.id })}`, signal: both,
-        ...(WRITES.has(name) ? { body: request.body, headers: contentType(request.headers) } : {}) });
-      const init = { status: upstream.status, headers: contentType(upstream.headers) };
+        headers: passHeaders(name, 'request', request.headers), ...(WRITES.has(name) ? { body: request.body } : {}) });
+      const init = { status: upstream.status, headers: passHeaders(name, 'response', upstream.headers) };
       if (!upstream.body) { release(); return new Response(null, init); }
       if (name === 'acp-out') { counted = true; connected.set(input.grant, (connected.get(input.grant) ?? 0) + 1); }
       // 原样转：读的一方走了（取消）、上游断了、来访者走了或撤权，管道两头一起放手。

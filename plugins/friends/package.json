@@ -4,13 +4,13 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.15.2",
+  "version": "0.16.0",
   "categories": [
     "Skills 与工具"
   ],
   "type": "module",
   "engines": {
-    "coda": 44
+    "coda": 45
   },
   "main": "main.mjs",
   "activationEvents": [
@@ -262,7 +262,7 @@
       {
         "name": "friends/agent-bridge@1",
         "title": "借给好友的 Agent 的好友桥",
-        "description": "本机一条（key 为 local），只对好友开放：好友机器带本机授给它的 Agent 授权号（grant）打开四条流，好友插件核对来访机器与授权后，转到那份授权指向的本机 coda/agent@1 记录的同名流（lend 权限组），请求体与响应体原样转。ID 写在发给受授机器的定向目录（friends/rpc-agents）里。不对别的插件开放。",
+        "description": "本机一条（key 为 local），只对好友开放：好友机器带本机授给它的 Agent 授权号（grant）打开六条流，好友插件核对来访机器与授权后，转到那份授权指向的本机 coda/agent@1 记录的同名流（lend 权限组），请求体与响应体原样转。ID 写在发给受授机器的定向目录（friends/rpc-agents）里。不对别的插件开放。",
         "spec": { "type": "object", "properties": {}, "additionalProperties": false },
         "status": { "type": "object", "properties": {}, "additionalProperties": false },
         "operations": {},
@@ -308,6 +308,28 @@
               "required": ["grant", "participant", "turn"],
               "additionalProperties": false
             }
+          },
+          "attachment-in": {
+            "description": "同 coda/agent@1 的 attachment-in，grant 是本机授给来访机器的 Agent 授权号。成功的应答（200 与 {\"path\"}）和失败原样带回。",
+            "shape": "write",
+            "input": {
+              "type": "object",
+              "properties": { "grant": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" }, "participant": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" }, "attachment": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" },
+                "name": { "type": "string", "minLength": 1, "maxLength": 255, "pattern": "^[^/\\u0000-\\u001f\\u007f]+$", "not": { "enum": [".", ".."] } } },
+              "required": ["grant", "participant", "attachment", "name"],
+              "additionalProperties": false
+            }
+          },
+          "file-out": {
+            "description": "同 coda/agent@1 的 file-out，grant 是本机授给来访机器的 Agent 授权号。请求的 Range，应答的状态（200、206、416）、Content-Range、Content-Length、Accept-Ranges 与失败原样带回。",
+            "shape": "read",
+            "input": {
+              "type": "object",
+              "properties": { "grant": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" }, "participant": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" },
+                "path": { "type": "string", "minLength": 1, "maxLength": 4096, "pattern": "^/[^\\u0000-\\u001f\\u007f]*$" } },
+              "required": ["grant", "participant", "path"],
+              "additionalProperties": false
+            }
           }
         }
       }
@@ -325,7 +347,7 @@
       "remote-exec/machine@1"
     ],
     "friendStreams": [
-      { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out"] }
+      { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out", "attachment-in", "file-out"] }
     ],
     "reservedAccordKinds": [
       "friends/rpc-grant",
@@ -350,6 +372,6 @@
     "THIRD-PARTY.md"
   ],
   "dependencies": {
-    "@coda-console/protocol": "6.40.0"
+    "@coda-console/protocol": "6.42.0"
   }
 }

@@ -1,4 +1,4 @@
-// 借给好友的 Agent 的借用端（coda#3130）：本机一条 coda/agent-gateway@1 网关记录，把好友借给本机的 Agent 列成目标，四条流经好友通道转到持有机的好友桥。
+// 借给好友的 Agent 的借用端（coda#3130）：本机一条 coda/agent-gateway@1 网关记录，把好友借给本机的 Agent 列成目标，六条流经好友通道转到持有机的好友桥。
 // 出借端（授权、定向目录、好友桥）在 agent-lending.mjs。
 //
 // - 网关记录：本插件持有一条（key local，ID 由宿主按插件、种类、key 派生，重启不变），spec 为 {}；`status.catalogRevision` 是当前目录（目标列表）
@@ -10,9 +10,10 @@
 //   免得一位好友发来的一项让整个目录被 Coda 拒掉。
 //   没有 Accord 记录（not_found）才算没有目录；别的读取出错，这一轮作罢：保留上一份目录与去向，不换 revision，写日志，下一轮再算。
 //   网关已有的 Accord 变化通知（好友互认、拉黑、移除）与每 15 秒的兜底时重算（Accord 记录的增删改由兜底跟上），目录变了先换内容再写 catalogRevision。
-// - 四条流 acp-out、acp-in、project-in、project-out：按 `target` 在当前目录里找到持有机、授权号、桥记录与通道，找不到 not_found，什么也不开；
+// - 六条流 acp-out、acp-in、project-in、project-out、attachment-in、file-out：按 `target` 在当前目录里找到持有机、授权号、桥记录与通道，找不到 not_found，什么也不开；
 //   找到就经本机 Accord 的 friend 流开持有机那条桥记录的同名流，查询串照转、另填这份授权的 `grant`（调用方带不进 grant：参数表不收）；
-//   请求体、响应体原样转，带上 content-type；读的一方取消、调用方走了、对端断了，另一头随之放手。出借端的拒绝（如 conflict）原样抛回。
+//   请求体（流式，不整块读进来）、响应体与状态原样转，头照 agent-lending 的 passHeaders（file-out 的 Range 与分段应答的头）；
+//   读的一方取消、调用方走了、对端断了，另一头随之放手。出借端的拒绝（如 conflict）原样抛回。
 // - 只接本机 Coda 自己（会话配置组件）的调用：宿主给的 `ctx.caller` 查询时恰为 `{ machine: 本机 ID, parent: 本网关记录 }`，开流时恰为
 //   `{ machine: 本机 ID }`（Coda 组件以空调用方开流，宿主只补本机 ID；插件带 plugin，客户端带 local 或 device，好友带 friend，别台的 machine 不是本机），
 //   本机 ID 取自宿主写回的网关记录的 owner。别的一律 forbidden。
@@ -20,7 +21,7 @@ import { createHash } from 'node:crypto';
 import { identityTitles } from '@coda-console/protocol/accord';
 import { AGENT_GATEWAY_PROTOCOL } from '@coda-console/protocol/protocol';
 import { pointProblem } from '@coda-console/protocol/validate';
-import { BRIDGE, BRIDGE_STREAMS, WRITES } from './agent-lending.mjs';
+import { BRIDGE, BRIDGE_STREAMS, WRITES, passHeaders } from './agent-lending.mjs';
 import { statusOf } from './friends.mjs';
 import { KIND_AGENTS, isAuthor, machineOf, verifyAgents } from './rpc-format.mjs';
 import { POLL_MS } from './rpc-holder.mjs';
@@ -35,7 +36,6 @@ export function targetId(holder, grant) {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 const revisionOf = targets => sha256(JSON.stringify(targets)).slice(0, 32);
-const contentType = headers => { const type = headers?.get('content-type'); return type ? { 'content-type': type } : {}; };
 // 一个目标合不合 catalog 结果的 schema：单独放进一份结果里校验；合规是 null，否则是错在哪。
 const targetProblem = target => pointProblem(AGENT_GATEWAY_PROTOCOL.operations.catalog.result, { targets: [target] }, 'catalog');
 const keysAre = (value, keys) => value !== null && typeof value === 'object' && Object.keys(value).sort().join() === keys;
@@ -112,8 +112,8 @@ export function createAgentGateway(coda, { pages, onAccord, timers = globalThis,
     if (!route) throw fail('not_found', `好友借给本机的 Agent 里没有目标 ${target}`);
     const suffix = `/${[route.channel, route.scope, BRIDGE, route.bridge].map(encodeURIComponent).join('/')}/streams/${name}`;
     const upstream = await coda.openStream(ACCORD, 'friend', { suffix, search: `?${new URLSearchParams({ ...rest, grant: route.grant })}`, signal,
-      ...(WRITES.has(name) ? { body: request.body, headers: contentType(request.headers) } : {}) });
-    return new Response(upstream.body, { status: upstream.status, headers: contentType(upstream.headers) });
+      headers: passHeaders(name, 'request', request.headers), ...(WRITES.has(name) ? { body: request.body } : {}) });
+    return new Response(upstream.body, { status: upstream.status, headers: passHeaders(name, 'response', upstream.headers) });
   }
 
   return {
