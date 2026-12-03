@@ -431,7 +431,9 @@ test('同机双身份：X 上先后绑定的个人身份 A、B 同在群 G，A �
     x.rebind(root);
     net.touch(x);
     net.touch(y);
-    await until(() => x.engine.selfRoot() === x.root, `X 换到 ${x.root}`);
+    // 等 X 的身份切换与对齐（装上新身份的隧道任期）和 Y 的对齐都做完，再有人拨号。
+    await Promise.all([x.settled(), y.settled()]);
+    assert.equal(x.engine.selfRoot(), x.root);
   };
 
   // 切到 B：Y 邀 B（同一台机器）入群，B 再退群。

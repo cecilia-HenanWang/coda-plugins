@@ -57,7 +57,7 @@ export function createMockCoda({ plugin = {}, settings = {}, records = [], proto
   const definitions = new Map([...protocols, ...(plugin.protocols ?? [])].map(definition => [definition.name, definition]));
   const handlers = registry(), selfHandlers = registry(), streams = registry(), services = registry();
   let current = structuredClone(settings), version = 0;
-  const listeners = new Set();
+  const listeners = new Set(), handling = new Set();
 
   // 记录：按种类，各为一份「持有者与 ID → 条目」；本插件写的另记 ID → key。
   const kept = new Map(), held = new Map(), watching = new Set();
@@ -200,7 +200,12 @@ export function createMockCoda({ plugin = {}, settings = {}, records = [], proto
     async setSettings(next) {
       current = structuredClone(next);
       const told = [...listeners].map(async listener => listener(structuredClone(current)));
+      for (const one of told) { handling.add(one); one.then(() => handling.delete(one), () => handling.delete(one)); }
       await Promise.race([Promise.allSettled(told), new Promise(resolve => setImmediate(resolve))]);
+    },
+    // 只给测试用：等到至今每次设置变化的监听都处理完（监听返回的 Promise 落定，成败都不抛出）；先排进队列的几次变化，等的是最后一项。
+    async settled() {
+      while (handling.size) await Promise.allSettled([...handling]);
     },
     close() {
       for (const one of [handlers, selfHandlers, streams, services]) one.clear();
