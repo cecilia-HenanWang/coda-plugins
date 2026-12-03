@@ -86,9 +86,9 @@ test('a goal paused and resumed is waited on afresh; one cleared or replaced end
 });
 
 // The relay over real files, with Kimi's ACP stood in for.
-async function relay(t, f) {
+async function relay(t, f, { startedAt = 0 } = {}) {
   const out = [], told = [];
-  const r = new KimiRelay({ say: m => out.push(m), tell: m => told.push(m), env: { KIMI_CODE_HOME: f.home }, startedAt: 0, every: 20, hold: 200 });
+  const r = new KimiRelay({ say: m => out.push(m), tell: m => told.push(m), env: { KIMI_CODE_HOME: f.home }, startedAt, every: 20, hold: 200 });
   t.after(() => r.close());
   r.fromCoda({ jsonrpc: '2.0', id: 0, method: 'initialize', params: {} });
   r.fromAgent({ jsonrpc: '2.0', id: 0, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: 'Kimi Code CLI', version: '2.1.1' } } });
@@ -354,6 +354,90 @@ test('a prompt queued onto a turn already going is answered with what the turn t
     usage: { totalTokens: 13, inputTokens: 10, outputTokens: 1, cachedReadTokens: 2, cachedWriteTokens: 0 } });
 });
 
+// A resume: this relay process started while a user turn of the one before it still runs. That turn is another process's —
+// nothing of it is told — but Kimi is busy with it, so a prompt Kimi answers at once is held until the turn of its own
+// begins, and answered with what that turn alone used.
+test('a prompt sent while a user turn from before the relay still runs waits for its own turn and says what that turn alone used', async t => {
+  const f = await layout(t);
+  // The turn of the process before this relay, still going as the first look finds it.
+  await f.write(...begin(1, 10, { kind: 'user' }));
+  const { r, out, looked, prompt } = await relay(t, f, { startedAt: 15 });
+  // What that old turn says and uses while it still runs belongs to no prompt of this process's.
+  await f.write(...used(Date.now(), { inputOther: 999, output: 99, inputCacheRead: 99, inputCacheCreation: 9 }),
+    loop(1, Date.now(), { type: 'content.part', uuid: 'old', part: { type: 'text', text: '旧进程的话' } }));
+  prompt(2);
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.equal(out.some(m => m.id === 2), false, 'the answer waits for the turn that runs it');
+  const ran = Date.now() + 1;
+  await f.write(...begin(2, ran, { kind: 'user' }), ended(1, ran),
+    ...used(ran, { inputOther: 10, output: 1, inputCacheRead: 2, inputCacheCreation: 0 }), ended(2, ran + 1));
+  await looked();
+  assert.deepEqual(out.find(m => m.id === 2).result, { stopReason: 'end_turn',
+    usage: { totalTokens: 13, inputTokens: 10, outputTokens: 1, cachedReadTokens: 2, cachedWriteTokens: 0 } });
+  assert.equal(out.some(m => m.method === 'session/update'), false, 'nothing of the old turn is told');
+});
+
+// The same resume, one step further apart: the old turn ends after the prompt was sent and before its own turn begins,
+// and the answer's look reads that end alone — stale and going both empty by then. The old turn was going as the
+// prompt was sent — that is why Kimi answered the prompt at once — so the answer is held anyway, and says what its own
+// turn alone used.
+test('a prompt sent while a user turn from before the relay still runs is held though its answer\'s look reads only that turn\'s end', async t => {
+  const f = await layout(t);
+  await f.write(...begin(1, 10, { kind: 'user' }));
+  const { r, out, looked, prompt } = await relay(t, f, { startedAt: 15 });
+  // The old turn still uses while it runs; it ends only after the prompt was sent, before the turn of the prompt's own.
+  await f.write(...used(Date.now(), { inputOther: 999, output: 99, inputCacheRead: 99, inputCacheCreation: 9 }));
+  prompt(2);
+  await f.write(ended(1, Date.now()));
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.equal(out.some(m => m.id === 2), false, 'the answer waits for the turn that runs it');
+  const ran = Date.now() + 1;
+  await f.write(...begin(2, ran, { kind: 'user' }),
+    ...used(ran, { inputOther: 10, output: 1, inputCacheRead: 2, inputCacheCreation: 0 }), ended(2, ran + 1));
+  await looked();
+  assert.deepEqual(out.find(m => m.id === 2).result, { stopReason: 'end_turn',
+    usage: { totalTokens: 13, inputTokens: 10, outputTokens: 1, cachedReadTokens: 2, cachedWriteTokens: 0 } });
+});
+
+// The first look can arrive later than all of it: the old turn has already ended by the time the wire is first read,
+// and the turn of the prompt's own has not begun. The first read hands turns that turn's span of occupancy all the
+// same — the prompt was sent inside it — so the answer is held, and says what its own turn alone used.
+test('a prompt sent while a user turn from before the relay still runs is held though the first look reads that turn already ended', async t => {
+  const f = await layout(t);
+  const out = [];
+  let letThrough;
+  const gate = new Promise(resolve => { letThrough = resolve; });
+  // The turn of the process before this relay, going as this process starts.
+  await f.write(...begin(1, Date.now() - 10, { kind: 'user' }));
+  const startedAt = Date.now();
+  const held = kimiSession({ sessionId: SESSION, cwd: f.cwd, env: { KIMI_CODE_HOME: f.home }, version: '2.1.1', startedAt });
+  const r = new KimiRelay({ say: m => out.push(m), tell: () => {}, env: { KIMI_CODE_HOME: f.home }, startedAt, every: 20, hold: 50,
+    session: () => ({ observe: async (...args) => { await gate; return held.observe(...args); }, watch: (...args) => held.watch?.(...args) }) });
+  t.after(() => r.close());
+  // What that old turn used while the prompt was sent behind it belongs to no prompt of this process's.
+  await f.write(...used(startedAt, { inputOther: 999, output: 99, inputCacheRead: 99, inputCacheCreation: 9 }));
+  r.fromCoda({ jsonrpc: '2.0', id: 0, method: 'initialize', params: {} });
+  r.fromAgent({ jsonrpc: '2.0', id: 0, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: 'Kimi Code CLI', version: '2.1.1' } } });
+  r.fromCoda({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: f.cwd, mcpServers: [] } });
+  r.fromAgent({ jsonrpc: '2.0', id: 1, result: { sessionId: SESSION } });
+  r.fromCoda({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: SESSION, prompt: [{ type: 'text', text: '查一下' }] } });
+  // The old turn ends after the prompt was sent; the first look, held back, reads it already ended.
+  await f.write(ended(1, Date.now()));
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  letThrough();
+  await r.drained();
+  assert.equal(out.some(m => m.id === 2), false, 'the answer waits for the turn that runs it');
+  const ran = Date.now() + 1;
+  await f.write(...begin(2, ran, { kind: 'user' }),
+    ...used(ran, { inputOther: 10, output: 1, inputCacheRead: 2, inputCacheCreation: 0 }), ended(2, ran + 1));
+  await r.look({ fresh: true, whole: true });
+  await r.drained();
+  assert.deepEqual(out.find(m => m.id === 2).result, { stopReason: 'end_turn',
+    usage: { totalTokens: 13, inputTokens: 10, outputTokens: 1, cachedReadTokens: 2, cachedWriteTokens: 0 } });
+});
+
 test('a prompt whose turn failed is answered with that failure, no usage invented', async t => {
   const f = await layout(t);
   const { r, out, prompt } = await relay(t, f);
@@ -364,6 +448,48 @@ test('a prompt whose turn failed is answered with that failure, no usage invente
   await r.drained();
   assert.deepEqual(out.at(-1), { jsonrpc: '2.0', id: 2,
     error: { code: -32603, message: QUOTA.message, data: { _meta: { coda: { failure: { kind: 'quota_exhausted' } } } } } });
+});
+
+// Coda stops the session: a prompt whose own turn is going is answered by Kimi's ACP as cancelled once that turn ends
+// so, and the usage that turn had already used — observed before the stop — is still said with it. The usage of turns no
+// pending prompt can claim is not kept for anyone.
+test('stopping a prompt whose turn is going keeps what that turn had used for the answer that follows its end', async t => {
+  const f = await layout(t);
+  const { r, out, looked, prompt } = await relay(t, f);
+  prompt(2);
+  const ran = Date.now();
+  await f.write(...begin(2, ran, { kind: 'user' }), ...used(ran, { inputOther: 10, output: 1, inputCacheRead: 2, inputCacheCreation: 0 }));
+  await looked();
+  r.fromCoda({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: SESSION } });
+  await f.write(ended(2, ran + 1, 'cancelled'));
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'cancelled' } });
+  await r.drained();
+  assert.deepEqual(out.at(-1), { jsonrpc: '2.0', id: 2, result: { stopReason: 'cancelled',
+    usage: { totalTokens: 13, inputTokens: 10, outputTokens: 1, cachedReadTokens: 2, cachedWriteTokens: 0 } } });
+});
+
+// A held prompt is answered as stopped at once, with none of what the turn that still runs it uses: its answer is
+// already given, and no second one follows that turn's end.
+test('stopping a held prompt answers it now with none of what its turn used, and nothing more follows that turn', async t => {
+  const f = await layout(t);
+  const { r, out, looked, prompt } = await relay(t, f);
+  const now = Date.now();
+  await f.write(goal(now - 10), ...begin(1, now - 5));
+  await looked();
+  prompt(2);
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  await r.drained();
+  assert.equal(out.some(m => m.id === 2), false);
+  const ran = Date.now() + 1;
+  await f.write(...begin(2, ran, { kind: 'user' }), ended(1, ran), ...used(ran, { inputOther: 40, output: 4, inputCacheRead: 0, inputCacheCreation: 0 }));
+  await looked();
+  r.fromCoda({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: SESSION } });
+  await r.drained();
+  assert.deepEqual(out.at(-1), { jsonrpc: '2.0', id: 2, result: { stopReason: 'cancelled' } });
+  await f.write(ended(2, ran + 1));
+  await looked();
+  assert.equal(out.filter(m => m.id === 2).length, 1, 'no second answer follows the turn that ran it');
+  assert.equal(out.some(m => m.method === 'session/update'), false, 'what that turn still says is not told');
 });
 
 test('a usage record that says nothing readable is no record; one that says part of it says that part alone; other scopes, agents and turns are not this turn\'s', async t => {
@@ -425,14 +551,241 @@ test('a first prompt that ran and ended before the first look read the wire is a
   r.fromAgent({ jsonrpc: '2.0', id: 0, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: 'Kimi Code CLI', version: '2.1.1' } } });
   r.fromCoda({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: f.cwd, mcpServers: [] } });
   r.fromAgent({ jsonrpc: '2.0', id: 1, result: { sessionId: SESSION } });
-  const at = Date.now();
   r.fromCoda({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: SESSION, prompt: [{ type: 'text', text: '查一下' }] } });
+  const at = Date.now();
   await f.write(...begin(1, at + 5, { kind: 'user' }), ...used(at + 5, { inputOther: 10, output: 2, inputCacheRead: 3, inputCacheCreation: 1 }), ended(1, at + 6));
   letThrough();
   r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
   await r.drained();
   assert.deepEqual(out.at(-1), { jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn',
     usage: { totalTokens: 16, inputTokens: 10, outputTokens: 2, cachedReadTokens: 3, cachedWriteTokens: 1 } } });
+});
+
+// A look at the files slower than the relay's `hold`: a successful prompt's answer waits for its look to end however
+// long that takes, so it is still one receipt and still says what its own turn used — not what the next prompt's turn,
+// complete on the wire by the time the look finally reads it, used.
+test('a successful prompt\'s answer whose look outlasts the hold still says what its own turn used, once, and the next prompt\'s stays its own', async t => {
+  const f = await layout(t);
+  const out = [];
+  let letThrough;
+  const gate = new Promise(resolve => { letThrough = resolve; });
+  const held = kimiSession({ sessionId: SESSION, cwd: f.cwd, env: { KIMI_CODE_HOME: f.home }, version: '2.1.1', startedAt: 0 });
+  const r = new KimiRelay({ say: m => out.push(m), tell: () => {}, env: { KIMI_CODE_HOME: f.home }, startedAt: 0, every: 20, hold: 50,
+    session: () => ({ observe: async (...args) => { await gate; return held.observe(...args); }, watch: (...args) => held.watch?.(...args) }) });
+  t.after(() => r.close());
+  r.fromCoda({ jsonrpc: '2.0', id: 0, method: 'initialize', params: {} });
+  r.fromAgent({ jsonrpc: '2.0', id: 0, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: 'Kimi Code CLI', version: '2.1.1' } } });
+  r.fromCoda({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: f.cwd, mcpServers: [] } });
+  r.fromAgent({ jsonrpc: '2.0', id: 1, result: { sessionId: SESSION } });
+  r.fromCoda({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: SESSION, prompt: [{ type: 'text', text: '查一下' }] } });
+  const at = Date.now();
+  await f.write(...begin(1, at + 5, { kind: 'user' }), ...used(at + 5, { inputOther: 10, output: 2, inputCacheRead: 3, inputCacheCreation: 1 }), ended(1, at + 6));
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  // The next prompt's turn, also complete, before the gate opens: its usage is not the first answer's.
+  r.fromCoda({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: SESSION, prompt: [{ type: 'text', text: '再查' }] } });
+  const next = Date.now();
+  await f.write(...begin(2, next + 5, { kind: 'user' }), ...used(next + 5, { inputOther: 700, output: 70, inputCacheRead: 0, inputCacheCreation: 0 }), ended(2, next + 6));
+  r.fromAgent({ jsonrpc: '2.0', id: 3, result: { stopReason: 'end_turn' } });
+  // The looks are still behind the gate, past the relay's hold: neither prompt is answered yet.
+  await new Promise(resolve => setTimeout(resolve, 80));
+  assert.equal(out.some(m => m.id === 2 || m.id === 3), false, 'the answers wait for their looks to end');
+  letThrough();
+  await r.drained();
+  assert.deepEqual(out.find(m => m.id === 2).result, { stopReason: 'end_turn',
+    usage: { totalTokens: 16, inputTokens: 10, outputTokens: 2, cachedReadTokens: 3, cachedWriteTokens: 1 } });
+  assert.deepEqual(out.find(m => m.id === 3).result, { stopReason: 'end_turn',
+    usage: { totalTokens: 770, inputTokens: 700, outputTokens: 70, cachedReadTokens: 0, cachedWriteTokens: 0 } });
+  assert.equal(out.filter(m => m.id === 2 || m.id === 3).length, 2, 'each prompt is answered once');
+});
+
+// Coda stops while an answer that would be held waits on its look: the prompt is answered as stopped once, there and
+// then — not registered as held to answer end_turn after its turn, and never left unanswered — and the turn that would
+// have run it, it runs still, says nothing that is told and carries no answer's usage.
+test('stopping while an answer waits on its look answers the prompt it would have held as cancelled once', async t => {
+  const f = await layout(t);
+  const out = [];
+  let letThrough;
+  const gate = new Promise(resolve => { letThrough = resolve; });
+  const held = kimiSession({ sessionId: SESSION, cwd: f.cwd, env: { KIMI_CODE_HOME: f.home }, version: '2.1.1', startedAt: 0 });
+  const r = new KimiRelay({ say: m => out.push(m), tell: () => {}, env: { KIMI_CODE_HOME: f.home }, startedAt: 0, every: 20, hold: 50,
+    session: () => ({ observe: async (...args) => { await gate; return held.observe(...args); }, watch: (...args) => held.watch?.(...args) }) });
+  t.after(() => r.close());
+  await f.write(goal(Date.now() - 10), ...begin(1, Date.now() - 5));
+  r.fromCoda({ jsonrpc: '2.0', id: 0, method: 'initialize', params: {} });
+  r.fromAgent({ jsonrpc: '2.0', id: 0, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: 'Kimi Code CLI', version: '2.1.1' } } });
+  r.fromCoda({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: f.cwd, mcpServers: [] } });
+  r.fromAgent({ jsonrpc: '2.0', id: 1, result: { sessionId: SESSION } });
+  r.fromCoda({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: SESSION, prompt: [{ type: 'text', text: '查一下' }] } });
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  r.fromCoda({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: SESSION } });
+  letThrough();
+  await r.drained();
+  assert.deepEqual(out.find(m => m.id === 2), { jsonrpc: '2.0', id: 2, result: { stopReason: 'cancelled' } });
+  const ran = Date.now() + 1;
+  await f.write(...begin(2, ran, { kind: 'user' }), ended(1, ran),
+    loop(2, ran, { type: 'content.part', uuid: 'never', part: { type: 'text', text: '不讲了' } }),
+    ...used(ran, { inputOther: 40, output: 4, inputCacheRead: 0, inputCacheCreation: 0 }), ended(2, ran + 1));
+  await r.look({ fresh: true, whole: true });
+  await r.drained();
+  assert.equal(out.filter(m => m.id === 2).length, 1, 'the turn that would have run it answers nothing');
+  assert.equal(out.some(m => m.method === 'session/update'), false, 'what that turn says is not told');
+});
+
+// The same stop, over a prompt whose own turn already ended: its receipt is passed on as Kimi answered it, once, with
+// what that turn alone used — not the goal turn's that ended beside it, and not as cancelled.
+test('stopping while an answer waits on its look leaves one whose turn already ended its receipt, with what that turn alone used', async t => {
+  const f = await layout(t);
+  const out = [];
+  let letThrough;
+  const gate = new Promise(resolve => { letThrough = resolve; });
+  const held = kimiSession({ sessionId: SESSION, cwd: f.cwd, env: { KIMI_CODE_HOME: f.home }, version: '2.1.1', startedAt: 0 });
+  const r = new KimiRelay({ say: m => out.push(m), tell: () => {}, env: { KIMI_CODE_HOME: f.home }, startedAt: 0, every: 20, hold: 50,
+    session: () => ({ observe: async (...args) => { await gate; return held.observe(...args); }, watch: (...args) => held.watch?.(...args) }) });
+  t.after(() => r.close());
+  r.fromCoda({ jsonrpc: '2.0', id: 0, method: 'initialize', params: {} });
+  r.fromAgent({ jsonrpc: '2.0', id: 0, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: 'Kimi Code CLI', version: '2.1.1' } } });
+  r.fromCoda({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: f.cwd, mcpServers: [] } });
+  r.fromAgent({ jsonrpc: '2.0', id: 1, result: { sessionId: SESSION } });
+  r.fromCoda({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: SESSION, prompt: [{ type: 'text', text: '查一下' }] } });
+  const at = Date.now();
+  await f.write(...begin(1, at + 5, { kind: 'user' }), ...used(at + 5, { inputOther: 10, output: 1, inputCacheRead: 2, inputCacheCreation: 0 }), ended(1, at + 6),
+    goal(at + 7), ...begin(2, at + 8), ...used(at + 8, { inputOther: 900, output: 90, inputCacheRead: 0, inputCacheCreation: 0 }), ended(2, at + 9));
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  r.fromCoda({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: SESSION } });
+  letThrough();
+  await r.drained();
+  assert.deepEqual(out.find(m => m.id === 2), { jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn',
+    usage: { totalTokens: 13, inputTokens: 10, outputTokens: 1, cachedReadTokens: 2, cachedWriteTokens: 0 } } });
+  assert.equal(out.filter(m => m.id === 2).length, 1, 'the prompt is answered once');
+});
+
+// The same stop at the first-look boundary: the old turn has already ended by the time the wire is first read, so the
+// occupancy the stop branch reads is the span the first look hands over — no turn is going. The prompt sent inside that
+// span is answered as stopped once, and the turn that would have run it, it runs still, says nothing that is told and
+// answers nothing again.
+test('stopping while an answer waits on the first look answers the prompt it would have held as cancelled once', async t => {
+  const f = await layout(t);
+  const out = [];
+  let letThrough;
+  const gate = new Promise(resolve => { letThrough = resolve; });
+  await f.write(...begin(1, Date.now() - 10, { kind: 'user' }));
+  const startedAt = Date.now();
+  const held = kimiSession({ sessionId: SESSION, cwd: f.cwd, env: { KIMI_CODE_HOME: f.home }, version: '2.1.1', startedAt });
+  const r = new KimiRelay({ say: m => out.push(m), tell: () => {}, env: { KIMI_CODE_HOME: f.home }, startedAt, every: 20, hold: 50,
+    session: () => ({ observe: async (...args) => { await gate; return held.observe(...args); }, watch: (...args) => held.watch?.(...args) }) });
+  t.after(() => r.close());
+  r.fromCoda({ jsonrpc: '2.0', id: 0, method: 'initialize', params: {} });
+  r.fromAgent({ jsonrpc: '2.0', id: 0, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: 'Kimi Code CLI', version: '2.1.1' } } });
+  r.fromCoda({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: f.cwd, mcpServers: [] } });
+  r.fromAgent({ jsonrpc: '2.0', id: 1, result: { sessionId: SESSION } });
+  r.fromCoda({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: SESSION, prompt: [{ type: 'text', text: '查一下' }] } });
+  await f.write(ended(1, Date.now()));
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  r.fromCoda({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: SESSION } });
+  letThrough();
+  await r.drained();
+  assert.deepEqual(out.find(m => m.id === 2), { jsonrpc: '2.0', id: 2, result: { stopReason: 'cancelled' } });
+  const ran = Date.now() + 1;
+  await f.write(...begin(2, ran, { kind: 'user' }),
+    loop(2, ran, { type: 'content.part', uuid: 'a-words', part: { type: 'text', text: '不讲了' } }),
+    ...used(ran, { inputOther: 40, output: 4, inputCacheRead: 0, inputCacheCreation: 0 }), ended(2, ran + 1));
+  await r.look({ fresh: true, whole: true });
+  await r.drained();
+  assert.equal(out.filter(m => m.id === 2).length, 1, 'the turn that would have run it answers nothing');
+  assert.equal(out.some(m => m.method === 'session/update'), false, 'what that turn says is not told');
+});
+
+// A prompt answered as stopped while queued keeps the turn that runs it to itself: what that turn says, fails on and
+// uses is told to no one, and the prompt queued behind it waits for the turn of its own. Old turn going, A queued and
+// stopped while its answer waited, B queued behind the same turn, A's turn runs (40 tokens, words of its own), then B's.
+test('a prompt answered as stopped while queued keeps the turn that runs it to itself; the one behind waits for its own', async t => {
+  const f = await layout(t);
+  const out = [];
+  let letThrough;
+  const gate = new Promise(resolve => { letThrough = resolve; });
+  await f.write(...begin(1, Date.now() - 10, { kind: 'user' }));
+  const startedAt = Date.now();
+  const held = kimiSession({ sessionId: SESSION, cwd: f.cwd, env: { KIMI_CODE_HOME: f.home }, version: '2.1.1', startedAt });
+  const r = new KimiRelay({ say: m => out.push(m), tell: () => {}, env: { KIMI_CODE_HOME: f.home }, startedAt, every: 20, hold: 50,
+    session: () => ({ observe: async (...args) => { await gate; return held.observe(...args); }, watch: (...args) => held.watch?.(...args) }) });
+  t.after(() => r.close());
+  r.fromCoda({ jsonrpc: '2.0', id: 0, method: 'initialize', params: {} });
+  r.fromAgent({ jsonrpc: '2.0', id: 0, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: 'Kimi Code CLI', version: '2.1.1' } } });
+  r.fromCoda({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: f.cwd, mcpServers: [] } });
+  r.fromAgent({ jsonrpc: '2.0', id: 1, result: { sessionId: SESSION } });
+  // A queued behind the old turn; stopped while its answer waits on the look; B queued behind the same turn.
+  r.fromCoda({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: SESSION, prompt: [{ type: 'text', text: 'A' }] } });
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  r.fromCoda({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: SESSION } });
+  r.fromCoda({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: SESSION, prompt: [{ type: 'text', text: 'B' }] } });
+  await f.write(ended(1, Date.now()));
+  r.fromAgent({ jsonrpc: '2.0', id: 3, result: { stopReason: 'end_turn' } });
+  letThrough();
+  await r.drained();
+  assert.deepEqual(out.find(m => m.id === 2), { jsonrpc: '2.0', id: 2, result: { stopReason: 'cancelled' } });
+  assert.equal(out.some(m => m.id === 3), false, 'B waits for the turn that runs it');
+  // A's turn runs still: 40 tokens and words of its own — none of it B's, none of it told.
+  const ran = Date.now() + 1;
+  await f.write(...begin(2, ran, { kind: 'user' }),
+    loop(2, ran, { type: 'content.part', uuid: 'a-words', part: { type: 'text', text: 'A 的话' } }),
+    ...used(ran, { inputOther: 40, output: 4, inputCacheRead: 0, inputCacheCreation: 0 }), ended(2, ran + 1));
+  await r.look({ fresh: true, whole: true });
+  await r.drained();
+  assert.equal(out.filter(m => m.id === 2).length, 1, 'A is never answered again');
+  assert.equal(out.some(m => m.method === 'session/update'), false, 'what A\'s turn says is not told');
+  // B's turn runs next: B is answered with what that turn alone used.
+  const next = Date.now() + 1;
+  await f.write(...begin(3, next, { kind: 'user' }),
+    ...used(next, { inputOther: 10, output: 1, inputCacheRead: 2, inputCacheCreation: 0 }), ended(3, next + 1));
+  await r.look({ fresh: true, whole: true });
+  await r.drained();
+  assert.deepEqual(out.find(m => m.id === 3).result, { stopReason: 'end_turn',
+    usage: { totalTokens: 13, inputTokens: 10, outputTokens: 1, cachedReadTokens: 2, cachedWriteTokens: 0 } });
+});
+
+// A's turn has begun and is still going when the stop reaches its answer waiting on the look: that turn is A's —
+// claimed on the spot, none of what it says, fails on or uses told to anyone — not left as a marker for the turn of
+// B's to be consumed by. B, queued behind it, waits for and is answered by the turn of its own.
+test('a prompt whose turn has begun when its answer is stopped keeps that turn to itself; the one behind waits for its own', async t => {
+  const f = await layout(t);
+  const out = [];
+  let letThrough;
+  const gate = new Promise(resolve => { letThrough = resolve; });
+  const held = kimiSession({ sessionId: SESSION, cwd: f.cwd, env: { KIMI_CODE_HOME: f.home }, version: '2.1.1', startedAt: 0 });
+  const r = new KimiRelay({ say: m => out.push(m), tell: () => {}, env: { KIMI_CODE_HOME: f.home }, startedAt: 0, every: 20, hold: 50,
+    session: () => ({ observe: async (...args) => { await gate; return held.observe(...args); }, watch: (...args) => held.watch?.(...args) }) });
+  t.after(() => r.close());
+  // A goal turn going: A, queued behind it, is answered at once while its answer's look is held back.
+  await f.write(goal(Date.now() - 10), ...begin(1, Date.now() - 5));
+  r.fromCoda({ jsonrpc: '2.0', id: 0, method: 'initialize', params: {} });
+  r.fromAgent({ jsonrpc: '2.0', id: 0, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: 'Kimi Code CLI', version: '2.1.1' } } });
+  r.fromCoda({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: f.cwd, mcpServers: [] } });
+  r.fromAgent({ jsonrpc: '2.0', id: 1, result: { sessionId: SESSION } });
+  r.fromCoda({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: SESSION, prompt: [{ type: 'text', text: 'A' }] } });
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
+  // A's turn begins and uses while its answer waits: the goal turn before it ends, A's says words of its own.
+  const ran = Date.now() + 1;
+  await f.write(ended(1, ran), ...begin(2, ran, { kind: 'user' }),
+    loop(2, ran, { type: 'content.part', uuid: 'a-words', part: { type: 'text', text: 'A 的话' } }),
+    ...used(ran, { inputOther: 40, output: 4, inputCacheRead: 0, inputCacheCreation: 0 }));
+  // The stop, then B queued behind A's turn, both before the look is let through.
+  r.fromCoda({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: SESSION } });
+  r.fromCoda({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: SESSION, prompt: [{ type: 'text', text: 'B' }] } });
+  r.fromAgent({ jsonrpc: '2.0', id: 3, result: { stopReason: 'end_turn' } });
+  letThrough();
+  await r.drained();
+  assert.deepEqual(out.find(m => m.id === 2), { jsonrpc: '2.0', id: 2, result: { stopReason: 'cancelled' } });
+  assert.equal(out.some(m => m.id === 3), false, 'B waits for the turn that runs it');
+  // A's turn ends, B's begins and ends: A is never answered again, none of A's words or 40 tokens told, B says its own.
+  const next = Date.now() + 1;
+  await f.write(ended(2, next), ...begin(3, next, { kind: 'user' }),
+    ...used(next, { inputOther: 10, output: 1, inputCacheRead: 2, inputCacheCreation: 0 }), ended(3, next + 1));
+  await r.look({ fresh: true, whole: true });
+  await r.drained();
+  assert.equal(out.filter(m => m.id === 2).length, 1, 'A is never answered again');
+  assert.equal(out.some(m => m.method === 'session/update'), false, 'what A\'s turn says is not told');
+  assert.deepEqual(out.find(m => m.id === 3).result, { stopReason: 'end_turn',
+    usage: { totalTokens: 13, inputTokens: 10, outputTokens: 1, cachedReadTokens: 2, cachedWriteTokens: 0 } });
 });
 
 // What an answer says of its own usage Coda reads as its normalizeTurnUsage does: kept as it is where Coda accepts

@@ -157,8 +157,11 @@ export function kimiSession({ sessionId, cwd, env = {}, version, startedAt = 0, 
     // replay of one before it. A goal already ended is not told at all: Coda never knew of it, and a wait for it now
     // would be a task with nothing behind it. Not what was said in the turns — the ACP has told that itself for a
     // prompt's turn. The wire's turns from before this process (`startedAt`) are not told: another process's, whose
-    // conversation is not told again.
+    // conversation is not told again. One that ended after this process began is handed to turns.mjs all the same, as a
+    // span of occupancy: a prompt of this process's may have been sent — and answered at once — inside it before the
+    // first look read the wire, and no event of the turn's own tells of it then.
     const own = given === null ? [] : null;
+    const old = [];
     const mine = time => Number.isSafeInteger(time) && time >= startedAt;
     let turnEndedAt = 0, goal = null, loopTurn = null;
     const since = () => {
@@ -192,9 +195,12 @@ export function kimiSession({ sessionId, cwd, env = {}, version, startedAt = 0, 
         turnEndedAt = event.time;
         for (const cron of crons.values()) if (cron.fireTurn === event.turnId) cron.fireEnded = true;
         if (span.turn?.turnId === event.turnId) span.turn = null;
-        const ended = { type: 'ended', turnId: event.turnId, reason: event.reason, ...(object(event.error) ? { error: event.error } : {}) };
+        const ended = { type: 'ended', turnId: event.turnId, reason: event.reason, ...(object(event.error) ? { error: event.error } : {}), time: event.time };
         if (fresh) main.push(ended);
         else if (own && turn?.kind && mine(turn.time)) own.push(ended);
+        // A turn of the process before this one, ended after this one began: its span of occupancy, told to turns.mjs
+        // by no event of its own.
+        else if (own && turn?.kind && !mine(turn.time) && mine(event.time)) old.push({ type: 'span', begin: turn.time, end: event.time });
       } else if (event.type === 'usage.record') {
         // A step's usage as the wire records it, written in the turn it is used in (it names no turn; `usageScope` 'turn'),
         // the only place it is counted: the `step.end` beside it says the same and is not read (subagents.mjs). Summed per
@@ -224,7 +230,7 @@ export function kimiSession({ sessionId, cwd, env = {}, version, startedAt = 0, 
       }
     }
     if (from >= lines.length) since();
-    if (own) main.push(...own);
+    if (own) main.push(...old, ...own);
     given = lines.length;
     return { tasks, turnEndedAt, main, schedule: await cronClock(home, env, signal),
       crons: [...crons.values()].map(publishCron) };

@@ -7,8 +7,9 @@ import { kimiDisplayNames } from './display.mjs';
 // The turns Kimi's ACP does not tell, its goal's and those of prompts it queued behind them, are told from its files too
 // (turns.mjs): an answer Kimi gave at once to a prompt in which it said nothing waits for that look, and is held if Kimi
 // has not run the prompt yet.
-// Nothing waits on a look longer than `hold`. A successful prompt answer carries what its turn's steps used
-// (`usage.record` of its user turn on the wire, summed; usage.mjs), read by that same look. CODA_DISABLE_RUNTIME_PATCHES=kimi leaves a plain relay. A known quota error in
+// Nothing waits on a look longer than `hold`, but a successful prompt's answer: it carries what its turn's steps used
+// (`usage.record` of its user turn on the wire, summed; usage.mjs), read by that same look, and so it waits for its look
+// to end — one receipt, however slow the look. CODA_DISABLE_RUNTIME_PATCHES=kimi leaves a plain relay. A known quota error in
 // a prompt's answer is classified at this boundary (errors.mjs), without retrying or changing other errors; an `end_turn`
 // Kimi gave to a prompt whose turn its files say failed is passed on as that failure, and so is a -32000 to a prompt whose turn its files
 // say ended on a lost login (`auth.login_required`). A Kimi of the version checked whose files are not laid out as understood
@@ -39,8 +40,9 @@ export class KimiRelay {
     this.say = say; this.tell = tell; this.env = env; this.startedAt = startedAt; this.every = every; this.hold = hold; this.makeSession = session;
     this.plain = (env.CODA_DISABLE_RUNTIME_PATCHES ?? '').split(',').map(s => s.trim()).includes('kimi');
     // Coda's requests whose answers are read here, by id; the prompts going, each with when it was sent and whether Kimi
-    // said nothing in it yet.
-    this.asked = new Map(); this.prompts = new Set(); this.sent = new Map();
+    // said nothing in it yet; and how many times Coda stopped the session — an answer that waits out a stop answers on
+    // it (fromAgent).
+    this.asked = new Map(); this.prompts = new Set(); this.sent = new Map(); this.stops = 0;
     // Whether Coda takes what is not understood, and what it was told, by session and name.
     this.taken = false; this.told = new Set();
     this.version = null; this.session = null; this.waits = null; this.turns = null; this.content = [];
@@ -59,9 +61,14 @@ export class KimiRelay {
       }
     }
     this.tell(message);
-    if (message.method === 'session/cancel' && this.turns) for (const answer of this.turns.cancel()) {
-      this.prompts.delete(answer.id);
-      this.queue = this.queue.then(() => this.say(answer));
+    // Coda stopped the session: the prompts Kimi has not run are answered as stopped, and an answer that is waiting on
+    // its look answers on the stop too (fromAgent).
+    if (message.method === 'session/cancel') {
+      this.stops++;
+      if (this.turns) for (const answer of this.turns.cancel()) {
+        this.prompts.delete(answer.id);
+        this.queue = this.queue.then(() => this.say(answer));
+      }
     }
   }
   fromAgent(message) {
@@ -82,8 +89,22 @@ export class KimiRelay {
     if (asked?.prompt) { this.prompts.delete(message.id); this.sent.delete(message.id); message = classifyKimiError(message); }
     else if (message.method === 'session/update' && SAID.has(message.params?.update?.sessionUpdate)) for (const going of this.sent.values()) going.quiet = false;
     const waiting = asked?.prompt || (!answer && !this.prompts.size && this.waits && !this.waits.handling && Date.now() >= this.lookedAt + this.every);
+    // A successful prompt's answer waits for its look to end, however long that takes: what its turn used is told with
+    // it, or not at all, and the answer is one receipt only. An answer that failed keeps the bounded wait.
+    const whole = Boolean(asked?.prompt) && !('error' in message) && record(message.result);
+    // Whether Coda stopped the session before this answer was passed on: a prompt still queued is answered on it as
+    // stopped instead, once its look has said which it is.
+    const stops = this.stops;
     this.queue = this.queue.then(async () => {
-      if (waiting) await this.look({ fresh: !!asked?.prompt });
+      if (waiting) await this.look({ fresh: !!asked?.prompt, whole: waiting && whole });
+      // Coda stopped the session while this answer waited on its look: a prompt Kimi still has queued is answered as
+      // stopped now, once — the turn that may still run it is nobody's (turns.mjs stopped) — while one whose turn already
+      // ended is passed on as Kimi answered it, with what that turn used.
+      if (sent && this.stops > stops && sent.quiet && message.result?.stopReason === 'end_turn' && this.turns?.queued(sent.at)) {
+        this.turns.stopped(sent.at);
+        this.say({ ...message, result: { ...message.result, stopReason: 'cancelled' } });
+        return;
+      }
       if (sent?.quiet && message.result?.stopReason === 'end_turn' && this.turns?.hold(sent.at, message)) { this.prompts.add(message.id); return; }
       // Kimi's ACP also rejects a prompt whose turn ended on a lost login with -32000 (the handshake's "not signed in"), no code in it; the
       // turn's own end says which it was, and mid-run it is an execution failure (-32603).
@@ -114,10 +135,12 @@ export class KimiRelay {
     this.say({ jsonrpc: '2.0', method: '_coda/unrecognized', params: { sessionId, kind: 'output', name, lost: true,
       detail: UNREAD[name](this.version) } });
   }
-  // Waits, at most `hold`, for a look at the files: one begun after this, when `fresh`.
-  look({ fresh = false } = {}) {
+  // Waits for a look at the files: one begun after this, when `fresh`. Nothing waits on a look longer than `hold`, but a
+  // successful prompt's answer, whose usage that look delivers — with it, or not at all — which waits for its look to end.
+  look({ fresh = false, whole = false } = {}) {
     if (!this.session) return;
     const looked = fresh && this.looking ? this.looking.then(() => this.observe()) : this.observe();
+    if (whole) return looked;
     let timer;
     return Promise.race([looked, new Promise(resolve => { timer = setTimeout(resolve, this.hold); })]).finally(() => clearTimeout(timer));
   }
