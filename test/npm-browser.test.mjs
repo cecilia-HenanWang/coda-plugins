@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
-  classifySnapshot, cliAuthId, compileHelper, createRunner, main, observeSafari, openAuthUrl, pressPasskeyContinue,
+  classifySnapshot, cliAuthId, compileHelper, createRunner, main, observeSafari, openAuthUrl, pressHumanCheckbox, pressPasskeyChoice, pressPasskeyContinue,
   pressWebButton, validateNpmAuthUrl, WEB_BUTTONS,
 } from '../scripts/npm-browser.mjs';
 
@@ -59,12 +59,20 @@ const MENTIONS = [
   [[], false],
 ];
 
-test('中英文 Cloudflare Turnstile 识别为 cloudflare-turnstile', () => {
+const humanBox = (over = {}) => ({ title: null, description: 'Verify you are human', enabled: true, ...over });
+
+test('中英文 Cloudflare Turnstile：唯一已启用的复选框可点，只有小组件或多个复选框仍交给本人', () => {
   const zh = snapshot({ windowTitle: '请稍候…', web: { embeddedAreas: [{ description: '包含 Cloudflare 安全质询的小组件', title: null, rect: null }] } });
   const en = snapshot({ webTitle: 'Just a moment...', web: { embeddedAreas: [{ description: 'Widget containing a Cloudflare security challenge', title: null, rect: null }] } });
-  const box = snapshot({ web: { checkboxes: [{ title: null, description: 'Verify you are human' }] } });
-  const boxZh = snapshot({ web: { checkboxes: [{ title: '请验证您是真人', description: null }] } });
-  for (const value of [zh, en, box, boxZh]) assert.equal(state(value), 'cloudflare-turnstile');
+  for (const value of [zh, en]) assert.equal(state(value), 'cloudflare-turnstile');
+  const box = snapshot({ web: { checkboxes: [humanBox()] } });
+  const boxZh = snapshot({ web: { checkboxes: [humanBox({ title: '请验证您是真人', description: null })] } });
+  const withWidget = snapshot({ windowTitle: '请稍候…', web: { checkboxes: [humanBox()], embeddedAreas: [{ description: 'Cloudflare', title: null, rect: null }] } });
+  for (const value of [box, boxZh, withWidget]) assert.equal(state(value), 'human-checkbox');
+  assert.equal(state(snapshot({ web: { checkboxes: [{ title: null, description: 'Verify you are human' }] } })), 'cloudflare-turnstile', '没有 enabled 不点');
+  assert.equal(state(snapshot({ web: { checkboxes: [humanBox({ enabled: false })] } })), 'cloudflare-turnstile', '未启用不点');
+  assert.equal(state(snapshot({ web: { checkboxes: [humanBox(), humanBox({ title: '请验证您是真人' })] } })), 'cloudflare-turnstile', '两个匹配复选框不点');
+  assert.equal(state(snapshot({ web: { checkboxes: [humanBox(), { title: '记住我', description: null, enabled: true }] } })), 'human-checkbox', '别的复选框不影响这一个');
   assert.equal(state(snapshot({ windowTitle: 'Just a moment...' })), 'unknown');
   assert.equal(state(loginPage({ web: { ...loginPage().web, embeddedAreas: [{ description: 'Cloudflare', title: null, rect: null }] } })), 'unknown');
   assert.equal(state({ ...box, url: 'https://www.npmjs.com.evil.test/' }), 'unknown');
@@ -172,8 +180,8 @@ test('仿冒域名、歧义与缺失条件的 Passkey 弹窗都是 unknown', () 
   assert.equal(state(passkeyPage({}, { url: 'https://evil.test/' })), 'unknown');
 });
 
-test('只把当前 npm 授权中归属可信的多凭据弹窗交给本人', async () => {
-  const chooser = { choiceControls: 2, trustedChoiceControls: 2, buttons: ['取消'] };
+test('只把当前 npm 授权中归属可信的多凭据弹窗认成可点的通行密钥选择', async () => {
+  const chooser = { choiceControls: 2, trustedChoiceControls: 2, clickableChoice: true, buttons: ['取消'] };
   const page = passkeyPage(chooser, { url: `https://www.npmjs.com/escalate/webauthn${NEXT}` });
   assert.equal(state(page), 'passkey-choice');
   assert.equal(state(page, OTHER), 'unknown', '同站的另一条 CLI 授权不能交接');
@@ -184,16 +192,23 @@ test('只把当前 npm 授权中归属可信的多凭据弹窗交给本人', asy
     { texts: ['登录“evil.test”'] },
     { texts: [] },
     { secureFields: [helperPassword()] },
+    { clickableChoice: false, choiceReason: '凭据选择控件是 AXPopUpButton，不能自动点第一条' },
   ]) assert.equal(state(passkeyPage({ ...chooser, ...over })), 'unknown', JSON.stringify(over));
+  assert.match(classifySnapshot(passkeyPage({ ...chooser, clickableChoice: false, choiceReason: '凭据选择控件是 AXPopUpButton，不能自动点第一条' }), ID).reason, /AXPopUpButton/);
+  assert.match(classifySnapshot(passkeyPage({ ...chooser, clickableChoice: false }), ID).reason, /不能自动点第一条/);
 
   for (const over of [{ helperPids: [] }, { frontBundle: 'com.google.Chrome' }, { url: 'https://evil.test/' }])
     assert.equal(state({ ...page, ...over }), 'unknown', JSON.stringify(over));
 
+  const seen = [];
   const runner = async (_command, args) => {
-    assert.deepEqual(args, ['snapshot'], '不会调用自动选凭据或点击继续的入口');
-    return { status: 0, stdout: JSON.stringify(page) };
+    seen.push(args[0]);
+    if (args[0] === 'press-passkey-choice') return { status: 0, stdout: JSON.stringify({ ok: true, pressed: 'passkey-choice' }), stderr: '' };
+    return { status: 0, stdout: JSON.stringify(page), stderr: '' };
   };
   await assert.rejects(pressPasskeyContinue(runner, ID), /passkey-choice/);
+  assert.deepEqual(await pressPasskeyChoice(runner, ID), { ok: true, pressed: 'passkey-choice' });
+  assert.deepEqual(seen, ['snapshot', 'snapshot', 'press-passkey-choice']);
 });
 
 test('Passkey 弹窗按登录站点位置取域名：凭据名是 npmjs.com 也不能顶替站点', () => {
@@ -289,7 +304,8 @@ test('同站点双窗口：焦点切到另一个 npm 登录页或另一个授权
   await assert.rejects(pressPasskeyContinue(fakeRunner(passkeyPage({}, { url: other }), log), ID), /当前状态是 unknown，不点击继续：.*不属于本次 CLI 授权/);
   await assert.rejects(pressWebButton('Use security key', fakeRunner(keyPage(other), log), ID), /unknown/);
   await assert.rejects(pressWebButton('Sign In', fakeRunner(loginPage({ url: 'https://www.npmjs.com/login' }), log), ID), /unknown/);
-  assert.deepEqual(log, Array(3).fill(['safari-ax', 'snapshot']), '只观测，没有点击');
+  await assert.rejects(pressHumanCheckbox(fakeRunner(snapshot({ url: other, web: { checkboxes: [humanBox()] } }), log), ID), /不属于本次 CLI 授权/);
+  assert.deepEqual(log, Array(4).fill(['safari-ax', 'snapshot']), '只观测，没有点击');
 });
 
 test('validateNpmAuthUrl 只放行 https://www.npmjs.com', () => {
@@ -306,7 +322,10 @@ function fakeRunner(snap, log = []) {
     log.push([command, ...args]);
     if (command === 'open') return { status: 0, stdout: '', stderr: '' };
     if (args[0] === 'snapshot') return { status: 0, stdout: JSON.stringify(snap), stderr: '' };
-    return { status: 0, stdout: JSON.stringify({ ok: true, pressed: args[0] === 'press-web-button' ? args[1] : '继续' }), stderr: '' };
+    const pressed = args[0] === 'press-web-button' ? args[1]
+      : args[0] === 'press-human-checkbox' ? 'human-checkbox'
+      : args[0] === 'press-passkey-choice' ? 'passkey-choice' : '继续';
+    return { status: 0, stdout: JSON.stringify({ ok: true, pressed }), stderr: '' };
   };
 }
 
@@ -328,6 +347,9 @@ test('操作接口：观测、打开地址与只点白名单按钮', async () =>
   assert.deepEqual(await pressWebButton('Use security key', fakeRunner(keyPage()), ID), { ok: true, pressed: 'Use security key' });
   assert.deepEqual(await pressPasskeyContinue(fakeRunner(passkeyPage(), pressed), ID), { ok: true, pressed: '继续' });
   assert.deepEqual(pressed.at(-1), ['safari-ax', 'press-passkey-continue', ID]);
+  const human = snapshot({ web: { checkboxes: [humanBox()] } });
+  assert.deepEqual(await pressHumanCheckbox(fakeRunner(human, pressed), ID), { ok: true, pressed: 'human-checkbox' });
+  assert.deepEqual(pressed.at(-1), ['safari-ax', 'press-human-checkbox', ID], 'safari-ax 点击时再核一次授权标识');
 });
 
 test('白名单拒绝任意按钮名与 Turnstile 复选框，且不会调用任何 runner', async () => {
@@ -340,7 +362,18 @@ test('白名单拒绝任意按钮名与 Turnstile 复选框，且不会调用任
   await assert.rejects(pressWebButton('Sign In', fakeRunner(turnstile, log), ID), /cloudflare-turnstile/);
   await assert.rejects(pressWebButton('Use security key', fakeRunner(loginPage(), log), ID), /npm-login/);
   await assert.rejects(pressPasskeyContinue(fakeRunner(passkeyPage({ texts: ['登录“evil-npmjs.com”？'] }), log), ID), /unknown/);
+  const widgetOnly = snapshot({ windowTitle: '请稍候…', web: { embeddedAreas: [{ description: 'Cloudflare', title: null, rect: null }] } });
+  for (const page of [widgetOnly, snapshot({ web: { checkboxes: [humanBox(), humanBox()] } }), snapshot({ web: { checkboxes: [humanBox({ enabled: false })] } })]) {
+    const skipped = await pressHumanCheckbox(fakeRunner(page, log), ID);
+    assert.equal(skipped.skipped, true, skipped.reason);
+    assert.match(skipped.reason, /Cloudflare/);
+  }
   assert.ok(log.every(entry => entry[1] === 'snapshot'));
+  const human = snapshot({ web: { checkboxes: [humanBox()] } });
+  const pressFailed = async (_command, args) => args[0] === 'press-human-checkbox'
+    ? { status: 1, stdout: JSON.stringify({ ok: false, reason: 'AXPress 失败（-25200）' }), stderr: '' }
+    : { status: 0, stdout: JSON.stringify(human), stderr: '' };
+  await assert.rejects(pressHumanCheckbox(pressFailed, ID), /AXPress 失败/);
 });
 
 test('runner 失败与非 JSON 输出会明确报错', async () => {
@@ -356,8 +389,12 @@ test('CLI 子命令分派与未知子命令', async () => {
   assert.equal((await main(['open', 'https://www.npmjs.com/login'], fakeRunner(null))).ok, true);
   assert.equal((await main(['press-web-button', 'Sign In', ID], fakeRunner(loginPage()))).pressed, 'Sign In');
   assert.equal((await main(['press-passkey-continue', ID], fakeRunner(passkeyPage()))).ok, true);
+  assert.equal((await main(['press-human-checkbox', ID], fakeRunner(snapshot({ web: { checkboxes: [humanBox()] } })))).pressed, 'human-checkbox');
+  const chooser = passkeyPage({ choiceControls: 2, trustedChoiceControls: 2, clickableChoice: true, buttons: ['取消'] });
+  assert.equal((await main(['press-passkey-choice', ID], fakeRunner(chooser))).pressed, 'passkey-choice');
   for (const argv of [[], ['click'], ['observe'], ['observe', ID, 'x'], ['press-web-button'], ['press-web-button', 'Sign In'], ['open'],
-    ['press-passkey-continue'], ['press-passkey-continue', ID, 'x'], ['press-web-button', 'Sign In', ID, 'x']]) {
+    ['press-passkey-continue'], ['press-passkey-continue', ID, 'x'], ['press-web-button', 'Sign In', ID, 'x'],
+    ['press-human-checkbox'], ['press-human-checkbox', ID, 'x'], ['press-passkey-choice'], ['press-passkey-choice', ID, 'x']]) {
     await assert.rejects(main(argv, fakeRunner(loginPage())), /用法/);
   }
 });
@@ -409,7 +446,9 @@ test('macOS：safari-ax.swift 能编译，非法子命令与非白名单按钮�
     const helper = await compileHelper({ cacheRoot: root });
     for (const args of [[], ['bogus'], ['snapshot', 'x'], ['press-web-button'], ['press-web-button', 'Verify you are human', ID],
       ['press-web-button', '请验证您是真人', ID], ['press-web-button', 'sign in', ID], ['press-web-button', 'Sign In'], ['press-web-button', 'Sign In', ID, 'x'],
-      ['press-web-button', 'Sign In', 'a/b'], ['press-web-button', 'Sign In', ''], ['press-passkey-continue'], ['press-passkey-continue', ID, 'x'], ['press-passkey-continue', '../x']]) {
+      ['press-web-button', 'Sign In', 'a/b'], ['press-web-button', 'Sign In', ''], ['press-passkey-continue'], ['press-passkey-continue', ID, 'x'], ['press-passkey-continue', '../x'],
+      ['press-human-checkbox'], ['press-human-checkbox', ID, 'x'], ['press-human-checkbox', 'a/b'], ['press-human-checkbox', ''],
+      ['press-passkey-choice'], ['press-passkey-choice', ID, 'x'], ['press-passkey-choice', ''], ['press-passkey-choice', '../x']]) {
       const result = spawnSync(helper, args, { encoding: 'utf8' });
       assert.equal(result.status, 2, args.join(' '));
       assert.equal(result.stdout, '');
@@ -425,13 +464,22 @@ final class N {
     var children: [N] = []
     var sheets: [N] = []
     var attrs: [String: String] = [:]
-    init(_ name: String, _ role: String, _ parent: N? = nil, _ attrs: [String: String] = [:]) {
-        self.name = name; self.role = role; self.parent = parent; self.attrs = attrs; parent?.children.append(self)
+    var actions: Set<String> = []
+    init(_ name: String, _ role: String, _ parent: N? = nil, _ attrs: [String: String] = [:], _ actions: Set<String> = []) {
+        self.name = name; self.role = role; self.parent = parent; self.attrs = attrs; self.actions = actions; parent?.children.append(self)
     }
 }
 let mock = Tree<N>(role: { $0.role }, parent: { $0.parent }, children: { $0.children }, sheets: { $0.sheets }, same: { $0 === $1 })
 let mockReader = Reader<N>(tree: mock, role: { n, _ in n.role }, children: { n, _ in n.children }, sheets: { n, _ in n.sheets },
-                           text: { $0.attrs[$1] }, url: { $0.attrs["AXURL"] }, rect: { _ in NSNull() }, enabled: { _ in true }, owner: { $0.attrs["owner"] })
+                           text: { n, name, gaps in
+                               if n.attrs["gap:" + name] == "1" { gaps.note("读取 \\(name) 出错（-25200）"); return nil }
+                               return n.attrs[name]
+                           }, url: { $0.attrs["AXURL"] }, rect: { _ in NSNull() },
+                           enabled: { ($0.attrs["AXEnabled"] ?? "1") != "0" }, owner: { $0.attrs["owner"] },
+                           canPress: { n, gaps in
+                               if n.attrs["gap:AXActionNames"] == "1" { gaps.note("读取 AXActionNames 出错（-25200）"); return false }
+                               return n.actions.contains("AXPress")
+                           })
 
 // 同一次观测：宿主窗口带 AXWebArea(AXURL)；外层 Sheet 列在窗口 AXSheets，内层焦点 Sheet 的 AXParent 指向外层，
 // 但外层只通过 AXSheets 暴露它（不在 AXChildren 里）；内层含密码框、按钮与文案。
@@ -444,8 +492,8 @@ func nestedObservation(_ url: String, choiceOwner: String? = nil) -> [String: An
     window.sheets = [outer]
     _ = N("text", "AXStaticText", inner, ["AXValue": "通过“Safari”的通行密钥登录“npmjs.com”？"])
     if let choiceOwner {
-        _ = N("choice", "AXRow", inner, ["owner": choiceOwner])
-        _ = N("anotherChoice", "AXRadioButton", inner, ["owner": "com.apple.AuthenticationServices.Helper"])
+        _ = N("choice", "AXRow", inner, ["owner": choiceOwner], ["AXPress"])
+        _ = N("anotherChoice", "AXRadioButton", inner, ["owner": "com.apple.AuthenticationServices.Helper"], ["AXPress"])
     } else {
         _ = N("pw", "AXTextField", inner, ["AXSubrole": "AXSecureTextField", "owner": "com.apple.AuthenticationServices.Helper"])
     }
@@ -470,11 +518,73 @@ func scene(focus: String, linked: Bool = true, innerLinked: Bool = true, listed:
     return ["host": host.name, "sheets": sheets.count, "attached": sheets.allSatisfy { attached($0, to: host, mock) }]
 }
 
+func observedSheet(_ url: String, _ inner: N) -> Observation<N> {
+    let app = N("app", "AXApplication"), window = N("window", "AXWindow", app)
+    _ = N("web", "AXWebArea", window, ["AXURL": url])
+    inner.parent = window
+    window.sheets = [inner]
+    var o = Observation(mockReader)
+    o.trusted = true
+    o.front = K.safari
+    o.helperPids = [1]
+    inspect(&o, focused: inner, main: window, windows: [window])
+    return o
+}
+func choiceProbe(_ url: String) -> [String: Any] {
+    let inner = N("inner", "AXSheet")
+    _ = N("text", "AXStaticText", inner, ["AXValue": "通过“Safari”的通行密钥登录“npmjs.com”？"])
+    _ = N("radio", "AXRadioButton", inner, ["owner": K.helper], ["AXPress"])
+    _ = N("ok", "AXButton", inner, ["AXTitle": "继续"])
+    let first = observedSheet(url, inner)
+    let target = firstClickable(first.sheet!.choices)!
+    let expected = cliAuthId(url)!
+    let same = continueOnSameSheet(observedSheet(url, inner), expected, target.sheet) != nil
+    let other = N("other", "AXSheet")
+    _ = N("text2", "AXStaticText", other, ["AXValue": "通过“Safari”的通行密钥登录“npmjs.com”？"])
+    _ = N("ok2", "AXButton", other, ["AXTitle": "继续"])
+    let replaced = continueOnSameSheet(observedSheet(url, other), expected, target.sheet) != nil
+    var incomplete = observedSheet(url, inner)
+    incomplete.page.gaps.note("达到节点数上限")
+    let partial = continueOnSameSheet(incomplete, expected, target.sheet) != nil
+    let popup = N("popupSheet", "AXSheet")
+    _ = N("text3", "AXStaticText", popup, ["AXValue": "通过“Safari”的通行密钥登录“npmjs.com”？"])
+    _ = N("menu", "AXPopUpButton", popup, ["owner": K.safari], ["AXPress"])
+    let dead = N("dead", "AXSheet")
+    _ = N("text4", "AXStaticText", dead, ["AXValue": "通过“Safari”的通行密钥登录“npmjs.com”？"])
+    _ = N("radio2", "AXRadioButton", dead, ["owner": K.helper])
+    let skip = N("skip", "AXSheet")
+    _ = N("text5", "AXStaticText", skip, ["AXValue": "通过“Safari”的通行密钥登录“npmjs.com”？"])
+    _ = N("firstRadio", "AXRadioButton", skip, ["owner": K.helper])
+    _ = N("secondRadio", "AXRadioButton", skip, ["owner": K.helper], ["AXPress"])
+    let titleGap = N("titleGap", "AXSheet")
+    _ = N("text6", "AXStaticText", titleGap, ["AXValue": "通过“Safari”的通行密钥登录“npmjs.com”？"])
+    _ = N("radio3", "AXRadioButton", titleGap, ["owner": K.helper], ["AXPress"])
+    _ = N("hiddenContinue", "AXButton", titleGap, ["AXTitle": "继续", "gap:AXTitle": "1"])
+    _ = N("visibleContinue", "AXButton", titleGap, ["AXTitle": "继续"])
+    let titleObs = observedSheet(url, titleGap)
+    let titleTarget = firstClickable(titleObs.sheet!.choices)!
+    let subGap = N("subGap", "AXSheet")
+    _ = N("text7", "AXStaticText", subGap, ["AXValue": "通过“Safari”的通行密钥登录“npmjs.com”？"])
+    _ = N("radio4", "AXRadioButton", subGap, ["owner": K.helper], ["AXPress"])
+    _ = N("hiddenPassword", "AXTextField", subGap, ["AXSubrole": "AXSecureTextField", "gap:AXSubrole": "1", "owner": K.helper])
+    _ = N("subContinue", "AXButton", subGap, ["AXTitle": "继续"])
+    let subObs = observedSheet(url, subGap)
+    let subTarget = firstClickable(subObs.sheet!.choices)!
+    return ["same": same, "replaced": replaced, "partial": partial,
+            "popup": observedSheet(url, popup).report(), "nopress": observedSheet(url, dead).report(),
+            "skipFirst": observedSheet(url, skip).report(),
+            "titleBlocked": continueOnSameSheet(titleObs, expected, titleTarget.sheet) != nil,
+            "titleIncomplete": titleObs.page.gaps.reason != nil,
+            "subBlocked": continueOnSameSheet(subObs, expected, subTarget.sheet) != nil,
+            "subIncomplete": subObs.page.gaps.reason != nil,
+            "subSecure": subObs.sheet!.secure.count]
+}
 let cases = try! JSONSerialization.jsonObject(with: Data(CommandLine.arguments[1].utf8)) as! [[String]]
 let url = CommandLine.arguments[2]
 emit(["mentions": cases.map(mentionsOnlyNpmjs), "nested": nestedObservation(url),
       "picker": nestedObservation(url, choiceOwner: "com.apple.Safari"),
-      "foreignPicker": nestedObservation(url, choiceOwner: "com.example.other"), "scenes": [
+      "foreignPicker": nestedObservation(url, choiceOwner: "com.example.other"),
+      "probe": choiceProbe(url), "scenes": [
     "outer": scene(focus: "outer"), "inner": scene(focus: "inner"), "unlinked": scene(focus: "outer", linked: false),
     "unlisted": scene(focus: "outer", listed: false), "innerUnlinked": scene(focus: "inner", linked: false, innerLinked: false), "orphan": scene(focus: "orphan", mainIsOther: false),
     "window": scene(focus: "window"), "none": scene(focus: "none", mainIsOther: false), "loop": scene(focus: "loop", mainIsOther: false),
@@ -494,7 +604,7 @@ test('macOS：safari-ax.swift 焦点落在 AXSheet 时解析到宿主窗口且 S
     const url = `https://www.npmjs.com/login/webauthn${NEXT}`;
     const run = spawnSync(bin, [JSON.stringify(MENTIONS.map(([texts]) => texts)), url], { encoding: 'utf8' });
     assert.equal(run.status, 0, run.stderr);
-    const { mentions, nested, picker, foreignPicker, scenes } = JSON.parse(run.stdout);
+    const { mentions, nested, picker, foreignPicker, probe, scenes } = JSON.parse(run.stdout);
     assert.equal(nested.url, url, '宿主窗口的网页地址照常读到');
     assert.equal(nested.sheet.sheets, 1, '内层焦点 Sheet 不另算一个');
     assert.deepEqual(nested.sheet.buttons, ['继续'], '只经 AXSheets 暴露的内层焦点 Sheet 也被扫描');
@@ -505,8 +615,27 @@ test('macOS：safari-ax.swift 焦点落在 AXSheet 时解析到宿主窗口且 S
     for (const [observed, trusted, expected] of [[picker, 2, 'passkey-choice'], [foreignPicker, 1, 'unknown']]) {
       assert.equal(observed.sheet.choiceControls, 2);
       assert.equal(observed.sheet.trustedChoiceControls, trusted);
+      assert.equal(observed.sheet.clickableChoice, true);
       assert.equal(classifySnapshot({ ...observed, axTrusted: true, frontBundle: 'com.apple.Safari', helperPids: [1] }, ID).state, expected);
     }
+    const seen = (report, id = ID) => classifySnapshot({ ...report, axTrusted: true, frontBundle: 'com.apple.Safari', helperPids: [1] }, id);
+    assert.equal(probe.same, true, '同一张 Sheet 且扫描完整才点继续');
+    assert.equal(probe.replaced, false, '换成另一张 Sheet 不点继续');
+    assert.equal(probe.partial, false, '第二次扫描不完整不点继续');
+    assert.equal(probe.popup.sheet.clickableChoice, false);
+    assert.equal(probe.popup.sheet.choiceControls, 1);
+    assert.match(seen(probe.popup).reason, /AXPopUpButton/);
+    assert.equal(seen(probe.popup).state, 'unknown');
+    assert.equal(probe.nopress.sheet.clickableChoice, false);
+    assert.match(seen(probe.nopress).reason, /第一条通行密钥（AXRadioButton）不支持 AXPress/);
+    assert.equal(probe.skipFirst.sheet.clickableChoice, false, '第一条不能点时不改点后面那条');
+    assert.match(probe.skipFirst.sheet.choiceReason, /第一条通行密钥（AXRadioButton）不支持 AXPress/);
+    assert.equal(seen(probe.skipFirst).state, 'unknown');
+    assert.equal(probe.titleBlocked, false, '按钮文案读失败不点继续');
+    assert.equal(probe.titleIncomplete, true);
+    assert.equal(probe.subBlocked, false, '密码框子角色读失败不点继续');
+    assert.equal(probe.subIncomplete, true);
+    assert.equal(probe.subSecure, 0, '读失败的密码框不会被当成没有密码框');
     MENTIONS.forEach(([texts, ok], i) => assert.equal(mentions[i], ok, JSON.stringify(texts)));
     const one = { host: 'window', sheets: 1, attached: true };
     assert.deepEqual(scenes.outer, one, '焦点是顶层 Sheet');
