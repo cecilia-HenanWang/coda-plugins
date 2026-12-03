@@ -22,11 +22,12 @@ const statusOf = async (node, group, other) => (await node.engine.getFriendAddSu
 // 这一端签过的 friend-invite 群事件条数（邻居快照等后台签发不算）。
 const invitesSigned = node => node.signs.filter(one => one.body?.type === 'friend-invite').length;
 const pendingOf = async (node, group) => (await node.engine.getFriendAddSummary(group)).pending;
-// 这一端目录下所有文件拼起来的文本（查明文泄漏）。
+// 这一端目录下所有文件拼起来的文本（查明文泄漏）。原子写入的临时文件（*.tmp）可能列出后就被 rename 掉，读不到的算已落成最终文件，最终文件照读。
 async function dump(dir) {
   let text = '';
   for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
-    if (entry.isFile()) text += await readFile(join(entry.parentPath, entry.name), 'utf8');
+    if (!entry.isFile()) continue;
+    try { text += await readFile(join(entry.parentPath, entry.name), 'utf8'); } catch (error) { if (error.code !== 'ENOENT' || !entry.name.endsWith('.tmp')) throw error; }
   }
   return text;
 }
