@@ -6,12 +6,13 @@
 // active, `failed` with the reason when the last main turn before that failed (Kimi pauses its goal after a turn fails). A Coda prompt Kimi answered at once without running it is held: its answer waits for the turn that runs it, the
 // first of Coda's prompts' turns that began after it was sent. A prompt whose turn failed is answered with that failure
 // (errors.mjs), which Kimi's ACP answers as `end_turn`. What is said in a goal's turn or a held prompt's is told as
-// this session's updates; a turn from before this agent process (`startedAt`) is another process's and is not told, but
-// one still going keeps Kimi busy: a prompt Kimi answered at once is held until the turn of its own begins.
-// What a prompt's turn's steps used (the wire's `usage.record`, summed by the turn) is told with that prompt's answer
-// (usage.mjs), held with it when the answer is; a failed answer says none.
+// this session's updates; a turn from before this agent process (`startedAt`) is another process's and is not told.
+// What a prompt's turn's steps used (the wire's `usage.record`, summed by the turn) is saved with the turn and said once,
+// with the answer of the prompt whose turn it was, when that answer is the ACP's own and follows the turn's end — a held
+// answer, or one that does not pair with a turn of its own, says none (usage.mjs): usage of the ordinary path is told
+// best-effort, and what does not pair is left untold rather than told wrong.
 import { failedAnswer, turnFailure } from './errors.mjs';
-import { sumUsage, withUsage } from './usage.mjs';
+import { sumUsage } from './usage.mjs';
 
 const CONTINUES = '目标未完成前，每轮结束后自动继续';
 // How Kimi's ACP answers a turn that ended so.
@@ -20,42 +21,23 @@ const STOPPED = { cancelled: 'cancelled', blocked: 'refusal' };
 export class KimiTurns {
   constructor({ sessionId, startedAt = 0 }) {
     this.sessionId = sessionId; this.startedAt = startedAt;
-    // The goal as told ({ id, active, state, turn, failure }) and as the wire last left it. Main turns going, those whose
-    // content is told, and those from before this process still going (another process's, whose content is not told but
-    // which keeps Kimi busy). The Coda prompts' turns as they began, each held by the prompt whose answer follows it,
-    // when each main turn began (its id), the span of each that ended — turns back to back as one, kept while a prompt
-    // sent inside it may still be answered — the prompts held, and what each user turn's steps used (its id), told with
-    // the answer of the prompt whose turn it ran. The prompts answered as stopped while still queued, by when they were
-    // sent: the turn that runs each of them, when it begins, is nobody's.
-    this.goal = null; this.latest = null; this.going = new Set(); this.stale = new Set(); this.telling = new Set();
-    this.users = []; this.held = []; this.began = new Map(); this.spans = []; this.dead = [];
+    // The goal as told ({ id, active, state, turn, failure }) and as the wire last left it. Main turns going, those whose content is
+    // told, the last Coda prompt's turn seen, the prompts held, and what each user turn's steps used (by its id), told
+    // once with the answer of the prompt whose turn it was (take).
+    this.goal = null; this.latest = null; this.going = new Set(); this.telling = new Set(); this.user = null; this.held = [];
     this.spent = new Map();
     // The id of the compaction going, told as `compaction_update` (docs/agent-protocol.md): Kimi's ACP says it in text only.
     this.compaction = null;
   }
-  // The prompt sent at `sentAt` as its answer asks after it: the turn of Coda's prompts that runs it (the first begun
-  // since and unclaimed, null once none), and whether Kimi still has it queued — no such turn begun, or the one that
-  // did still going, while some turn is: one from before this process, or one that was going as the prompt was sent
-  // and has ended since (its span). `hold` holds on it.
-  ask(sentAt) {
-    this.drop(sentAt);
-    this.spans = this.spans.filter(span => span.end >= sentAt);
-    const user = this.users.find(u => !u.claimed && u.time >= sentAt) ?? null;
-    const busy = this.going.size > 0 || this.stale.size > 0 || this.spans.some(span => span.begin <= sentAt && sentAt <= span.end);
-    return { user, queued: user ? !user.ended : busy };
-  }
-  // Holds `answer`, Kimi's answer to the prompt sent at `sentAt`, when Kimi did not run that prompt yet (ask): false
-  // when it is to be passed on now.
+  // Holds `answer`, Kimi's answer to the prompt sent at `sentAt`, when Kimi did not run that prompt yet: no turn of Coda's
+  // prompts began since, or the one that did is still going, while some turn is. False when it is to be passed on now.
   hold(sentAt, answer) {
-    const { user, queued } = this.ask(sentAt);
-    if (!queued) return false;
+    const user = this.user && !this.user.claimed && this.user.time >= sentAt ? this.user : null;
+    if (user ? user.ended : !this.going.size) return false;
     if (user) { user.claimed = true; this.telling.add(user.turnId); }
     this.held.push({ sentAt, answer, turnId: user?.turnId });
     return true;
   }
-  // Whether Kimi still has the prompt sent at `sentAt` queued, without holding its answer: a Coda that stopped while
-  // the answer waited on its look answers on it as stopped instead (relay.mjs).
-  queued(sentAt) { return this.ask(sentAt).queued; }
   // What `main` tells Coda, in order: the goal's waits, what its turns and held prompts' turns said, and held answers due.
   read(main = []) {
     const told = [];
@@ -63,7 +45,6 @@ export class KimiTurns {
       if (entry.type === 'goal') this.noteGoal(entry, told);
       else if (entry.type === 'turn') this.begin(entry, told);
       else if (entry.type === 'ended') this.end(entry, told);
-      else if (entry.type === 'span') this.span(entry.begin, entry.end);
       else if (entry.type === 'compaction') this.compact(entry, told);
       else if (entry.type === 'usage') this.spent.set(entry.turnId, sumUsage(this.spent.get(entry.turnId), entry.usage));
       else if (entry.type === 'update' && this.telling.has(entry.turnId)) told.push(update(this.sessionId, entry.update));
@@ -98,12 +79,8 @@ export class KimiTurns {
       detail: CONTINUES, recurring: true, stoppable: false }));
   }
   begin({ turnId, kind, time }, told) {
-    // A turn from before this process is another process's, not told — but one still going keeps Kimi busy, so a
-    // prompt Kimi answers at once is held until the turn of its own begins.
-    if (time < this.startedAt) { this.stale.add(turnId); this.began.set(turnId, time); return; }
-    if (this.going.has(turnId)) return;
+    if (time < this.startedAt || this.going.has(turnId)) return;
     this.going.add(turnId);
-    this.began.set(turnId, time);
     if (kind === 'goal') {
       // The goal's turn before it ended, though Kimi writes that end after this start.
       if (open(this.goal) && this.goal.turn !== undefined) this.settle(told);
@@ -112,62 +89,41 @@ export class KimiTurns {
       this.telling.add(turnId);
       this.say(told, 'handling');
     } else if (kind === 'user') {
-      // The turn of a prompt answered as stopped while it was still queued: it runs still, but it is nobody's —
-      // what it says and uses is told to no one, and the prompts behind it wait for the turns of their own.
-      if (this.dead.length && this.dead[0] <= time) { this.dead.shift(); return; }
-      const user = { turnId, time, ended: false, claimed: false, failure: null };
-      this.users.push(user);
+      // The turn before this one can no longer be any answer's (take reads the last turn only): what it used is let go.
+      this.spent.delete(this.user?.turnId);
+      this.user = { turnId, time, ended: false, claimed: false, failure: null };
       const held = this.held.find(h => h.turnId === undefined && h.sentAt <= time);
-      if (held) { held.turnId = turnId; user.claimed = true; this.telling.add(turnId); }
+      if (held) { held.turnId = turnId; this.user.claimed = true; this.telling.add(turnId); }
     }
   }
-  end({ turnId, reason, error, time }, told) {
-    const began = this.began.get(turnId);
-    if (began !== undefined) { this.began.delete(turnId); this.span(began, time); }
-    if (this.stale.delete(turnId)) return;
+  end({ turnId, reason, error }, told) {
     if (!this.going.delete(turnId)) return;
     this.telling.delete(turnId);
     const failure = turnFailure(reason, error);
-    const user = this.users.find(u => u.turnId === turnId);
-    if (user) { user.ended = true; user.failure = failure; }
+    if (this.user?.turnId === turnId) { this.user.ended = true; this.user.failure = failure; }
     if (open(this.goal)) this.goal.failure = failure;
     if (this.goal?.turn === turnId) this.settle(told);
     const i = this.held.findIndex(h => h.turnId === turnId);
     if (i >= 0) {
       const { answer } = this.held.splice(i, 1)[0];
-      // The held answer is told once the turn that ran it ended, with what that turn's steps used.
-      const usage = this.spent.get(turnId) ?? null;
-      this.spent.delete(turnId);
-      told.push(failure ? failedAnswer(answer, failure) : withUsage(answered(answer, STOPPED[reason] ?? 'end_turn'), usage));
-    } else if (failure) this.spent.delete(turnId);
+      told.push(failure ? failedAnswer(answer, failure) : answered(answer, STOPPED[reason] ?? 'end_turn'));
+    }
   }
   // How the turn of the prompt sent at `sentAt` failed, once it ended so; null otherwise. For an answer not held.
   failure(sentAt) {
-    const user = this.users.find(u => !u.claimed && u.ended && u.time >= sentAt);
-    return user ? user.failure : null;
+    const user = this.user;
+    return user && !user.claimed && user.ended && user.time >= sentAt ? user.failure : null;
   }
-  // What the turn of the prompt sent at `sentAt` used, once that turn ended; null otherwise. For an answer not held, and
-  // taken once, with the answer that follows the turn it ran. A turn from before the prompt was sent is not its own.
+  // What the turn of the prompt sent at `sentAt` used, once that turn ended so; null otherwise. For an answer not held —
+  // a held one is told by the files, not by the ACP that answers, and says none. Taken once: the usage itself is
+  // consumed, the turn's own state (hold's and failure's `claimed`) left exactly as it was. A turn the answer cannot
+  // pair with its own says none.
   take(sentAt) {
-    this.drop(sentAt);
-    const user = this.users.find(u => !u.claimed && u.ended && u.time >= sentAt);
-    if (!user) return null;
-    user.claimed = true;
+    const user = this.user;
+    if (!user || user.claimed || !user.ended || user.time < sentAt) return null;
     const usage = this.spent.get(user.turnId) ?? null;
     this.spent.delete(user.turnId);
     return usage;
-  }
-  // The turns of prompts answered already are let go: no answer asks after a turn that began before it was sent.
-  drop(sentAt) {
-    if (this.users.every(user => user.time >= sentAt || !user.ended)) return;
-    this.users = this.users.filter(user => user.time >= sentAt || !user.ended);
-  }
-  // A main turn's span of occupancy, begin to end: a prompt Kimi answered at once was queued behind it, and one sent
-  // inside it is held until the turn of its own begins. Turns back to back are one span.
-  span(begin, end) {
-    const last = this.spans.at(-1);
-    if (last && begin <= last.end) last.end = Math.max(last.end, end);
-    else this.spans.push({ begin, end });
   }
   // The goal's turn is over: it waits for the next, or ends, and the goal that replaced it is told.
   settle(told) {
@@ -185,24 +141,10 @@ export class KimiTurns {
     this.goal.state = state;
     told.push(wait({ sessionId: this.sessionId, waitId: this.goal.id, state, ...more }));
   }
-  // The prompt sent at `sentAt`, still queued, is answered as stopped (relay.mjs): the turn that runs it is nobody's.
-  // The one already begun is claimed on the spot — what it says, fails on and uses is told to no one — and only a
-  // prompt whose turn has not begun leaves the marker its turn consumes when it does (begin).
-  stopped(sentAt) {
-    const { user } = this.ask(sentAt);
-    if (user) { user.claimed = true; this.spent.delete(user.turnId); }
-    else this.dead.push(sentAt);
-  }
   // Coda stopped: Kimi's ACP cannot stop a turn it does not drive, so a held prompt is answered as stopped now, and what its
-  // turn says if it still runs is not told — a prompt whose turn has not begun leaves it to nobody (stopped). What a
-  // still-running turn used is never any answer's — except the turn of a prompt still waiting for its own answer, whose
-  // usage is kept for that answer to say.
+  // turn says if it still runs is not told.
   cancel() {
-    for (const held of this.held) {
-      this.telling.delete(held.turnId);
-      if (held.turnId === undefined) this.dead.push(held.sentAt);
-    }
-    for (const turnId of this.spent.keys()) if (!this.users.some(u => !u.claimed && u.turnId === turnId)) this.spent.delete(turnId);
+    for (const held of this.held) this.telling.delete(held.turnId);
     return this.held.splice(0).map(held => answered(held.answer, 'cancelled'));
   }
   // The files no longer read as understood: the goal ends, and held answers are passed on as Kimi gave them.
@@ -210,7 +152,7 @@ export class KimiTurns {
     const told = [];
     if (this.compaction) this.compact({ phase: 'cancel' }, told);
     if (open(this.goal)) { this.goal.turn = undefined; this.say(told, 'failed'); }
-    this.going.clear(); this.stale.clear(); this.telling.clear(); this.users = []; this.began.clear(); this.spans = []; this.dead = []; this.spent.clear();
+    this.going.clear(); this.telling.clear(); this.user = null; this.spent.clear();
     return [...told, ...this.held.splice(0).map(held => held.answer)];
   }
 }
