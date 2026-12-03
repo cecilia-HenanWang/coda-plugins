@@ -368,6 +368,30 @@ export async function logAppend(store, lock, date, text) {
 }
 
 /**
+ * 项目级 LOG.txt 是否已存在（空文件也算）。只读。共享仓靠它表示「持有端已检查过旧仓内记忆」。
+ * @param {Store} store
+ * @returns {Promise<boolean>}
+ * @throws store_corrupt  LOG.txt 不是普通文件
+ */
+export async function logExists(store) {
+  return !!(await logFile(store)).info;
+}
+
+/**
+ * 在项目级 LOG.txt 还不存在时独占建出一个空文件，表示这个项目已在持有端检查过旧仓内记忆（无旧记忆，或已导入）；
+ * 已存在什么都不改。调用方须已确认没有待导入的旧记忆（legacyPending 为 false）。第一行 assert(lock?.held)（I7）。
+ * @param {Store} store
+ * @param {ProjectLock} lock  锁凭证
+ * @returns {Promise<void>}
+ * @throws store_corrupt  LOG.txt 不是普通文件
+ */
+export async function logPrepare(store, lock) {
+  assert(lock?.held);
+  const file = await logFile(store);
+  if (!file.info) await appendRecord(file, null, 0, 0, Buffer.alloc(0), { prepared: true });
+}
+
+/**
  * 写下块 [lo, hi) 的摘要（I9）；第一行 assert(lock?.held)（I7）。
  * 只在这一层的条数恰为 lo / size 时追加一条（先截掉残尾，必要时建 TREE 目录）并 fsync，返回 true；
  * 条数不是 lo / size 时什么都不改，返回 false：这一块已被别人建了，或它前面的块被忘掉了。

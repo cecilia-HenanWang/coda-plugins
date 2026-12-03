@@ -16,6 +16,9 @@
 //   memory_dir_invalid  记忆目录设置不是仓内相对目录
 //   memory_dir_outside  记忆目录经符号链接指到了仓库之外
 //   memory_dir_not_empty  导入旧仓内记忆时，项目级记忆目录里已有文件（但没有 LOG.txt），需要手工处理
+//   not_ready           远程第一次写一份还没有 LOG.txt、持有机又没打开过的共享仓：旧仓内记忆可能还没导入，先在持有机的会话里 wake 一次
+//   recall_too_costly   共享调用的 recall 正则在预算内没匹配完，已中止
+//   recall_cancelled    共享调用的 recall 被取消
 //   lock_timeout        等项目锁超时
 //   not_implemented     骨架阶段的占位，实现合齐后不得再出现
 

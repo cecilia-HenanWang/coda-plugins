@@ -9,7 +9,7 @@ description: 研究仓的零依赖 OptMem 研究记忆用法：会话开场先 w
 
 记忆**只在本机的插件状态目录里**，按项目存放：同一台机器上该项目的所有会话（各自的 worktree 和分支）共用一份，一个会话写完，别的会话立刻读得到。它**不随仓库提交，没有备份**；删除或重新注册项目会换项目 ID，看不到旧记忆。
 
-六个工具都**省略 `target`**，自动作用于本机当前项目：`memory_engine_wake`、`memory_engine_note`、`memory_engine_nap`、`memory_engine_recall`、`memory_engine_zoom`、`memory_engine_forget`。
+六个工具都**省略 `target`**，自动作用于本机当前项目：`memory_engine_wake`、`memory_engine_note`、`memory_engine_nap`、`memory_engine_recall`、`memory_engine_zoom`、`memory_engine_forget`。只有用户明确要你用空间里**别的机器**共享出来的研究仓时，才用下面「共享的研究仓」一节的 `target` 加 `project`。
 
 ## 红线
 
@@ -60,8 +60,21 @@ description: 研究仓的零依赖 OptMem 研究记忆用法：会话开场先 w
 
 摘要压坏了（写偏了、丢了关键结论），用 `memory_engine_forget` 丢掉那一块的摘要；由它建出来的所有上层摘要也会一并丢掉。**原始记忆一条不少**。丢完按返回的 `nap` 提示，用 `memory_engine_nap` 重新压缩、重建。
 
+## 共享的研究仓（别的机器上的记忆）
+
+用户让你接着查、接着记另一台机器（持有机）上的某份研究记忆时：
+
+1. **发现**：工具说明里列出的「研究记忆引擎」记录（每台机器一条，第一列 `name` 是机器名）和 `coda resources list` 都有一列 `repos`，值是 JSON 数组字符串 `[{"name":"仓名","project":"项目 ID"}]`：用 JSON 解析后取 `project`，名称可含任何字符，别按分隔符切字符串。两台机器上同名的仓靠「机器 + 项目 ID」区分，同一台上重名的也只认项目 ID。`repos` 为空或没有要的那份，说明持有方没开放，**不要猜项目 ID**，请用户在持有机的设置 `memory.shared` 里开放。
+2. **调用**：`memory_engine_wake`、`memory_engine_recall`、`memory_engine_zoom`、`memory_engine_note`、`memory_engine_nap` 都带上 `target`（持有机那条记录，机器名或记录地址）和 `project`（那份的项目 ID）。读到哪份由 `wake` 结果顶层的 `project` 核对。
+3. **wake 续页**：结果里的 `next` 已含 `project`，**整个原样**传回下一次 `memory_engine_wake`，`target` 照旧，直到 `awake` 为 `true`。
+4. **nap 压缩**：`nap` 提示是写摘要的材料，不是参数。写好摘要后只传四项：同一个 `target`、同一个 `project`、提示里的 `block`、你写的 `summary`；不要把整个提示传回。
+5. **被拒或失败**：`forbidden` 说明没开放或已撤销，不要换别的 `project` 试；`not_ready` 说明持有机还没准备好这份仓（可能有待导入的旧仓内记忆，读写都会拒绝），请用户在持有机该仓的会话里调一次 `memory_engine_wake`，再重试；`recall_too_costly` 说明正则在预算内没匹配完，收窄或简化它。`memory_engine_forget` 不能用于共享的仓。
+6. 红线照旧：子 Agent 不写；只记已在默认分支或确定会合入的结论，写的是持有机正在用的同一份日志，不能改、不能删。
+
+持有方（在持有机上）开放一份仓：先在那里的会话里 `memory_engine_wake`，把结果里的 `project` 填进插件设置 `memory.shared`（再写一个仓名），保存即生效，持有机随即按刚保存的设置（同一次改了 `memory.memoryDir` 就用新目录）用那个会话检查旧记忆并准备好（那个会话已不在就再 `memory_engine_wake` 一次；持有机插件日志有「保存机器层设置失败」且这次改了 `memory.memoryDir` 时，准备会推迟，原样再保存一次设置即补上，开放与撤销本身照宿主设置即时生效）；准备好之后空仓也能直接从别的机器起笔，会话结束、工作树清理、插件重启都不受影响；删掉那一行即撤销。
+
 ## 不能手工编辑
 
 `LOG.txt` 与 `TREE/` 靠**行尾空格**把每条记录补到固定宽度，位置就是编号，所以**不能手工编辑**。编辑器保存时删去行尾空格后，读日志会报 `store_corrupt`，读摘要会报 `summary_corrupt`，原文件保留。要改摘要走 `forget` 加 `nap`，要补记走 `note`。
 
-记忆在本机的插件状态目录里，不在仓库里：不会因分支合并冲突，也不会被 `git` 看到，需要备份要用户自己拷贝状态目录里该项目的 `memory/`。
+记忆在持有机的插件状态目录里，不在仓库里：不会因分支合并冲突，也不会被 `git` 看到，需要备份要用户自己拷贝状态目录里该项目的 `memory/`。

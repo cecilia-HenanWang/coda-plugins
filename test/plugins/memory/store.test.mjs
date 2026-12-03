@@ -11,7 +11,7 @@ import { encodeLog, encodeTree } from '../../../plugins/memory/lib/optmem.mjs';
 import { withProjectLock } from '../../../plugins/memory/lib/queue.mjs';
 import { wake } from '../../../plugins/memory/lib/service.mjs';
 import {
-  importLegacy, logAppend, logCount, logScan, logSlice, openStore, treeCount, treeDrop, treeGet, treePut,
+  importLegacy, logAppend, logCount, logExists, logPrepare, logScan, logSlice, openStore, treeCount, treeDrop, treeGet, treePut,
 } from '../../../plugins/memory/lib/store.mjs';
 
 const date = '2026-11-29';
@@ -426,6 +426,21 @@ test('四个写入口首先断言锁凭证；未获锁、锁已释放或输入�
     await assert.rejects(treePut(store, lock, first, '\ud800'), invalid);
   });
   assert.deepEqual(snapshot(w.repo), before);
+});
+
+test('logPrepare 独占建出空 LOG.txt 作已准备标记：需要锁凭证，已存在不改，之后照常追加', async t => {
+  const w = workspace(t), store = await w.open();
+  assert.equal(await logExists(store), false);
+  await assert.rejects(logPrepare(store, null), { name: 'AssertionError' });
+  assert.equal(await logExists(store), false);
+  await w.locked(lock => logPrepare(store, lock));
+  assert.equal(await logExists(store), true);
+  assert.equal(readFileSync(w.log).length, 0);
+  assert.equal(await logCount(store), 0);
+  const before = snapshot(w.dir);
+  await w.locked(lock => logPrepare(store, lock));
+  assert.deepEqual(snapshot(w.dir), before);
+  assert.equal(await w.locked(lock => logAppend(store, lock, date, '准备后的第一条')), 0);
 });
 
 test('仓内 config 优先于 wakeLines 设置和默认值，尺寸冻结，配置文件只读', async t => {
