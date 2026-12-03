@@ -74,7 +74,7 @@ Coda 插件页的「商店」列出 Coda 自带的插件，以及 npm 上 `@coda
 
 模型与模式的 `_meta.coda.shortName` 供 Coda 的工具栏使用，完整名称仍供选择面板与辅助功能读取，执行始终使用原 ID。
 Claude 的短名取 SDK 的显示名（不再附上完整 ID），保留模型版本与上下文变体；Codex 的模型短名去掉重复的 GPT 前缀，审批模式提供中文短名（含新增的 `manual`「人工审批」，`read-only` 改称「按需审批」以免与它混淆）。
-Kimi 的模式提供中文短名（`yolo`「自动审批」、`auto`「全部放行」，与清单的 `auto: "yolo"`、`full: "auto"` 一致），高速模型缩短 Highspeed 文案但保留 2×用量；Grok 声明自己的审批模式名称。
+Kimi 的模式提供中文短名（`auto`「自动审批」、`yolo`「全部放行」，与 ACP 描述和清单的 `auto: "auto"`、`full: "yolo"` 一致），高速模型缩短 Highspeed 文案但保留 2×用量；Grok 声明自己的审批模式名称。
 OpenCode 的四档权限模式 `coda-safe`、`coda-manual`、`coda-auto`、`coda-full` 提供中文短名（只读、人工审批、自动、完全放开），原生 `build`、`plan` 与用户自己的 Agent 不改。
 OpenCode 已按来源分组去掉模型的 provider 前缀，沿用现有名称；build／plan 是它的 Agent 模式，不改称审批。
 
