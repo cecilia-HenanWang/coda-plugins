@@ -3,7 +3,7 @@
   "id": "kimi",
   "displayName": "Kimi Code",
   "description": "用 Kimi Code 跑会话",
-  "version": "1.8.0",
+  "version": "1.8.1",
   "engines": {
     "coda": 38
   },
@@ -24,8 +24,8 @@
           "title": "审批模式",
           "unset": "人工审批",
           "manual": "default",
-          "auto": "yolo",
-          "full": "auto",
+          "auto": "auto",
+          "full": "yolo",
           "safe": ["plan"],
           "default": "manual"
         },
