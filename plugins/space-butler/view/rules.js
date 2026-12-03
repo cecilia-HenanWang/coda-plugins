@@ -177,12 +177,12 @@ export function boxOf({ x, y, a }) {
 
 /**
  * 角色的位置：`x` 是脚底中心，`foot` 是脚底的 y，`tucked` 是贴边探头的那一边（null 为站着）。iPhone 一开始探头在右边。
- * `near`（窗口此刻的锚点，见 anchorOf）有就站在 `visible` 里离它最近的地方，没有就站在右下。
+ * `near`（窗口此刻的锚点，见 standOf）有就站在 `visible` 里离它最近的地方（它带 `tucked` 就是那一侧的探头），没有就站在右下。
  */
 export function createButler(visible, { phone = false, near = null } = {}) {
   const at = bounds(visible);
   if (phone) return { x: at.right, foot: Math.round(visible.y + visible.height * 0.7), tucked: 'right' };
-  return near ? { x: clamp(near.x, at.left, at.right), foot: clamp(near.foot, at.top, at.bottom), tucked: null } : { x: at.right - 24, foot: at.bottom, tucked: null };
+  return near ? { x: clamp(near.x, at.left, at.right), foot: clamp(near.foot, at.top, at.bottom), tucked: near.tucked ?? null } : { x: at.right - 24, foot: at.bottom, tucked: null };
 }
 
 /** 可见区变了（横竖屏、换屏）：脚底的位置夹回新的范围，探头与否不变。 */
@@ -245,7 +245,7 @@ export function pickVisible(screens, butler) {
   return all.find(v => inside(v, cx, cy)) ?? (all.some(v => overlap(v, box) > 0) ? best(all, v => overlap(v, box)) : best(all, v => -distance(v, cx, cy)));
 }
 
-/** 宿主窗口的矩形对应的角色锚点：水平中心，脚底在窗底往上 PAD（窗底恒为脚底加 PAD）。 */
+/** 宿主窗口的矩形粗略对应的角色锚点：水平中心，脚底在窗底往上 PAD。只用来选屏（两种窗口的这一点都在同一块屏里）；还原站位用 standOf。 */
 export const anchorOf = rect => ({ x: rect.x + rect.width / 2, foot: rect.y + rect.height - PAD });
 
 /** 首次放置的屏：宿主窗口（`rect`）此刻在哪块屏就选哪块（同 pickVisible 的二维规矩）；读不到窗口（null）就是主屏。 */
@@ -275,6 +275,19 @@ export const dockWidth = visible => Math.min(visible.width, Math.max(PAD + SIZE 
 export function dockOf(x, visible) {
   const width = dockWidth(visible), right = x - SIZE / 2 - PAD >= visible.x + visible.width - width, left = x + SIZE / 2 + PAD <= visible.x + width;
   return right && left ? (x > visible.x + visible.width / 2 ? 'right' : 'left') : right ? 'right' : left ? 'left' : null;
+}
+
+/**
+ * 页面重载时由宿主窗口 `rect`（落在可见区 `visible` 里）还原角色锚点：windowFor 的逆，按窗口种类解码。
+ * 贴边窗口（顶边贴可见区顶边、宽 dockWidth、一边贴屏边）还原成贴在那一侧的探头（`tucked`），脚底是窗底减 DOCK_BELOW；贴边窗口里站着的角色看窗口分不出来，也按探头还原。
+ * 其余窗口站着：水平取窗口中心，脚底是窗底减 PAD。
+ * 还原不了的：窗口被屏幕底边夹过、头顶那块翻到脚下撑高了窗口（矩形里没有脚底的信息），这两种脚底按窗底往上算。
+ */
+export function standOf(rect, visible) {
+  const docked = rect.y === visible.y && rect.width === dockWidth(visible) && (rect.x === visible.x || rect.x + rect.width === visible.x + visible.width);
+  if (!docked) return { x: rect.x + rect.width / 2, foot: rect.y + rect.height - PAD, tucked: null };
+  const tucked = rect.x === visible.x ? 'left' : 'right';
+  return { x: tucked === 'left' ? visible.x + SIZE / 2 : visible.x + visible.width - SIZE / 2, foot: rect.y + rect.height - DOCK_BELOW, tucked };
 }
 
 // 头顶那块（高 `panelHeight`）在屏幕上的排法：窗底为脚底加 PAD，往上长；靠近屏幕顶边就限高（limited），空间太小就翻到脚下（flipped）。
@@ -621,7 +634,8 @@ export function startup({ phone = false } = {}) {
       if (!list?.length) return 'keep';
       screens = list;
       if (butler) { fit(butler, pickVisible(screens, butler)); return 'fit'; }
-      butler = createButler(firstScreen(home, screens), { phone, near: home && anchorOf(home) });
+      const visible = firstScreen(home, screens);
+      butler = createButler(visible, { phone, near: home && standOf(home, visible) });
       return 'start';
     },
     gestures: gate,

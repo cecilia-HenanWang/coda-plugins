@@ -9,7 +9,7 @@ import { alphaOf, pixelsOf, placeholderAlpha } from '../../../scripts/space-butl
 import { SIZE, PAD, REVEAL, TUCK_AT, SAFE, BUBBLE_W, CARET, CHAR_H, DOCK_BELOW, MAX_SURFACES, SETTINGS_HINT, CHARACTERS, STATES, FRAMES, PERIOD, PLACEHOLDER, MIN_REVEAL_FILL, STRIPS,
   RETRY_FIRST, RETRY_MAX, paint, firstPaint, configArrived, spriteFrame, spriteState, spriteLoader, placeholder, isPlaceholder, retryAfter, stripOf, createButler, settle, fit, carry, tuck, untuck,
   windowFor, panelWidth, prepareFlow, surfaces, hitSurfaces, tapAction, inputFocus, draftTarget, isSubmit, canRestore, isRestore, preparedOutcome, badgeOf, menuModel, geometryQueue,
-  pickVisible, rereadsScreens, landing, hitOf, present, startup, FALLBACK_VISIBLE, dragTarget, firstScreen, anchorOf, pointerOf, isRect,
+  pickVisible, rereadsScreens, landing, hitOf, present, startup, FALLBACK_VISIBLE, dragTarget, firstScreen, anchorOf, standOf, pointerOf, isRect,
   dockWidth, dockOf, PEEKS, PLACEHOLDER_PEEK, peekOf, PEEK_ANGLE, DUCK_ANGLE, LEAN_ANGLE, LEAN_MS, DUCK_MS, MAX_PEEK_ANGLE, PEEK_SLACK, PEEK_NEAR, PEEK_HIT, MAX_DT,
   bump, fidgets, peekAngle, poseTarget, stepPose, rest, restOf, boxOf, peekHit, badgeAt } from '../../../plugins/space-butler/view/rules.js';
 
@@ -306,6 +306,41 @@ test('首次放置留在宿主窗口所在的屏：窗口在非主屏就站在�
   corner.read(structuredClone(lone), { x: lone[1].visible.x + lone[1].visible.width - 10, y: lone[1].visible.y, width: REVEAL, height: SIZE });
   assert.ok(corner.butler.x <= lone[1].visible.x + lone[1].visible.width - SIZE / 2 && corner.butler.foot >= lone[1].visible.y + SIZE, '窗口贴在屏边或屏顶：夹进可见区');
   assert.deepEqual(anchorOf({ x: 100, y: 200, width: 144, height: 136 }), { x: 172, foot: 328 });
+});
+
+// 重载：页面里的角色没了，只剩宿主窗口；由窗口还原出的角色再算窗口，脚底与所贴的边要和重载前一致，再重载一次也不动（windowFor 与 standOf 互为逆运算）。
+// 贴边窗口一律还原成那一侧的探头（窗口分不出站着还是探头）；其余窗口还原成站着。
+const reloaded = (rect, screens, phone) => { const boot = startup({ phone }); assert.equal(boot.read(structuredClone(screens), rect), 'start'); return boot.butler; };
+const sideOf = (butler, v) => butler.tucked ?? dockOf(butler.x, v);
+
+test('重载还原站位：Mac 的探头、站在贴边那一带、站在屏幕中间、开着气泡，左右两侧，连续重载两次脚底、所贴的边与是否探头都不变', () => {
+  const screens = [{ main: true, frame: { x: 0, y: 0, width: 1440, height: 900 }, visible }], w = dockWidth(visible), foot = 520;
+  const states = { 探头: [dock => at(dock === 'left' ? SIZE / 2 : 1440 - SIZE / 2, foot, dock), 0], 站在贴边那一带: [dock => at(dock === 'left' ? visible.x + SAFE + SIZE / 2 : 1440 - SAFE - SIZE / 2, foot), 0],
+    站在贴边那一带开着气泡: [dock => at(dock === 'left' ? visible.x + SAFE + SIZE / 2 : 1440 - SAFE - SIZE / 2, foot), 90], 站在屏幕中间: [dock => at(dock === 'left' ? 500 : 940, foot), 0], 站在屏幕中间开着气泡: [dock => at(dock === 'left' ? 500 : 940, foot), 90] };
+  for (const [name, [make, panel]] of Object.entries(states)) {
+    for (const dock of ['left', 'right']) {
+      const before = make(dock), side = sideOf(before, visible), rect = windowFor(before, visible, panel).rect;
+      const first = reloaded(rect, screens, false), second = reloaded(windowFor(first, visible).rect, screens, false);
+      assert.equal(first.foot, foot, `${name}（${dock}）：脚底`);
+      assert.equal(sideOf(first, visible), side, `${name}（${dock}）：所贴的边`);
+      assert.equal(first.tucked, side, `${name}（${dock}）：贴边窗口还原成那一侧的探头，其余站着`);
+      if (side) assert.deepEqual(windowFor(first, visible).rect, { x: dock === 'left' ? 0 : 1440 - w, y: visible.y, width: w, height: foot + DOCK_BELOW - visible.y }, `${name}（${dock}）：还是那个贴边窗口`);
+      else assert.equal(first.x, before.x, `${name}（${dock}）：水平位置`);
+      assert.deepEqual(second, first, `${name}（${dock}）：第二次重载不再变`);
+    }
+  }
+});
+
+test('重载还原站位：iPhone 重载总是回到右侧探头，贴边、站立、开着气泡的窗口连续重载两次都不变', () => {
+  const v = { x: 0, y: 47, width: 390, height: 763 }, screens = [{ main: true, frame: { x: 0, y: 0, width: 390, height: 844 }, visible: v }];
+  const start = reloaded(null, screens, true);
+  assert.equal(start.tucked, 'right');
+  for (const [name, butler, panel] of [['右侧探头', start, 0], ['左侧探头', at(SIZE / 2, 400, 'left'), 0], ['站立', at(195, 400), 0], ['开着气泡', at(195, 400), 90]]) {
+    const first = reloaded(windowFor(butler, v, panel).rect, screens, true), second = reloaded(windowFor(first, v).rect, screens, true);
+    assert.deepEqual(first, start, `${name}：重载回到默认的右侧探头`);
+    assert.deepEqual(windowFor(second, v), windowFor(start, v), `${name}：第二次重载窗口不变`);
+  }
+  assert.deepEqual(standOf(windowFor(start, v).rect, v), { x: v.x + v.width - SIZE / 2, foot: start.foot, tucked: 'right' }, '右侧探头的窗口还原回右侧探头与脚底');
 });
 
 test('指针只用宿主坐标系：实际窗口原点加页面内坐标；窗口矩形要完整才可用', () => {
@@ -1169,6 +1204,11 @@ function createWorld(seed, host) {
     if (outcome === 'start') {
       page.started = true;                                                     // butler.js 在这时开帧循环
       const want = page.home ? expectedScreen({ x: page.home.x + page.home.width / 2, foot: page.home.y + page.home.height - PAD }, list) : list.find(s => s.main).visible, c = center(page.boot.butler);
+      const restore = page.home && page.restore;
+      if (restore && JSON.stringify(page.boot.desk) === JSON.stringify(restore.desk)) {
+        const b = page.boot.butler, desk = page.boot.desk;
+        assert.deepEqual([b.foot, b.tucked], [restore.foot, restore.side], `R13 重载还原站位：窗口 ${JSON.stringify(page.home)} 是重载前角色的窗口，还原出的角色 ${JSON.stringify(b)} 脚底或所贴的边与是否探头与重载前（脚底 ${restore.foot}、贴边探头在 ${restore.side}）不一致`);
+      }
       if (want) assert.ok(within(want, c.x, c.y), `R10 首次放置：窗口 ${JSON.stringify(page.home)} 在屏 ${JSON.stringify(want)} 上，角色却创建在 ${JSON.stringify(c)}（${page.home ? '没有留在窗口所在的屏' : '读不到窗口应是主屏'}）`);
     }
     if (outcome === 'keep') return;
@@ -1208,10 +1248,15 @@ function createWorld(seed, host) {
   // 重载：旧页面还没生效的 place 随页面作废、已生效的留下；旧页面的图片、屏幕与计时随页面消失；新页面一创建视口就等于窗口，只有首帧的静态图，等启动完成才有角色（待真机证实：宿主是否真会丢掉旧页面未生效的 place，若不丢，
   // 重载后第一帧之前窗口可能被旧请求改掉，那一小段错位属于下一块的首帧）。
   const reload = () => {
+    // R13：旧页面站定时（宿主窗口正是它按角色算出的那一个、头顶那块没有翻到脚下、窗口没被屏幕底边夹过）重载，新页面在同一块屏、同一个窗口里还原的角色：脚底、所贴的边与是否探头和重载前一致（贴边窗口里不管探头还是站着，都还原成那一侧的探头；其余站着）。
+    const old = world.page, was = old?.started && !old.holding && !host.phone ? old.boot.butler : null, wasDesk = was && old.boot.desk;
+    const g = was && windowFor(was, wasDesk, old.panel && !was.tucked ? old.panel : 0);
+    const keep = g && sameRect(world.host, g.rect) && !g.flipped && !((was.tucked || dockOf(was.x, wasDesk)) && g.edges.bottom);
     world.ops = world.ops.filter(op => op.kind === 'place' ? op.applied : false);
     world.images = []; world.reads = [];
     world.view = { width: world.host.width, height: world.host.height }; world.viewports = 0;
     bootPage();
+    if (keep) world.page.restore = { foot: was.foot, side: was.tucked ?? dockOf(was.x, wasDesk), desk: wasDesk };
   };
 
   // 宿主应用一次 place：可能不理（回传为空或失败）；夹回屏幕（clamp）或照单应用请求的坐标（iOS）。
