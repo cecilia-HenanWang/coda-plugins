@@ -60,6 +60,12 @@ test('the notice is told from an agent message that is exactly that one line, wi
   assert.equal(terminalErrorNotice({ method: 'session/update', params: { update: { ...thought, content: { type: 'text', text: `⚠ ${NOT_FOUND}` } } } }), null);
   assert.equal(terminalErrorNotice({ method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 7 } } } }), null);
   assert.equal(terminalErrorNotice({ id: 1, result: {} }), null);
+  const quota = 'Individual quota reached. Please upgrade your subscription to increase your limits.';
+  const timed = quota + ' Resets in 137h33m39s.';
+  assert.equal(terminalErrorNotice(message(`\n⚠ ${timed}\n`)), timed);
+  assert.deepEqual(failedError(timed, { now: 0 }).data._meta.coda.failure, { kind: 'quota_exhausted', resetAt: '1970-01-06T17:33:39.000Z' });
+  assert.deepEqual(failedError('RESOURCE_EXHAUSTED (code 429): ' + quota).data._meta.coda.failure, { kind: 'quota_exhausted' });
+  assert.equal(failedError('RESOURCE_EXHAUSTED (code 429): Too many requests').data, undefined);
   assert.equal(failedError(NOT_FOUND).data, undefined);
   assert.deepEqual(failedError(CAPACITY).data._meta.coda.failure, { kind: 'service_unavailable', input: 'accepted' });
   assert.deepEqual([serverNotice(CAPACITY), serverNotice(NOT_FOUND), serverNotice(QUOTING)], [true, false, false]);
