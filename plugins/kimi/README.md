@@ -8,6 +8,8 @@ Kimi Code Agent：Coda 的入口在运行机的 kimi acp 与 Coda 之间转发�
 
 压缩上下文（自动，或用户的 `/compact`）：Kimi 的 ACP 只用一段文字说，所以读主 Agent 的 wire（`agents/main/wire.jsonl`）里的 `full_compaction.begin`、`full_compaction.complete`、`full_compaction.cancel`，按 ACP `compaction_update` 报给 Coda：开始 `in_progress`，完成 `completed`，取消 `failed`，同一次压缩用同一个 `compactionId`。和其余会话文件观察一样，只认核对过的 Kimi 版本；本进程启动前就开始的压缩只报结束。子 Agent 的压缩不报。
 
+每轮的 Token 用量（`agent/usage.mjs`）：Kimi 的 ACP 回执不带用量，所以在增量读到主 wire 的 `usage.record`（每步调一次模型记一条，`usageScope: "turn"`，不写轮次号，归它所在的轮）且明确落在当前用户轮时，把它按轮累加，随该 prompt 的成功回执 `result.usage` 报给 Coda：`inputOther`→`inputTokens`、`output`→`outputTokens`、`inputCacheRead`→`cachedReadTokens`、`inputCacheCreation`→`cachedWriteTokens`，`totalTokens` 为四项之和，各项与合计保持非负安全整数，超出或字段不可读则整笔不报；回执自带的 `result.usage` 原样保留，失败回执不带用量。相邻 `step.end` 里的相同用量不重复计；目标、定时与子 Agent 轮次的用量不属于任何 prompt，不报（子 Agent 的记在它自己的 wire 里）。这是普通路径的尽力统计：暂扣（排队在目标轮之后的 prompt）、延迟答复、取消、恢复会话、多个 prompt 同时在途时配对不清的回执、入口第一次读 wire 前已完成的轮次等配对不准的场景宁可少报或不报，不为它们改动排队、取消或回执本身。这里报的是 Token 用量，不是会员费用：五小时／七天额度与会员余额是资源页「Kimi」另问 CLI 的，两者口径无关。
+
 ## 资源页：账号与额度
 
 资源页的「Kimi」显示这台机器上 Kimi CLI 的登录与额度，可从 Coda 安装和登录。
