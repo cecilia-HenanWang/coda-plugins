@@ -24,8 +24,8 @@
           "title": "审批模式",
           "unset": "人工审批",
           "manual": "default",
-          "auto": "yolo",
-          "full": "auto",
+          "auto": "auto",
+          "full": "yolo",
           "safe": ["plan"],
           "default": "manual"
         },
