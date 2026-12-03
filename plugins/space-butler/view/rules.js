@@ -1,9 +1,10 @@
-// 空间管家浮窗的纯规则：脚底锚点的几何、选屏、拖到边缘的半藏、命中区域、轻点与草稿参数、待签数的显示、角色帧路径与帧图的加载、串行的几何提交与页面摆位、启动期间的屏幕列表与手势。
+// 空间管家浮窗的纯规则：脚底锚点的几何、选屏、拖到边缘的探头、姿态与弹簧、命中区域、轻点与草稿参数、待签数的显示、角色帧路径与帧图的加载、串行的几何提交与页面摆位、启动期间的屏幕列表与手势。
 // 零 DOM、零真实时钟：view/butler.js 画它、把用户的操作交给它。屏幕坐标 y 向下；`visible` 是当前屏幕的可见区 `{ x, y, width, height }`。
 
 export const SIZE = 128, PAD = 8, REVEAL = 32, TUCK_AT = 40, SAFE = 48;
 export const BUBBLE_W = 280, CARET = 8, MIN_BUBBLE = 72, MAX_SURFACES = 8;
 export const CHAR_H = SIZE + PAD;                   // 角色所占窗口高度：角色框加脚下的 PAD
+export const DOCK_BELOW = 64;                       // 贴边窗口在脚底以下留的高度：歪着的角色框下角也在窗口里（到屏幕底边为止）
 export const SETTINGS_HINT = '前往 Coda → 设置 → 插件 → 空间管家';
 
 const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
@@ -26,7 +27,7 @@ export const spriteState = ({ waving = false, waiting = false, working = false }
 
 // MARK: 帧图的加载
 
-/** 占位图形（128×128 的圆角身体）：帧图没加载好、加载失败或显示出错时顶上，它在 viewBox 里的位置也决定半藏露出哪一截。 */
+/** 占位图形（128×128 的圆角身体）：帧图没加载好、加载失败或显示出错时顶上，它在 viewBox 里的位置也决定首帧窄窗口露出哪一截。 */
 export const PLACEHOLDER = { x: 26, y: 30, width: 76, height: 86, radius: 34 };
 export const placeholder = character => {
   const { x, y, width, height, radius } = PLACEHOLDER, hue = 200 + CHARACTERS.indexOf(character) * 50;
@@ -72,13 +73,12 @@ export function spriteLoader({ load, show, now, settled = () => {} }) {
   };
 }
 
-// MARK: 位置与半藏
+// MARK: 位置与贴边
 
 const bounds = visible => ({ left: visible.x + SIZE / 2, right: visible.x + visible.width - SIZE / 2, top: visible.y + SIZE, bottom: visible.y + visible.height - PAD });
 
-export const MIN_REVEAL_FILL = 0.3;               // 半藏露出的那一条里，不透明像素（alpha ≥ 128）至少占这么多
-export const EDGE_STRIP = { left: SIZE - REVEAL, right: 0 };    // 不指定时：贴边的整块
-/** 半藏时露出素材（CSS 128×128）里的哪一截：从第 `left`（贴左边缘时）或 `right`（贴右边缘时）列起的 REVEAL 列。数据由 scripts/space-butler-strips.mjs 按素材算出，assets.test.mjs 校验。 */
+export const MIN_REVEAL_FILL = 0.3;               // 首帧窄窗口里露出的那一条，不透明像素（alpha ≥ 128）至少占这么多
+/** 宿主保留着旧版半藏的窄窗口（REVEAL 宽）时，首帧露出素材（CSS 128×128）里的哪一截：从第 `left`（贴左）或 `right`（贴右）列起的 REVEAL 列。数据由 scripts/space-butler-strips.mjs 按素材算出，assets.test.mjs 校验。 */
 export const STRIPS = {
   pina: { left: 71, right: 22 },
   miyu: { left: 77, right: 20 },
@@ -86,20 +86,106 @@ export const STRIPS = {
   lumi: { left: 76, right: 20 },
 };
 const PLACEHOLDER_STRIP = { left: PLACEHOLDER.x + PLACEHOLDER.width - REVEAL, right: PLACEHOLDER.x };
-/** 此刻显示的那张图（帧图路径或占位）对应的半藏露出位置：按图里的角色，不按想要的角色（新帧没就绪时显示的可能是上一个角色的帧）。 */
+/** 此刻显示的那张图（帧图路径或占位）对应的露出位置：按图里的角色，不按想要的角色（新帧没就绪时显示的可能是上一个角色的帧）。 */
 export const stripOf = src => STRIPS[/^sprites\/(\w+)\//.exec(src)?.[1]] ?? PLACEHOLDER_STRIP;
 
+// MARK: 探头与姿态
+
+// 贴边时身子在屏幕外，以脚底（角色框底边中点）为轴往屏幕里歪 PEEK_ANGLE 度，贴边窗口那条贴着屏幕边的边把身子挡住，只露出半个脑袋。
+// 平时两条很慢的正弦叠成轻微摆动；偶尔多歪 LEAN_ANGLE 再缩回；偶尔整个躲回 DUCK_ANGLE 再探出来，每个小动作都是缓入、停住、缓出的包络。
+export const PEEK_ANGLE = 60, DUCK_ANGLE = 36, LEAN_ANGLE = 5;
+export const SWAY = [{ amplitude: 1.6, period: 900, phase: 0 }, { amplitude: 0.8, period: 1700, phase: 1 }];
+export const LEAN_MS = 1400, DUCK_MS = 1800;                                     // 一次多歪、一次躲回的时长
+export const LEAN_GAP = 2500, LEAN_SPREAD = 5000, DUCK_GAP = 9000, DUCK_SPREAD = 12000;   // 上一次结束后隔多久再来：GAP 加 0…SPREAD 的随机
+export const MAX_PEEK_ANGLE = PEEK_ANGLE + SWAY.reduce((sum, s) => sum + s.amplitude, 0) + LEAN_ANGLE;
+export const PEEK_LIMIT = MAX_PEEK_ANGLE + 1;      // 探头深度按 0…这个角度算：盖住摆动、多歪与弹簧的一点过冲
+export const HEAD_SHARE = 0.45;                    // 头部区域：每帧不透明外框自上而下这么多的行
+export const PEEK_SLACK = 0.5;                     // 探头深度多留的点数：弹簧收尾时离目标差一点也只露出头部
+export const MIN_PEEK_PIXELS = 900;                // 探头（不躲回时）屏幕里至少露出这么多平方点的角色像素，认得出脑袋和眼睛
+export const PEEK_NEAR = 64;                       // 探头时屏幕里的角色像素离所贴的屏幕边不超过这么远
+export const PEEK_HIT = { width: 44, height: 56, up: 76 };   // 探头时能点的区域：贴着屏幕边，从脚底往上 up 点起、高 height
+/** 探头深度（CSS 点，角色框 SIZE）：脚底（旋转轴）在屏幕外多远才只露出头部。数据由 scripts/space-butler-strips.mjs 按素材算出，assets.test.mjs 校验。 */
+export const PEEKS = { pina: 82, miyu: 86, codi: 79, lumi: 79 };
+export const PLACEHOLDER_PEEK = 70;
+/** 此刻显示的那张图对应的探头深度（同 stripOf：按图里的角色）。 */
+export const peekOf = src => PEEKS[/^sprites\/(\w+)\//.exec(src)?.[1]] ?? PLACEHOLDER_PEEK;
+
+/** 0→1→0 的平滑包络：从 `start` 起的 `duration` 毫秒里先缓入（前 30%）、停住、再缓出（后 30%）。 */
+export function bump(now, start, duration) {
+  const t = (now - start) / duration;
+  if (!(t > 0 && t < 1)) return 0;
+  const k = t < 0.3 ? t / 0.3 : t > 0.7 ? (1 - t) / 0.3 : 1;
+  return k * k * (3 - 2 * k);
+}
+
 /**
- * 角色的位置：`x` 是脚底中心，`foot` 是脚底的 y，`tucked` 是半藏的那一边（null 为站着）。iPhone 一开始半藏在右边。
- * `near`（窗口此刻的锚点，见 anchorOf）有就站在 `visible` 里离它最近的地方，没有就站在右下。
+ * 小动作的时间表 `{ lean, duck }`（下一次多歪、躲回的开始时刻，毫秒）：没有就按 `now` 排第一次；某个小动作结束了就排下一次。
+ * `random()` 是调用方给的随机源（页面用 Math.random，测试可以固定）；没到要排的时候原样返回同一个对象。
+ */
+export function fidgets(schedule, now, random) {
+  if (!schedule) return { lean: now + LEAN_GAP + random() * LEAN_SPREAD, duck: now + DUCK_GAP + random() * DUCK_SPREAD };
+  let { lean, duck } = schedule;
+  if (now >= lean + LEAN_MS) lean = now + LEAN_GAP + random() * LEAN_SPREAD;
+  if (now >= duck + DUCK_MS) duck = now + DUCK_GAP + random() * DUCK_SPREAD;
+  return lean === schedule.lean && duck === schedule.duck ? schedule : { lean, duck };
+}
+
+/** 探头此刻往屏幕里歪多少度：摆动加多歪减躲回；减少动态效果时就是 PEEK_ANGLE，没有小动作。 */
+export function peekAngle(now, schedule, reduced = false) {
+  if (reduced) return PEEK_ANGLE;
+  const sway = SWAY.reduce((sum, { amplitude, period, phase }) => sum + amplitude * Math.sin(now / period + phase), 0);
+  return PEEK_ANGLE + sway + LEAN_ANGLE * bump(now, schedule.lean, LEAN_MS) - (PEEK_ANGLE - DUCK_ANGLE) * bump(now, schedule.duck, DUCK_MS);
+}
+
+/**
+ * 姿态（屏幕坐标）：`x`、`y` 是脚底中心，`a` 是 CSS rotate 的度数（绕脚底，顺时针为正），`m` 是水平镜像（1 原样，-1 镜像，先镜像再旋转），
+ * `vx`、`vy`、`va` 是弹簧的速度。目标姿态：站着就是角色的脚底、立直、朝向不变（`mirror`）；
+ * 贴右边是脚底在屏幕右边外 `depth`、往左歪；贴左边水平镜像、脚底在左边外 `depth`、往右歪。
+ */
+export function poseTarget(butler, visible, { now, depth, schedule, reduced = false, mirror = 1 }) {
+  if (!butler.tucked) return { x: butler.x, y: butler.foot, a: 0, m: mirror };
+  const right = butler.tucked === 'right', angle = peekAngle(now, schedule, reduced);
+  return { x: right ? visible.x + visible.width + depth : visible.x - depth, y: butler.foot, a: right ? -angle : angle, m: right ? 1 : -1 };
+}
+
+/** 停在某个姿态上（速度为零）。 */
+export const rest = pose => ({ x: pose.x, y: pose.y, a: pose.a, m: pose.m, vx: 0, vy: 0, va: 0 });
+
+export const SPRING = 170, DAMPING = 0.82, MAX_DT = 1 / 30, SETTLED = 0.01;
+/**
+ * 弹簧积分一步：当前姿态 `pose` 往 `target` 追 `dt` 秒（至多 MAX_DT，卡顿之后不会一步飞过去）。镜像直接取目标的。
+ * `holding`（正在拖）时位置跟手（直接取目标的位置），只有角度用弹簧扶正；`reduced`（减少动态效果）时直接到位、不弹；某一维离目标与静止都差不到 SETTLED 时那一维直接停在目标上。
+ */
+export function stepPose(pose, target, dt, { reduced = false, holding = false } = {}) {
+  if (reduced) return rest(target);
+  const t = Math.min(MAX_DT, Math.max(0, dt)), damping = 2 * Math.sqrt(SPRING) * DAMPING, next = { m: target.m };
+  for (const [p, v] of [['x', 'vx'], ['y', 'vy'], ['a', 'va']]) {
+    // 拖着时位置跟手；哪一维离目标与静止都差不到 SETTLED 就停在目标上（静止后摆位与命中区域不再变）
+    if ((holding && p !== 'a') || (Math.abs(target[p] - pose[p]) < SETTLED && Math.abs(pose[v]) < SETTLED)) { next[p] = target[p]; next[v] = 0; continue; }
+    next[v] = pose[v] + ((target[p] - pose[p]) * SPRING - pose[v] * damping) * t;
+    next[p] = pose[p] + next[v] * t;
+  }
+  return next;
+}
+
+/** 姿态下角色框（SIZE×SIZE、绕脚底转过 `a` 度）在同一坐标系里的外接矩形 `{ left, right, top, bottom }`；镜像不改变它。 */
+export function boxOf({ x, y, a }) {
+  const t = a * Math.PI / 180, c = Math.cos(t), s = Math.sin(t), xs = [], ys = [];
+  for (const u of [-SIZE / 2, SIZE / 2]) for (const h of [-SIZE, 0]) { xs.push(x + u * c - h * s); ys.push(y + u * s + h * c); }
+  return { left: Math.min(...xs), right: Math.max(...xs), top: Math.min(...ys), bottom: Math.max(...ys) };
+}
+
+/**
+ * 角色的位置：`x` 是脚底中心，`foot` 是脚底的 y，`tucked` 是贴边探头的那一边（null 为站着）。iPhone 一开始探头在右边。
+ * `near`（窗口此刻的锚点，见 standOf）有就站在 `visible` 里离它最近的地方（它带 `tucked` 就是那一侧的探头），没有就站在右下。
  */
 export function createButler(visible, { phone = false, near = null } = {}) {
   const at = bounds(visible);
   if (phone) return { x: at.right, foot: Math.round(visible.y + visible.height * 0.7), tucked: 'right' };
-  return near ? { x: clamp(near.x, at.left, at.right), foot: clamp(near.foot, at.top, at.bottom), tucked: null } : { x: at.right - 24, foot: at.bottom, tucked: null };
+  return near ? { x: clamp(near.x, at.left, at.right), foot: clamp(near.foot, at.top, at.bottom), tucked: near.tucked ?? null } : { x: at.right - 24, foot: at.bottom, tucked: null };
 }
 
-/** 可见区变了（横竖屏、换屏）：脚底的位置夹回新的范围，半藏与否不变。 */
+/** 可见区变了（横竖屏、换屏）：脚底的位置夹回新的范围，探头与否不变。 */
 export function fit(butler, visible) {
   const at = bounds(visible);
   butler.x = clamp(butler.x, at.left, at.right);
@@ -107,7 +193,7 @@ export function fit(butler, visible) {
   return butler;
 }
 
-/** 松手：夹进可见区；箱子离左右边不到 TUCK_AT 就半藏到那一边。 */
+/** 松手：夹进可见区；箱子离左右边不到 TUCK_AT 就贴到那一边探头。 */
 export function settle(butler, visible) {
   const at = bounds(visible);
   butler.x = clamp(butler.x, at.left, at.right);
@@ -159,7 +245,7 @@ export function pickVisible(screens, butler) {
   return all.find(v => inside(v, cx, cy)) ?? (all.some(v => overlap(v, box) > 0) ? best(all, v => overlap(v, box)) : best(all, v => -distance(v, cx, cy)));
 }
 
-/** 宿主窗口的矩形对应的角色锚点：水平中心，脚底在窗底往上 PAD（窗底恒为脚底加 PAD）。 */
+/** 宿主窗口的矩形粗略对应的角色锚点：水平中心，脚底在窗底往上 PAD。只用来选屏（两种窗口的这一点都在同一块屏里）；还原站位用 standOf。 */
 export const anchorOf = rect => ({ x: rect.x + rect.width / 2, foot: rect.y + rect.height - PAD });
 
 /** 首次放置的屏：宿主窗口（`rect`）此刻在哪块屏就选哪块（同 pickVisible 的二维规矩）；读不到窗口（null）就是主屏。 */
@@ -182,24 +268,31 @@ export const rereadsScreens = (event, visibilityState = 'visible') => event === 
 /** 头顶那块的宽度：不超过 BUBBLE_W，也不超过可见区（两边各留 PAD），窗口、排版与命中区域都用它。 */
 export const panelWidth = visible => Math.max(SIZE, Math.min(BUBBLE_W, visible.width - 2 * PAD));
 
+/** 贴边窗口的宽度：放得下头顶那块，也放得下离边 SAFE 站着的整只角色。 */
+export const dockWidth = visible => Math.min(visible.width, Math.max(PAD + SIZE + SAFE, panelWidth(visible)));
+
+/** 站在 `x`（脚底中心）的角色框（内侧留 PAD）整个落在哪一边的贴边窗口里：两边都行就按所在半区，都不行为 null。 */
+export function dockOf(x, visible) {
+  const width = dockWidth(visible), right = x - SIZE / 2 - PAD >= visible.x + visible.width - width, left = x + SIZE / 2 + PAD <= visible.x + width;
+  return right && left ? (x > visible.x + visible.width / 2 ? 'right' : 'left') : right ? 'right' : left ? 'left' : null;
+}
+
 /**
- * 窗口与里面各物的位置。窗底恒为 `foot + PAD`（脚底在屏幕上不动）；`panelHeight` 是头顶那块（输入框、菜单……）想要的高度，
- * 不要时为 0。返回 `rect`（屏幕上的窗口）、`foot`（脚底在窗口里的位置）、`sprite`（角色框在窗口里的左边）、
- * `bubble`（头顶那块在窗口里的位置，没有则 null）、`caret`（尖角在窗口里的 x）、`flipped`（空间太小翻到了脚下）、
- * `limited`（高度被屏幕顶边限住，里面该自己滚动）。半藏时 `sprite` 按 `strip`（露出素材的哪一截，见 STRIPS）偏移。
+ * 页面重载时由宿主窗口 `rect`（落在可见区 `visible` 里）还原角色锚点：windowFor 的逆，按窗口种类解码。
+ * 贴边窗口（顶边贴可见区顶边、宽 dockWidth、一边贴屏边）还原成贴在那一侧的探头（`tucked`），脚底是窗底减 DOCK_BELOW；贴边窗口里站着的角色看窗口分不出来，也按探头还原。
+ * 其余窗口站着：水平取窗口中心，脚底是窗底减 PAD。
+ * 还原不了的：窗口被屏幕底边夹过、头顶那块翻到脚下撑高了窗口（矩形里没有脚底的信息），这两种脚底按窗底往上算。
  */
-export function windowFor(butler, visible, panelHeight = 0, strip = EDGE_STRIP) {
-  const { x, foot } = butler;
-  if (butler.tucked) {
-    const left = butler.tucked === 'left', spriteX = 0 - strip[butler.tucked];
-    return { rect: { x: left ? visible.x : visible.x + visible.width - REVEAL, y: foot - SIZE, width: REVEAL, height: SIZE },
-      foot: { x: spriteX + SIZE / 2, y: SIZE }, sprite: spriteX, bubble: null, caret: null, flipped: false, limited: false };
-  }
-  const width = panelHeight > 0 ? panelWidth(visible) : SIZE + 2 * PAD, left = clamp(x - width / 2, visible.x, Math.max(visible.x, visible.x + visible.width - width));
-  const base = { sprite: x - left - SIZE / 2, bubble: null, caret: null, flipped: false, limited: false };
+export function standOf(rect, visible) {
+  const docked = rect.y === visible.y && rect.width === dockWidth(visible) && (rect.x === visible.x || rect.x + rect.width === visible.x + visible.width);
+  if (!docked) return { x: rect.x + rect.width / 2, foot: rect.y + rect.height - PAD, tucked: null };
+  const tucked = rect.x === visible.x ? 'left' : 'right';
+  return { x: tucked === 'left' ? visible.x + SIZE / 2 : visible.x + visible.width - SIZE / 2, foot: rect.y + rect.height - DOCK_BELOW, tucked };
+}
+
+// 头顶那块（高 `panelHeight`）在屏幕上的排法：窗底为脚底加 PAD，往上长；靠近屏幕顶边就限高（limited），空间太小就翻到脚下（flipped）。
+function stack(foot, visible, panelHeight) {
   const bottom = foot + PAD;
-  if (panelHeight <= 0) return { ...base, rect: { x: left, y: bottom - CHAR_H, width, height: CHAR_H }, foot: { x: x - left, y: foot - (bottom - CHAR_H) } };
-  const caret = clamp(x - left, 16, width - 16);
   let height = CHAR_H + CARET + panelHeight, top = bottom - height, flipped = false, limited = false;
   if (top < visible.y) {
     const room = bottom - visible.y - CHAR_H - CARET;
@@ -211,9 +304,36 @@ export function windowFor(butler, visible, panelHeight = 0, strip = EDGE_STRIP) 
     limited = panelHeight > room;
     height = CHAR_H + CARET + Math.min(panelHeight, room);
   }
-  const bubbleHeight = height - CHAR_H - CARET;
-  return { ...base, rect: { x: left, y: top, width, height }, foot: { x: x - left, y: foot - top }, caret, flipped, limited,
-    bubble: { x: 0, y: flipped ? CHAR_H + CARET : 0, width, height: bubbleHeight } };
+  return { top, height, flipped, limited, bubbleTop: flipped ? top + CHAR_H + CARET : top, bubbleHeight: height - CHAR_H - CARET };
+}
+
+/**
+ * 窗口与里面各物的位置。`panelHeight` 是头顶那块（输入框、菜单……）想要的高度，不要时为 0。返回 `rect`（屏幕上的窗口）、`foot`（站着时脚底在窗口里的位置）、
+ * `sprite`（站着时角色框在窗口里的左边）、`bubble`（头顶那块在窗口里的位置，没有则 null）、`caret`（尖角在窗口里的 x）、`flipped`（空间太小翻到了脚下）、
+ * `limited`（高度被屏幕顶边限住，里面该自己滚动）、`edges`（窗口的哪几条边就是屏幕可见区的边：页面可以靠它们挡住屏幕外的部分）。
+ * 贴边窗口：探头、角色框整个在贴边那一带里站着（含 untuck 的位置、拖到边上）、以及这时打开的头顶那块，共用同一个窗口：一边贴住屏幕边、宽 dockWidth，
+ * 从可见区顶边一直到脚底下 DOCK_BELOW（到可见区底边为止；翻到脚下的头顶那块也包在里面），原点不随探头、展开、开关头顶那块而变，这些切换都在页面里接着姿态走、不发 place。
+ * 探头时 `foot`、`sprite` 是 untuck 后的站位。其余地方站着：窗底恒为 `foot + PAD`（脚底在屏幕上不动），水平居中于脚底并夹在可见区里。
+ */
+export function windowFor(butler, visible, panelHeight = 0) {
+  const { x, foot, tucked } = butler, right = visible.x + visible.width, low = visible.y + visible.height;
+  const dock = tucked ?? dockOf(x, visible), layout = panelHeight > 0 && !tucked ? stack(foot, visible, panelHeight) : null;
+  const pw = panelWidth(visible);
+  if (dock) {
+    const left = dock === 'left', width = dockWidth(visible), rx = left ? visible.x : right - width;
+    const stand = tucked ? (left ? visible.x + SAFE + SIZE / 2 : right - SAFE - SIZE / 2) : x;
+    const bottom = Math.min(low, Math.max(foot + DOCK_BELOW, layout ? layout.top + layout.height : -Infinity));
+    const feet = { x: stand - rx, y: foot - visible.y }, bubble = layout && { x: clamp(feet.x - pw / 2, 0, width - pw), y: layout.bubbleTop - visible.y, width: pw, height: layout.bubbleHeight };
+    return { rect: { x: rx, y: visible.y, width, height: bottom - visible.y }, foot: feet, sprite: feet.x - SIZE / 2, bubble,
+      caret: bubble && clamp(feet.x, bubble.x + 16, bubble.x + pw - 16), flipped: layout?.flipped ?? false, limited: layout?.limited ?? false,
+      edges: { left, right: !left, top: true, bottom: bottom === low } };
+  }
+  const width = layout ? pw : SIZE + 2 * PAD, left = clamp(x - width / 2, visible.x, Math.max(visible.x, right - width));
+  const top = layout ? layout.top : foot + PAD - CHAR_H, height = layout ? layout.height : CHAR_H;
+  return { rect: { x: left, y: top, width, height }, foot: { x: x - left, y: foot - top }, sprite: x - left - SIZE / 2,
+    bubble: layout && { x: 0, y: layout.bubbleTop - top, width, height: layout.bubbleHeight }, caret: layout && clamp(x - left, 16, width - 16),
+    flipped: layout?.flipped ?? false, limited: layout?.limited ?? false,
+    edges: { left: left === visible.x, right: left + width === right, top: top === visible.y, bottom: top + height === low } };
 }
 
 // MARK: 命中区域
@@ -228,10 +348,13 @@ export function surfaces(size, rects) {
   return out.slice(0, MAX_SURFACES);
 }
 
-/** 此刻可点的地方：半藏时是露出的那一条，站着时是角色的轮廓，加上头顶那块（有的话）。 */
+/** 探头时能点的那一块（窗口坐标）：贴着 `tucked` 那一侧的窗口边（即屏幕边），从脚底往上 PEEK_HIT.up 点起，盖住露出的头。 */
+export const peekHit = (size, foot, tucked) => ({ x: tucked === 'left' ? 0 : size.width - PEEK_HIT.width, y: foot.y - PEEK_HIT.up, width: PEEK_HIT.width, height: PEEK_HIT.height });
+
+/** 此刻可点的地方：探头时是贴边的 PEEK_HIT 那一块，站着时是角色的轮廓（按脚底），加上头顶那块（有的话）；窗口里其余透明的地方都穿过去。 */
 export function hitSurfaces(geometry) {
   const { rect, bubble, foot, tucked } = geometry, size = { width: rect.width, height: rect.height };
-  const body = tucked ? { id: 'butler', x: 0, y: 0, width: rect.width, height: rect.height }
+  const body = tucked ? { id: 'butler', ...peekHit(size, foot, tucked) }
     : { id: 'butler', x: foot.x - SIZE * 0.3, y: foot.y - SIZE * 0.92, width: SIZE * 0.6, height: SIZE * 0.87 };
   return surfaces(size, [body, ...(bubble ? [{ id: 'panel', ...bubble }] : [])]);
 }
@@ -239,7 +362,7 @@ export function hitSurfaces(geometry) {
 // MARK: 轻点、草稿与目录引导
 
 /**
- * 轻点角色该做什么：'untuck'（半藏的探出）、'close'（头顶的东西收起）、'input'（Mac 开输入框）、'draft'（iPhone 直达草稿页）、
+ * 轻点角色该做什么：'untuck'（探头的弹出来站好）、'close'（头顶的东西收起）、'input'（Mac 开输入框）、'draft'（iPhone 直达草稿页）、
  * 'prepare'（目录缺失，弹准备按钮）、'candidates'（多个候选，弹名称列表）、'none'（状态还没来）。
  */
 export function tapAction({ phone, tucked, panel, project }) {
@@ -341,25 +464,49 @@ export function menuModel(state) {
 // 框在 room 里的位置：放得下就整个落在里面，放不下就至少让框盖住整个视口。
 const lie = (at, length, room) => room >= length ? clamp(at, 0, room - length) : clamp(at, room - length, 0);
 
-/**
- * 几何 `g`（windowFor 的结果，带 `tucked`：目标是不是半藏）此刻在页面里（相对窗口左上角）该怎么呈现，必须在 `sizes` 里的每个视口尺寸里都不出界。
- * `sizes` 是窗口此刻可能有的尺寸：当前实际视口、可能已经生效的在飞提交、最终要的窗口。
- * 目标状态与呈现状态分开：目标要展开，但共同的视口还放不下整只小人时，仍按半藏呈现（`side` 是上一次半藏的那一边），视口放得下才切到展开。
- * 头顶那块（连尖角）放不下就先藏起来。返回 `{ sprite: {x, y}, bubble, caret, tucked, size }`：`bubble` 是 g.bubble 或 null（藏着），
- * `caret` 是尖角在页面里的位置（随头顶那块，已含翻转），`tucked` 是呈现的半藏边，`size` 是呈现所用的视口尺寸（命中区域也按它算）。
- * 页面画头顶那块和尖角只看这份，不看目标几何：恢复旧摆位时画出来的与命中区域是同一份。
- * 半藏呈现的位置按此刻的 `strip`（显示的那张图露出哪一截）算，不按提交时的：恢复旧摆位时图可能已经换了角色。
- */
-export function landing(g, sizes, side = 'right', strip = EDGE_STRIP) {
-  const width = Math.min(...sizes.map(s => s.width)), height = Math.min(...sizes.map(s => s.height));
-  const tucked = g.tucked || (width >= SIZE && height >= SIZE ? null : side), b = g.bubble, y = lie(g.foot.y - SIZE, SIZE, height);
-  const sprite = { x: tucked ? (tucked === 'left' ? width - strip.left - REVEAL : 0 - strip.right) : lie(g.sprite, SIZE, width), y };
-  const bubble = b && b.x >= 0 && b.y >= 0 && b.x + b.width <= width && b.y + b.height <= height ? b : null;
-  return { sprite, tucked, size: { width, height }, bubble, caret: bubble && { x: g.caret, y: g.flipped ? b.y : b.y + b.height } };
+const NO_EDGES = { left: false, right: false, top: false, bottom: false };
+
+/** 几何 `g` 的目标在静止时的姿态（屏幕坐标）：站着是 g 的脚底、立直；探头是贴边那一侧屏幕外 `depth`、歪 PEEK_ANGLE。 */
+export function restOf(g, depth = PLACEHOLDER_PEEK) {
+  const x = g.rect.x + g.foot.x, y = g.rect.y + g.foot.y;
+  if (!g.tucked) return rest({ x, y, a: 0, m: 1 });
+  const right = g.tucked === 'right';
+  return rest({ x: right ? g.rect.x + g.rect.width + depth : g.rect.x - depth, y, a: right ? -PEEK_ANGLE : PEEK_ANGLE, m: right ? 1 : -1 });
 }
 
-/** 呈现 `at`（landing 的结果）对应的命中区域：与页面里摆的小人和头顶那块同一份，且不出视口。 */
-export const hitOf = at => hitSurfaces({ rect: at.size, foot: { x: at.sprite.x + SIZE / 2, y: at.sprite.y + SIZE }, bubble: at.bubble, tucked: at.tucked });
+/**
+ * 几何 `g`（windowFor 的结果，带 `tucked`：目标是不是探头）与姿态 `pose`（屏幕坐标）此刻在页面里（相对窗口左上角）该怎么呈现，必须在 `windows` 里的每个窗口里都对。
+ * `windows` 是窗口此刻可能的样子 `{ x, y, width, height }`：当前实际的（`x`、`y` 是宿主确认过的原点，不知道就没有；尺寸取实际视口）、可能已经生效的在飞提交、最终要的窗口。
+ * 页面里的东西跟着窗口原点走，姿态按 g 的原点换成页面坐标：转过的角色框整个落在每个可能的视口里就照姿态画；
+ * 只有每个可能的窗口原点都与目标相同（窗口不会再挪）时，才允许角色框伸出 g.edges 里那几条边（就是屏幕边，伸出去的部分本来就在屏幕外）——
+ * 探头靠的就是这一条，所以窗口要挪、视口还没跟上时绝不把探头画到屏幕中部。照姿态画不了时：目标是探头、窗口还没定下来就先藏起来（`shown` 为 null，身子不进屏幕）；
+ * 其余（目标站着，或 `final`：窗口已经定下来——宿主回过包、视口也跟上了——却被宿主夹小、放不下探头）立直画在目标站位（放不进视口就夹进去），连整只都放不下才藏起来。调用方在画不了姿态时把姿态落到目标上（见 present）。
+ * 头顶那块（连尖角）放不下就先藏起来。返回 `{ pose, posed, origin, shown, tucked, size, bubble, caret }`：`pose` 是页面里画的姿态（脚底的页面坐标、角度、镜像），
+ * `posed` 是不是照着传入的姿态画的，`origin` 是换算所用的窗口原点，`shown` 是画出的角色框的外接矩形（藏着为 null），`tucked` 是呈现的探头边，
+ * `size` 是呈现所用的视口尺寸（命中区域也按它算），`bubble` 是 g.bubble 或 null（藏着），`caret` 是尖角在页面里的位置（随头顶那块，已含翻转）。
+ * 页面画角色的变换、头顶那块和尖角只看这份，不看目标几何：恢复旧摆位时画出来的与命中区域是同一份。
+ */
+export function landing(g, windows, pose = restOf(g), final = false) {
+  const width = Math.min(...windows.map(s => s.width)), height = Math.min(...windows.map(s => s.height)), b = g.bubble;
+  const size = { width, height }, origin = { x: g.rect.x, y: g.rect.y }, still = windows.every(w => w.x === origin.x && w.y === origin.y), edges = still ? g.edges : NO_EDGES;
+  const bubble = b && b.x >= 0 && b.y >= 0 && b.x + b.width <= width && b.y + b.height <= height ? b : null;
+  const caret = bubble && { x: g.caret, y: g.flipped ? b.y : b.y + b.height }, base = { origin, size, bubble, caret };
+  const drawn = (local, posed, tucked) => { const box = boxOf(local); return { ...base, pose: local, posed, tucked, shown: { x: box.left, y: box.top, width: box.right - box.left, height: box.bottom - box.top } }; };
+  const local = { x: pose.x - origin.x, y: pose.y - origin.y, a: pose.a, m: pose.m }, box = boxOf(local);
+  if ((edges.left || box.left >= 0) && (edges.top || box.top >= 0) && ((edges.right && width >= g.rect.width) || box.right <= width) && ((edges.bottom && height >= g.rect.height) || box.bottom <= height)) {
+    return drawn(local, true, g.tucked ?? null);
+  }
+  if ((g.tucked && !final) || width < SIZE || height < SIZE) return { ...base, pose: null, posed: false, tucked: null, shown: null };
+  return drawn({ x: lie(g.sprite, SIZE, width) + SIZE / 2, y: lie(g.foot.y - SIZE, SIZE, height) + SIZE, a: 0, m: pose.m }, false, null);
+}
+
+/** 呈现 `at`（landing 的结果）对应的命中区域：与页面里摆的小人（探头时是贴边露出的头）和头顶那块同一份，且不出视口；藏着时一处都不接。 */
+export const hitOf = at => at.shown ? hitSurfaces({ rect: at.size, foot: at.pose, bubble: at.bubble, tucked: at.tucked }) : [];
+
+/** 待签红点在页面里的位置：探头时在贴边那一块里靠上（`end` 为真表示 x 是红点的右边），站着时在角色框右上角（不随角度转）。 */
+export const badgeAt = at => at.tucked === 'left' ? { x: PEEK_HIT.width - 2, y: at.pose.y - PEEK_HIT.up + 2, end: true }
+  : at.tucked ? { x: at.size.width - PEEK_HIT.width + 2, y: at.pose.y - PEEK_HIT.up + 2, end: false }
+    : { x: at.pose.x + SIZE / 2 - 14, y: at.pose.y - SIZE + 10, end: true };
 
 /**
  * 几何提交：一次只有一个 place 在飞；在飞的期间来的新几何只留最新一个，旧的不会盖过新的。
@@ -369,18 +516,25 @@ export const hitOf = at => hitSurfaces({ rect: at.size, foot: { x: at.sprite.x +
  * 命中区域（`layout({ surfaces })`）只按页面已经应用（写进 DOM）的那份呈现提交（hitOf），在应用的当下就提交、不排在 place 后面，所以宿主手上的命中区域始终是画面那一份；
  * 那份呈现在新旧视口里都放得下，place 生效前后都对。place 回包后先沿用已画的那份，下一帧画了新的再提交；提交失败的下次应用时再试。
  * `view()` 是页面此刻的视口尺寸（innerWidth、innerHeight）。
- * 每帧两步：`show(g, strip)` 登记最新几何（与半藏露出哪一截，默认贴边的整块）并返回页面此刻该怎么摆（landing），不提交任何东西；
+ * 每帧两步：`show(g, pose)` 登记最新几何（与此刻的姿态，默认目标的静止姿态）并返回页面此刻该怎么摆（landing），不提交任何东西；
  * 页面把它写进 DOM 之后调 `applied(at)`，队列才按它提交：先命中区域，再 place。缩窗时安全摆位本来就在新旧视口里，先摆好、提交它的命中区域，最后才发 place；
  * 扩窗时页面里的东西留在当前实际视口内，同样先命中区域后 place，视口生效后（回传的矩形与视口尺寸都到位）才挪到最终位置。
  */
 export function geometryQueue({ place, layout, view }) {
-  let look = EDGE_STRIP, actual = null, maybe = null, latest = null, confirmed = null, placed = null, laid = null, side = 'right';
+  let look = null, actual = null, maybe = null, latest = null, confirmed = null, placed = null, laid = null;
   let wanted = false, busy = false, failed = false, restoring = false, idle = Promise.resolve();
-  const now = () => {
+  const now = () => {                                                         // 此刻的窗口：宿主确认过的原点（还没确认过就不知道）与实际视口
     const seen = view();
-    return actual ? { width: Math.min(actual.width, seen.width), height: Math.min(actual.height, seen.height) } : seen;
+    return actual ? { x: actual.x, y: actual.y, width: Math.min(actual.width, seen.width), height: Math.min(actual.height, seen.height) } : seen;
   };
-  const current = () => restoring ? landing(confirmed ?? { ...latest, tucked: null }, [now()], side, look) : landing(latest, [now(), ...(maybe ? [maybe] : []), latest.rect], side, look);
+  // 恢复旧摆位时，旧窗口的屏幕边只在旧窗口与最新目标同位（原点、宽度相同，贴着的还是那几条边）时才算数，这时照最新目标探不探头；换了屏、边挪走了就不探头、不靠边，按整只摆在旧窗口里。
+  const restore = () => {
+    const same = confirmed && confirmed.rect.x === latest.rect.x && confirmed.rect.y === latest.rect.y && confirmed.rect.width === latest.rect.width;
+    return same ? { ...confirmed, tucked: latest.tucked } : { ...(confirmed ?? latest), tucked: null, edges: NO_EDGES };
+  };
+  // 窗口定下来了：目标已经提交并回过包、没有在飞的、视口也跟上了宿主回传的尺寸（恢复旧摆位时旧窗口本来就是定下来的）。
+  const final = () => { const seen = view(); return restoring || (!maybe && actual && placed === JSON.stringify(latest.rect) && seen.width >= actual.width && seen.height >= actual.height); };
+  const current = () => restoring ? landing(restore(), [now()], look, true) : landing(latest, [now(), ...(maybe ? [maybe] : []), latest.rect], look, final());
   const drain = async () => {
     busy = true;
     while (wanted) {
@@ -400,10 +554,9 @@ export function geometryQueue({ place, layout, view }) {
   return {
     get actual() { return actual; },
     get idle() { return idle; },
-    show(g, strip = EDGE_STRIP) {
-      latest = g; look = strip;
+    show(g, pose = restOf(g)) {
+      latest = g; look = pose;
       restoring = failed; failed = false;
-      if (g.tucked) side = g.tucked;
       return current();
     },
     applied(at) {
@@ -415,16 +568,28 @@ export function geometryQueue({ place, layout, view }) {
   };
 }
 
-/** 一帧的摆位：角色与头顶那块的窗口几何 `g`，与页面里现在该摆的位置 `at`（几何登记给提交队列，页面写进 DOM 后再 `queue.applied(at)`）；半藏露出 `strip` 那一截。 */
-export function present(queue, butler, visible, panelHeight, strip) {
-  const g = windowFor(butler, visible, panelHeight, strip);
-  return { g, at: queue.show({ ...g, tucked: butler.tucked }, strip) };
+/**
+ * 一帧的摆位：角色与头顶那块的窗口几何 `g`，此刻的姿态，与页面里现在该摆的位置 `at`（几何登记给提交队列，页面写进 DOM 后再 `queue.applied(at)`）。
+ * `motion` 是姿态的输入：`pose`（上一帧的姿态，第一帧没有就直接站在目标上）、`schedule`（小动作的时间表）、`now`（毫秒）、`dt`（离上一帧的秒数）、
+ * `reduced`（减少动态效果）、`holding`（正在拖）、`random`（排小动作时用的随机源）；`src` 是此刻显示的那张图（探头深度按它）。
+ * `depth`、`origin` 是上一帧的探头深度与窗口原点。返回 `{ g, at, pose, schedule, depth, origin }`：后四者交给下一帧。
+ * 照姿态画不了（窗口还在挪、窗口里放不下）或窗口换了地方时，姿态直接落到目标上，窗口到位后从那里接着走。
+ */
+export function present(queue, butler, visible, panelHeight, src, motion) {
+  const g = { ...windowFor(butler, visible, panelHeight), tucked: butler.tucked }, schedule = fidgets(motion.schedule, motion.now, motion.random), depth = peekOf(src);
+  const target = poseTarget(butler, visible, { now: motion.now, depth, schedule, reduced: motion.reduced, mirror: motion.pose?.m ?? 1 });
+  // 探头时换了图、新图要探得更深：姿态先往外挪同样多（再接着弹），不让新图的身子露出来几帧；变浅的照常弹进来，露得只会更少。
+  // 窗口换了地方（换屏、换边）就不弹过去：姿态直接落到目标上。
+  const deeper = butler.tucked && motion.pose && motion.depth < depth ? (butler.tucked === 'right' ? 1 : -1) * (depth - motion.depth) : 0, origin = { x: g.rect.x, y: g.rect.y };
+  const moved = !motion.origin || motion.origin.x !== origin.x || motion.origin.y !== origin.y;
+  const pose = motion.pose && !moved ? stepPose({ ...motion.pose, x: motion.pose.x + deeper }, target, motion.dt, motion) : rest(target), at = queue.show(g, pose);
+  return { g, at, pose: at.posed ? pose : rest(target), schedule, depth, origin };
 }
 
-/** 一帧的绘制：先按想要的帧更新 `<img>`（加载、回退、重试都在 spriteLoader 里；角色还不知道就只有占位），再按此刻显示的那张图摆位。 */
-export function paint({ sprites, queue, butler, visible, panelHeight, character, state, tick }) {
+/** 一帧的绘制：先按想要的帧更新 `<img>`（加载、回退、重试都在 spriteLoader 里；角色还不知道就只有占位），再按此刻显示的那张图与姿态摆位（见 present）。 */
+export function paint({ sprites, queue, butler, visible, panelHeight, character, state, tick, motion }) {
   sprites.draw(character, character && spriteFrame(character, state, tick));
-  return present(queue, butler, visible, panelHeight, stripOf(sprites.src));
+  return present(queue, butler, visible, panelHeight, sprites.src, motion);
 }
 
 /**
@@ -452,7 +617,7 @@ export function firstPaint({ sprites, character, view }) {
 /**
  * 页面启动与屏幕列表：角色、帧循环（也就是几何提交）与手势都等第一次拿到非空屏幕列表才有；在那之前宿主的窗口原样不动，不按 FALLBACK_VISIBLE 提交任何几何，页面里只有首帧那一张。
  * `read(list, home)` 是一次 screens() 回包：`list` 为屏幕列表（可能为空），失败为 null；`home` 是宿主窗口此刻的矩形（读不到为 null）。空列表或失败沿用上一份有效的，返回 'keep'；
- * 第一次拿到非空列表就创建角色，返回 'start'（页面这时开帧循环）：Mac 上站在窗口所在的屏、靠近窗口的位置（没有 `home` 就是主屏右下），iPhone 一开始半藏在右边；之后的把角色夹回当前屏的可见区，返回 'fit'。
+ * 第一次拿到非空列表就创建角色，返回 'start'（页面这时开帧循环）：Mac 上站在窗口所在的屏、靠近窗口的位置（没有 `home` 就是主屏右下），iPhone 一开始探头在右边；之后的把角色夹回当前屏的可见区，返回 'fit'。
  * screens() 迟迟不回就一直停在启动期间，不设超时，等轮询或唤醒重读。
  * `booting` 为还在启动期间（首帧那一张随配置、预载重画）；`screens`、`butler`、`desk` 是此刻沿用的屏幕列表、角色（启动前为 null）与角色所在屏的可见区。
  * `gestures(handlers)` 包好交给 listenGestures 的手势处理（可嵌套，如 drag 的 start/move/end）：启动之前来的手势没有角色可动，一律忽略。
@@ -469,7 +634,8 @@ export function startup({ phone = false } = {}) {
       if (!list?.length) return 'keep';
       screens = list;
       if (butler) { fit(butler, pickVisible(screens, butler)); return 'fit'; }
-      butler = createButler(firstScreen(home, screens), { phone, near: home && anchorOf(home) });
+      const visible = firstScreen(home, screens);
+      butler = createButler(visible, { phone, near: home && standOf(home, visible) });
       return 'start';
     },
     gestures: gate,

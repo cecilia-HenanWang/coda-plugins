@@ -1,11 +1,11 @@
 // 空间管家的浮窗：平时只有角色与一个极小的待签红点。轻点在 Mac 上开头顶的输入框、在 iPhone 上直达原生草稿页；长按或右键是菜单；
-// 拖到左右边缘半藏。几何与规矩在 view/rules.js，这里只画、量与把用户的操作交给它，并与 main.mjs 说话（hello、state、prepareProject、prepared、selectProject）。
+// 拖到左右边缘就贴边探头。几何、姿态与规矩在 view/rules.js，这里只画、量与把用户的操作交给它，并与 main.mjs 说话（hello、state、prepareProject、prepared、selectProject）。
 // 点击只落在角色与头顶那块上（`layout({ surfaces })`），别处穿过去。
 import { frameLoop } from 'coda-view://lib/v1/loop.js';
 import { listenGestures } from 'coda-view://lib/v1/gestures.js';
 import { Bridge } from 'coda-view://lib/v1/bridge.js';
 import { listNodes } from './list.js';
-import { SIZE, spriteState, spriteLoader, firstPaint, configArrived, startup, settle, carry, tuck, untuck, panelWidth, prepareFlow, rereadsScreens,
+import { SIZE, badgeAt, spriteState, spriteLoader, firstPaint, configArrived, startup, settle, carry, tuck, untuck, panelWidth, prepareFlow, rereadsScreens,
   tapAction, draftTarget, isSubmit, canRestore, isRestore, inputFocus, badgeOf, geometryQueue, paint, dragTarget, pointerOf, isRect } from './rules.js';
 
 const coda = window.coda, phone = coda.platform === 'ios';
@@ -27,6 +27,8 @@ sprite.addEventListener('error', () => sprites.error(sprite.getAttribute('src'))
 
 let world = { agent: null, character: null, project: null, pendingCount: null, threads: [], working: false };
 let tick = 0, waveUntil = 0;
+let pose = null, schedule = null, depth, origin = null, lastFrame = null;  // 姿态、小动作的时间表、探头深度与窗口原点：每帧交给 rules.js 的 paint，再拿回下一帧的
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
 const ui = { panel: null, text: '', busy: false, error: null, force: false, reused: false, settingsOpen: false };
 let natural = 0, measure = true, listKey = '', lastSubmitted = '';
 
@@ -34,7 +36,7 @@ const desk = () => boot.desk;
 // 启动期间的那一张（配置到之前是占位）；按实际视口摆，宿主保留着半藏的窄窗口也露出角色的一截。
 function paintFirst() {
   const at = firstPaint({ sprites, character: world.character, view: { width: innerWidth, height: innerHeight } });
-  $('butler').style.left = `${at.x}px`; $('butler').style.top = `${at.y}px`;
+  $('butler').style.transform = `translate(${at.x}px, ${at.y}px)`;
 }
 // 宿主窗口此刻的矩形：`place({})` 不改任何字段，只回传现在的窗口。第一次放置的屏与拖动时的指针原点都靠它；读不到就是 null。
 const home = coda.place({}).then(rect => (isRect(rect) ? rect : null), () => null);
@@ -97,14 +99,20 @@ function draw() {
     natural = $('panel').offsetHeight; measure = false;
   }
   const character = world.character, state = spriteState({ waving: tick < waveUntil, waiting: world.threads.some(t => t.needsAction), working: world.working });
-  const { at } = paint({ sprites, queue, butler, visible: d, panelHeight: panel ? natural : 0, character, state, tick });
-  const me = $('butler');
-  me.style.left = `${at.sprite.x}px`; me.style.top = `${at.sprite.y}px`; me.dataset.tucked = at.tucked ?? '';
-  const badgeStyle = $('badge').style;                                                     // 红点贴在露出的那一条里
-  badgeStyle.left = at.tucked === 'right' ? `${2 - at.sprite.x}px` : at.tucked ? 'auto' : '';
-  badgeStyle.right = at.tucked === 'left' ? `${2 + at.sprite.x + SIZE - at.size.width}px` : at.tucked ? 'auto' : '';
-  const badge = badgeOf(world.pendingCount);
-  $('badge').hidden = !badge.show; $('badge').textContent = badge.text; $('badge').classList.toggle('unknown', badge.unknown);
+  const now = performance.now(), dt = lastFrame === null ? 0 : (now - lastFrame) / 1000;
+  lastFrame = now;
+  const drawn = paint({ sprites, queue, butler, visible: d, panelHeight: panel ? natural : 0, character, state, tick,
+    motion: { pose, schedule, depth, origin, now, dt, reduced: calm.matches, holding: Boolean(hold), random: Math.random } });
+  const { at } = drawn;
+  ({ pose, schedule, depth, origin } = drawn);
+  const me = $('butler'), badgeStyle = $('badge').style, badge = badgeOf(world.pendingCount);
+  me.style.visibility = at.shown ? '' : 'hidden';                                          // 窗口还在挪、画不了探头时先藏着
+  if (at.shown) {                                                                          // 只套用 transform：绕脚底转、先镜像
+    me.style.transform = `translate(${at.pose.x - SIZE / 2}px, ${at.pose.y - SIZE}px) rotate(${at.pose.a}deg) scaleX(${at.pose.m})`;
+    const spot = badgeAt(at);                                                              // 红点：探头时在露出的头旁，站着时在右上角
+    badgeStyle.left = `${spot.x}px`; badgeStyle.top = `${spot.y}px`; badgeStyle.transform = spot.end ? 'translateX(-100%)' : '';
+  }
+  $('badge').hidden = !badge.show || !at.shown; $('badge').textContent = badge.text; $('badge').classList.toggle('unknown', badge.unknown);
   const style = $('panel').style;                                          // 头顶那块与尖角只按呈现的那份画（at），与命中区域同源
   style.visibility = $('caret').style.visibility = at.bubble ? '' : 'hidden';     // 视口还放不下就先藏起来，生效后再出现
   if (at.bubble) {
