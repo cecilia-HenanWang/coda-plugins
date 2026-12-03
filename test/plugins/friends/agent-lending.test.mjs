@@ -1,6 +1,6 @@
 // 借给好友的 Agent 的出借端（lib/agent-lending.mjs）：授权、定向目录、好友桥、撤权。在测试宿主里整段跑：签名与撤回经真实的网关内部入口；
 // 本机 Accord 是替身（好友表里两台已互认的好友机器 F1M、F2M，一台没互认的 F3M）；本机 coda/agent@1 记录与它们的变化由测试摆放；
-// Coda 出借端那一半（lend 权限组下 coda.openStream 开的四条流与 forget）也是替身：记下收到的参数与请求体，响应体由测试推送。
+// Coda 出借端那一半（lend 权限组下 coda.openStream 开的六条流与 forget）也是替身：记下收到的参数与请求体，响应体由测试推送。
 // 后端怎么按 `lend` 判插件、全机唯一好友名额、forget 怎么清目录，只能在 Coda 主仓测（backend/test/agent-lending-grant.test.mjs）。
 import { TEST_OWNER, createMockCoda } from '../../helpers/mock-coda.mjs';
 import assert from 'node:assert/strict';
@@ -14,6 +14,7 @@ import { AGENT, BRIDGE, createLending } from '../../../plugins/friends/lib/agent
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
 import { KIND_AGENTS, agentsId } from '../../../plugins/friends/lib/rpc-format.mjs';
 import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
+import { fileResponse, pushedBody, ranged } from './agent-streams.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/friends/package.json', import.meta.url), 'utf8'));
 const ACCORD = 'coda/accord@1';
@@ -67,15 +68,17 @@ function accordFake() {
   return fake;
 }
 
-// Coda 出借端那一半：开流记下记录、流名、查询参数、请求体；write 形状读完请求体回 204，read 形状给一条由测试推送的响应体。
-// 中止（signal）与读的一方取消都记下来；`refuse` 给了就以它拒绝开流。forget 记下寻址与输入（按协议定义校验），`forgetError` 给了就以它失败。
+// Coda 出借端那一半：开流记下记录、流名、查询参数、请求体（带了 Range 的连它）；write 形状读完请求体回 204，read 形状给一条由测试推送的响应体。
+// 中止（signal）与读的一方取消都记下来；`refuse` 给了就以它拒绝开流；`respond` 给了就由它给出应答（拿到开流的参数，请求体由它读）。forget 记下寻址与输入（按协议定义校验），`forgetError` 给了就以它失败。
 function lendingFake(store) {
   const fake = { opened: [], forgets: [], refuse: null, forgetError: null };
   fake.open = async (ref, name, { search, body, headers, signal } = {}) => {
-    const call = { ref: structuredClone(ref), name, params: Object.fromEntries(new URLSearchParams(search)), method: body === undefined ? 'GET' : 'POST', contentType: headers?.['content-type'] };
+    const call = { ref: structuredClone(ref), name, params: Object.fromEntries(new URLSearchParams(search)), method: body === undefined ? 'GET' : 'POST', contentType: headers?.['content-type'],
+      ...(headers?.range ? { range: headers.range } : {}) };
     fake.opened.push(call);
     if (fake.refuse) throw fake.refuse;
     signal?.addEventListener('abort', () => { call.aborted = true; }, { once: true });
+    if (fake.respond) return fake.respond(call, { search, body, headers, signal });
     if (body !== undefined) { call.body = await new Response(body).text(); return new Response(null, { status: 204 }); }
     let controller;
     const stream = new ReadableStream({ start(c) { controller = c; }, cancel() { call.canceled = true; } });
@@ -129,9 +132,9 @@ async function setup(t, { dir, streamError, watchErrors = [] } = {}) {
   await lending.start().catch(e => { if (!streamError) throw e; startError = e; });
   const [bridge] = await host.coda.list(BRIDGE, { scope: 'local' });
   // 好友机器 `machine` 经好友通道打开桥的一条流（宿主核过的身份在 ctx.caller.friend）；`caller` 给了就用它（测非好友来访）。
-  const open = (name, params, { machine, body, signal, caller } = {}) => host.stream({ kind: BRIDGE, id: bridge.id }, name,
+  const open = (name, params, { machine, body, signal, caller, headers = {} } = {}) => host.stream({ kind: BRIDGE, id: bridge.id }, name,
     new Request(`http://stream?${new URLSearchParams(params)}`, { method: body === undefined ? 'GET' : 'POST', signal,
-      ...(body === undefined ? {} : { body, duplex: 'half', headers: { 'content-type': 'application/x-ndjson' } }) }),
+      headers: { ...(body === undefined ? {} : { 'content-type': 'application/x-ndjson' }), ...headers }, ...(body === undefined ? {} : { body, duplex: 'half' }) }),
     { caller: caller ?? { friend: { author: null, machine, bindingAuthor: machine, channel: 'node:n', scope: 'coda-tailnet/x' } } });
   // Agent 记录变了：换掉、告诉监听；`plugin` 是条目的提供方。
   const changeAgent = (id, spec, plugin = 'coda') => {
@@ -143,22 +146,26 @@ async function setup(t, { dir, streamError, watchErrors = [] } = {}) {
 const catalogs = accord => accord.records.filter(r => r.kind === KIND_AGENTS);
 const read = async reader => new TextDecoder().decode((await reader.read()).value);
 
-test('the bridge protocol is valid, open to friends on exactly its four streams and to no plugin, and the manifest uses lend on coda/agent@1 at Level 44', () => {
+test('the bridge protocol is valid, open to friends on exactly its six streams and to no plugin, and the manifest uses lend on coda/agent@1 at Level 45', () => {
   const definition = manifest.contributes.protocols.find(one => one.name === BRIDGE);
   assert.equal(definitionProblem(definition, { namespace: 'friends', where: BRIDGE }), null);
-  assert.deepEqual(Object.keys(definition.streams), ['acp-out', 'acp-in', 'project-in', 'project-out']);
+  const streams = ['acp-out', 'acp-in', 'project-in', 'project-out', 'attachment-in', 'file-out'];
+  assert.deepEqual(Object.keys(definition.streams), streams);
   for (const [name, stream] of Object.entries(definition.streams)) {
     const own = AGENT_PROTOCOL.streams[name];
     assert.deepEqual([stream.shape, stream.frames], [own.shape, own.frames], name);
     // 同 coda/agent@1 的那条，只是 grant 必填。
     assert.deepEqual(stream.input.required, ['grant', ...own.input.required], name);
+    // 各参数的约束也同那条（说明文字不比）。
+    const bare = ({ properties }) => Object.fromEntries(Object.entries(properties).map(([key, { description, ...rest }]) => [key, rest]));
+    assert.deepEqual(bare(stream.input), bare(own.input), name);
   }
   assert.equal(definition.permissions, undefined);
-  assert.deepEqual(manifest.contributes.friendStreams, [{ kind: BRIDGE, streams: ['acp-out', 'acp-in', 'project-in', 'project-out'] }]);
+  assert.deepEqual(manifest.contributes.friendStreams, [{ kind: BRIDGE, streams }]);
   assert.ok(manifest.contributes.protocolImplementations.includes(BRIDGE));
   assert.ok(manifest.contributes.reservedAccordKinds.includes(KIND_AGENTS));
   assert.deepEqual(manifest.uses[AGENT], ['read', 'lend']);
-  assert.equal(manifest.engines.coda, 44);
+  assert.equal(manifest.engines.coda, 45);
 });
 
 test('only Claude on this machine is granted, only to a machine of a friend bound now; nothing is written for a refusal, and the same grant again is the same row', async t => {
@@ -305,6 +312,91 @@ test('cancel and disconnect pass both ways: the reader cancelling cancels the ag
   const third = (await h.open('acp-out', params, { machine: F1M })).body.getReader();
   h.lend.opened.at(-1).fail(fail('interrupted', 'Agent 退出了', 'unknown'));
   await assert.rejects(third.read());
+  await until(() => h.lending.streams() === 0, '流都放手');
+});
+
+const ATTACHMENT = '66666666-6666-4666-8666-666666666666';
+test('attachment-in through the bridge: the bytes go up as they come, not read whole first, and the holder\'s answer — 200 with its path, or a refusal — comes back as it is', async t => {
+  const h = await setup(t);
+  const { grant } = await h.self['agents.grant']({ machine: F1M, agent: CLAUDE });
+  const params = { grant, participant: PARTICIPANT, attachment: ATTACHMENT, name: '报告 v2.pdf' };
+  h.lend.respond = async (call, { body }) => {
+    call.body = new Uint8Array(await new Response(body).arrayBuffer());
+    return Response.json({ path: '/tmp/coda/attachments/报告 v2.pdf' });
+  };
+  const upload = pushedBody();
+  upload.push(new Uint8Array([0, 1, 2]));
+  const answered = h.open('attachment-in', params, { machine: F1M, body: upload.stream, headers: { 'content-type': 'application/octet-stream' } });
+  // 持有方的流已经开了，请求体还没收尾：没有整块读进来再转。
+  await until(() => h.lend.opened.length === 1, '持有方的流开了');
+  const upstream = h.lend.opened[0];
+  assert.deepEqual([upstream.ref, upstream.name, upstream.method, upstream.params, upstream.contentType], [{ kind: AGENT, id: CLAUDE }, 'attachment-in', 'POST',
+    { participant: PARTICIPANT, attachment: ATTACHMENT, name: '报告 v2.pdf', grant }, 'application/octet-stream']);
+  assert.equal(upstream.body, undefined);
+  upload.push(new Uint8Array([255, 254]));
+  upload.close();
+  const response = await answered;
+  assert.deepEqual([response.status, response.headers.get('content-type')], [200, 'application/json']);
+  assert.deepEqual(await response.json(), { path: '/tmp/coda/attachments/报告 v2.pdf' });
+  assert.deepEqual([...upstream.body], [0, 1, 2, 255, 254]);
+  // 持有方的拒绝原样交回。
+  for (const code of ['invalid_input', 'conflict']) {
+    h.lend.refuse = fail(code, `拒绝：${code}`);
+    await assert.rejects(h.open('attachment-in', params, { machine: F1M, body: 'x' }), error => error.code === code && error.message === `拒绝：${code}`);
+  }
+  h.lend.refuse = null;
+  await until(() => h.lending.streams() === 0, '流都放手');
+});
+
+test('file-out through the bridge: the caller\'s Range goes to the holder, and 200, 206 and 416 come back with their Content-Range, Content-Length and Accept-Ranges; refusals come back as they are; the old streams still pass only Content-Type', async t => {
+  const h = await setup(t);
+  const { grant } = await h.self['agents.grant']({ machine: F1M, agent: CLAUDE });
+  const params = { grant, participant: PARTICIPANT, path: '/project/src/a b.txt' };
+  h.lend.respond = call => fileResponse(call.range);
+  const whole = await h.open('file-out', params, { machine: F1M });
+  assert.deepEqual(ranged(whole), [200, 'application/octet-stream', null, '16', 'bytes']);
+  assert.equal(await whole.text(), '0123456789abcdef');
+  assert.deepEqual([h.lend.opened.at(-1).name, h.lend.opened.at(-1).params, h.lend.opened.at(-1).range], ['file-out', { participant: PARTICIPANT, path: '/project/src/a b.txt', grant }, undefined]);
+  const part = await h.open('file-out', params, { machine: F1M, headers: { range: 'bytes=2-5' } });
+  assert.equal(h.lend.opened.at(-1).range, 'bytes=2-5');
+  assert.deepEqual(ranged(part), [206, 'application/octet-stream', 'bytes 2-5/16', '4', 'bytes']);
+  assert.equal(await part.text(), '2345');
+  const tail = await h.open('file-out', params, { machine: F1M, headers: { range: 'bytes=-3' } });
+  assert.deepEqual([...ranged(tail), await tail.text()], [206, 'application/octet-stream', 'bytes 13-15/16', '3', 'bytes', 'def']);
+  const past = await h.open('file-out', params, { machine: F1M, headers: { range: 'bytes=99-' } });
+  assert.deepEqual([...ranged(past), await past.text()], [416, null, 'bytes */16', null, null, '']);
+  for (const code of ['invalid_input', 'forbidden', 'not_found', 'conflict']) {
+    h.lend.refuse = fail(code, `拒绝：${code}`);
+    await assert.rejects(h.open('file-out', params, { machine: F1M }), error => error.code === code && error.message === `拒绝：${code}`);
+  }
+  h.lend.refuse = null;
+  // 老的流照旧：Range 不带过去，应答只带回 Content-Type。
+  h.lend.respond = () => fileResponse('bytes=0-1');
+  const results = await h.open('project-out', { grant, participant: PARTICIPANT, turn: TURN }, { machine: F1M, headers: { range: 'bytes=0-1' } });
+  assert.equal(h.lend.opened.at(-1).range, undefined);
+  assert.deepEqual(ranged(results), [206, 'application/octet-stream', null, null, null]);
+  await results.text();
+  await until(() => h.lending.streams() === 0, '流都放手');
+});
+
+test('cancel passes on the new streams too: the reader of file-out cancelling cancels the holder\'s, the sender of attachment-in leaving aborts it', async t => {
+  const h = await setup(t);
+  const { grant } = await h.self['agents.grant']({ machine: F1M, agent: CLAUDE });
+  const reader = (await h.open('file-out', { grant, participant: PARTICIPANT, path: '/project/big' }, { machine: F1M })).body.getReader();
+  const reading = h.lend.opened.at(-1);
+  reading.push('first');
+  assert.equal(await read(reader), 'first');
+  await reader.cancel();
+  await until(() => reading.canceled, '持有方的 file-out 被取消');
+  // 送附件的一方中途走了：持有方那条随之中止（持有方一直收着，直到开流的 signal 响了才以它的原因结束，同 coda.openStream）。
+  h.lend.respond = (_call, { signal }) => new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  const leaving = new AbortController(), upload = pushedBody();
+  upload.push(new Uint8Array([1]));
+  const sending = h.open('attachment-in', { grant, participant: PARTICIPANT, attachment: ATTACHMENT, name: 'a' }, { machine: F1M, body: upload.stream, signal: leaving.signal });
+  await until(() => h.lend.opened.at(-1).name === 'attachment-in', '持有方的 attachment-in 开了');
+  leaving.abort();
+  await until(() => h.lend.opened.at(-1).aborted, '持有方的 attachment-in 被中止');
+  await sending.catch(() => {});
   await until(() => h.lending.streams() === 0, '流都放手');
 });
 

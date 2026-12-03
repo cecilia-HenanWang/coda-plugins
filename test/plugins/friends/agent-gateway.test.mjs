@@ -1,22 +1,27 @@
 // 好友借给本机的 Agent 的借用端（lib/agent-gateway.mjs），连着出借端（lib/agent-lending.mjs）整段跑：持有机 H 把 Claude 借给好友机器 B、C，D 也是 H 的好友但没受授。
 // 每台各一个测试宿主、各一个真实的社交网关（签名、撤回、翻页读取都经它）；Accord 是几台共用的替身网络：发布按（作者, kind, id）存最新一版，
 // 读的时候给出全部记录连同受众（不替读的一方筛受众，筛选由被测代码做）。好友流（coda/accord@1 的 friend）的替身按后缀里的通道找到那台，
-// 以宿主核过的好友身份（ctx.caller.friend）开那台记录的流，拒绝照它的码抛回；H 上 Coda 出借端那一半（lend 下开 coda/agent@1 的四条流、forget）是替身。
+// 以宿主核过的好友身份（ctx.caller.friend）开那台记录的流，拒绝照它的码抛回；H 上 Coda 出借端那一半（lend 下开 coda/agent@1 的六条流、forget）是替身。
 // 本机组件调用时宿主给的 caller（查询 `{ machine, parent: 网关记录 }`、开流 `{ machine }`）是照 Coda 主仓 protocols/calls.mjs 的拼法手写的，
 // 后端真实怎样拼、会话配置组件怎样读目录与开流，只能在主仓验。
 import { TEST_OWNER, createMockCoda } from '../../helpers/mock-coda.mjs';
 import { ZYV, titleOf } from '../../helpers/accord-keys.mjs';
 import assert from 'node:assert/strict';
 import { AGENT_GATEWAY_PROTOCOL } from '@coda-console/protocol/protocol';
+import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { test } from 'node:test';
 import { GATEWAY, MAX_TARGETS, createAgentGateway, targetId } from '../../../plugins/friends/lib/agent-gateway.mjs';
 import { AGENT, BRIDGE, createLending } from '../../../plugins/friends/lib/agent-lending.mjs';
 import { createGateway } from '../../../plugins/friends/lib/gateway.mjs';
 import { KIND_AGENTS, agentsRecord } from '../../../plugins/friends/lib/rpc-format.mjs';
 import { createRpcStore } from '../../../plugins/friends/lib/rpc-store.mjs';
+import { fileResponse, pushedBody, ranged } from './agent-streams.mjs';
 
 const manifest = JSON.parse(await readFile(new URL('../../../plugins/friends/package.json', import.meta.url), 'utf8'));
 const ACCORD = 'coda/accord@1';
@@ -36,6 +41,40 @@ const until = async (check, what = '条件') => {
 const read = async reader => new TextDecoder().decode((await reader.read()).value);
 // 各台好友表里的一项：`node` 是通道身份，`peerNode` 是好友详情里那条连接的名字。
 const friendOf = (machine, { author = machine, node, peerNode, bound = true } = {}) => ({ node, mode: 'node', scope: SCOPE, author: bound ? author : null, bound, machine: bound ? machine : null, certified: author !== machine, ...(peerNode ? { peerNode } : {}) });
+
+// 一台后端的记录流入口（照 test/plugins/git/helpers.mjs 的 gateway）：真实的 HTTP 服务，`/<流名>?<参数>` 交给测试宿主上 `ref` 那条记录的流，
+// 以 `caller` 来访，照它的应答（状态、头、正文）回；开流前的拒绝回 JSON 错误，带 x-test-error。`seen` 记下每个请求行的 URL。
+const STATUS = { invalid_input: 400, forbidden: 403, not_found: 404, conflict: 409 };
+const answer = async (res, response) => {
+  res.writeHead(response.status, Object.fromEntries(response.headers));
+  if (response.body) await pipeline(Readable.fromWeb(response.body), res); else res.end();
+};
+async function serveStreams(t, host, ref, caller) {
+  const seen = [];
+  const server = createServer(async (req, res) => {
+    seen.push(req.url);
+    const at = req.url.indexOf('?'), gone = new AbortController();
+    res.once('close', () => gone.abort());
+    try {
+      const response = await host.stream(ref, req.url.slice(1, at), new Request(`http://stream${req.url.slice(at)}`, { method: req.method, headers: req.headers, signal: gone.signal,
+        ...(req.method === 'GET' ? {} : { body: Readable.toWeb(req), duplex: 'half' }) }), { caller });
+      await answer(res, response);
+    } catch (error) {
+      if (res.headersSent) return void res.destroy();
+      res.writeHead(STATUS[error.code] ?? 500, { 'content-type': 'application/json', 'x-test-error': '1' });
+      res.end(JSON.stringify({ error: { code: error.code, message: error.message } }));
+    }
+  });
+  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
+  server.listen(0, '127.0.0.1'); await once(server, 'listening');
+  return { base: `http://127.0.0.1:${server.address().port}`, seen };
+}
+// 经真实 HTTP 开一条流：拒绝（x-test-error）照它的码抛出，同 coda.openStream 开流前的拒绝。
+async function fetchStream(url, { body, headers, signal } = {}) {
+  const response = await fetch(url, { method: body === undefined ? 'GET' : 'POST', headers, signal, ...(body === undefined ? {} : { body, duplex: 'half' }) });
+  if (response.headers.get('x-test-error')) { const { error } = await response.json(); throw fail(error.code, error.message); }
+  return response;
+}
 
 // 几台共用的 Accord：records 是全部已发布的记录（撤回的删掉）；channels 是通道身份 → 那台的测试宿主（好友流按它找）。
 function network() {
@@ -79,7 +118,8 @@ async function tempDir(t) {
   return dir;
 }
 
-// 持有机 H：真实的出借端，Coda 出借端那一半是替身（开流记下记录、流名、参数、请求体；read 形状的响应体由测试推送）。
+// 持有机 H：真实的出借端，Coda 出借端那一半是替身（开流记下记录、流名、参数、请求体、带了的 Range；read 形状的响应体由测试推送；
+// `respond` 给了就由它给出应答，拿到开流的参数，请求体由它读）。
 async function holder(t, net) {
   const dir = await tempDir(t), store = createRpcStore(dir);
   const accord = accordOf(net, H, [friendOf(B, { node: 'node:nb' }), friendOf(C, { node: 'node:nc' }), friendOf(D, { node: 'node:nd' })]);
@@ -103,10 +143,12 @@ async function holder(t, net) {
     },
     watch: async (kind, listener, options) => (kind === ACCORD ? accord.watch(kind, listener) : kind === AGENT ? { dispose() {} } : host.coda.watch(kind, listener, options)),
     openStream: async (ref, name, { search, body, headers, signal } = {}) => {
-      const call = { ref: structuredClone(ref), name, params: Object.fromEntries(new URLSearchParams(search)), contentType: headers?.['content-type'] };
+      const call = { ref: structuredClone(ref), name, params: Object.fromEntries(new URLSearchParams(search)), contentType: headers?.['content-type'],
+        ...(headers?.range ? { range: headers.range } : {}) };
       lend.opened.push(call);
       if (lend.refuse) throw lend.refuse;
       signal?.addEventListener('abort', () => { call.aborted = true; }, { once: true });
+      if (lend.respond) return lend.respond(call, { search, body, headers, signal });
       if (body !== undefined) { call.body = await new Response(body).text(); return new Response(null, { status: 204 }); }
       let controller;
       const stream = new ReadableStream({ start(c) { controller = c; }, cancel() { call.canceled = true; } });
@@ -124,7 +166,8 @@ async function holder(t, net) {
   return { host, lending, lend, bridge, accord, self: lending.self };
 }
 
-// 借用的一台 `me`：真实的社交网关与借用端网关；它的好友流开到网络里对应通道那台，以宿主核过的好友身份进去。`friends`：这台的好友表。
+// 借用的一台 `me`：真实的社交网关与借用端网关；它的好友流开到网络里对应通道那台，以宿主核过的好友身份进去（那台给了 `base` 的，经真实 HTTP 到它）。
+// `friends`：这台的好友表。
 async function borrower(t, net, me, friends) {
   const accord = accordOf(net, me, friends), opened = [];
   const host = createMockCoda({ plugin: { id: 'friends', state: null, protocols: manifest.contributes.protocols }, protocols: [AGENT_GATEWAY_PROTOCOL] });
@@ -133,11 +176,12 @@ async function borrower(t, net, me, friends) {
     openStream: async (ref, name, { suffix, search, body, headers, signal }) => {
       assert.deepEqual([ref, name], [{ kind: ACCORD, id: 'local' }, 'friend']);
       const [channel, scope, kind, id, streams, stream] = suffix.slice(1).split('/').map(decodeURIComponent);
-      opened.push({ channel, scope, kind, id, stream, params: Object.fromEntries(new URLSearchParams(search)), contentType: headers?.['content-type'] });
+      opened.push({ channel, scope, kind, id, stream, params: Object.fromEntries(new URLSearchParams(search)), contentType: headers?.['content-type'], ...(headers?.range ? { range: headers.range } : {}) });
       assert.equal(streams, 'streams');
       const peer = net.channels.get(channel);
       if (!peer || scope !== SCOPE) throw fail('not_found', '没有此刻绑定着的这位好友');
-      return peer.host.stream({ kind, id }, stream, new Request(`http://stream${search}`, { method: body ? 'POST' : 'GET', signal, ...(body ? { body, duplex: 'half', headers } : {}) }),
+      if (peer.base) return fetchStream(`${peer.base}/${stream}${search}`, { body, headers, signal });
+      return peer.host.stream({ kind, id }, stream, new Request(`http://stream${search}`, { method: body ? 'POST' : 'GET', signal, headers, ...(body ? { body, duplex: 'half' } : {}) }),
         { caller: { friend: { author: me, machine: me, bindingAuthor: me, channel: `node:${me}`, scope: SCOPE } } });
     } };
   const gw = createGateway(coda, null), logs = [];
@@ -150,9 +194,9 @@ async function borrower(t, net, me, friends) {
   // 本机 Coda 的会话配置组件：查询带本网关记录作 parent，开流什么也不带（宿主补上本机 ID）。
   const LOCAL_QUERY = { machine: TEST_OWNER, parent: { kind: GATEWAY, id } }, LOCAL_STREAM = { machine: TEST_OWNER };
   const catalog = (caller = LOCAL_QUERY) => host.call({ kind: GATEWAY, id }, 'catalog', {}, { caller });
-  const open = (name, params, { body, signal, caller = LOCAL_STREAM } = {}) => host.stream({ kind: GATEWAY, id }, name,
+  const open = (name, params, { body, signal, caller = LOCAL_STREAM, headers = {} } = {}) => host.stream({ kind: GATEWAY, id }, name,
     new Request(`http://stream?${new URLSearchParams(params)}`, { method: body === undefined ? 'GET' : 'POST', signal,
-      ...(body === undefined ? {} : { body, duplex: 'half', headers: { 'content-type': 'application/x-ndjson' } }) }), { caller });
+      headers: { ...(body === undefined ? {} : { 'content-type': 'application/x-ndjson' }), ...headers }, ...(body === undefined ? {} : { body, duplex: 'half' }) }), { caller });
   return { host, coda, accord, gateway, opened, logs, id, record, catalog, open, LOCAL_QUERY, LOCAL_STREAM };
 }
 
@@ -302,6 +346,137 @@ test('cancel and disconnect pass both ways through the gateway: the reader cance
   const third = (await b.open('acp-out', params)).body.getReader();
   h.lend.opened.at(-1).fail(fail('interrupted', 'Agent 退出了', 'unknown'));
   await assert.rejects(third.read());
+  await until(() => h.lending.streams() === 0, '流都放手');
+});
+
+const ATTACHMENT = '66666666-6666-4666-8666-666666666666';
+// H 借给 B 的那个目标。
+async function lentToB({ h, b }) {
+  const { grant } = await h.self['agents.grant']({ machine: B, agent: CLAUDE });
+  await until(async () => (await targetsOf(b)).length === 1, '目录到了 B');
+  const [{ id: target }] = await targetsOf(b);
+  return { grant, target };
+}
+
+test('attachment-in through the gateway: the bytes go to the holder\'s agent record as they come, not read whole first, and its answer — 200 with its path, or a refusal — comes back as it is', async t => {
+  const { h, b } = await setup(t);
+  const { grant, target } = await lentToB({ h, b });
+  h.lend.respond = async (call, { body }) => {
+    call.body = new Uint8Array(await new Response(body).arrayBuffer());
+    return Response.json({ path: '/tmp/coda/attachments/图.png' });
+  };
+  const upload = pushedBody();
+  upload.push(new Uint8Array([0, 1, 2]));
+  const params = { target, participant: PARTICIPANT, attachment: ATTACHMENT, name: '图.png' };
+  const answered = b.open('attachment-in', params, { body: upload.stream, headers: { 'content-type': 'application/octet-stream' } });
+  // 持有机上的流已经开了，请求体还没收尾：两跳都没有整块读进来再转。
+  await until(() => h.lend.opened.length === 1, '持有机上的流开了');
+  const upstream = h.lend.opened[0];
+  assert.deepEqual(b.opened.at(-1), { channel: 'node:nh', scope: SCOPE, kind: BRIDGE, id: h.bridge.id, stream: 'attachment-in',
+    params: { participant: PARTICIPANT, attachment: ATTACHMENT, name: '图.png', grant }, contentType: 'application/octet-stream' });
+  assert.deepEqual([upstream.ref, upstream.name, upstream.params, upstream.contentType, upstream.body], [{ kind: AGENT, id: CLAUDE }, 'attachment-in',
+    { participant: PARTICIPANT, attachment: ATTACHMENT, name: '图.png', grant }, 'application/octet-stream', undefined]);
+  upload.push(new Uint8Array([255, 254]));
+  upload.close();
+  const response = await answered;
+  assert.deepEqual([response.status, response.headers.get('content-type')], [200, 'application/json']);
+  assert.deepEqual(await response.json(), { path: '/tmp/coda/attachments/图.png' });
+  assert.deepEqual([...upstream.body], [0, 1, 2, 255, 254]);
+  for (const code of ['invalid_input', 'conflict']) {
+    h.lend.refuse = fail(code, `拒绝：${code}`);
+    await assert.rejects(b.open('attachment-in', params, { body: 'x' }), error => error.code === code && error.message === `拒绝：${code}`);
+  }
+  h.lend.refuse = null;
+  await until(() => h.lending.streams() === 0, '流都放手');
+});
+
+test('file-out through the gateway: the caller\'s Range reaches the holder over both hops, and 200, 206 and 416 come back with Content-Range, Content-Length and Accept-Ranges; refusals come back as they are; the old streams still pass only Content-Type', async t => {
+  const { h, b } = await setup(t);
+  const { grant, target } = await lentToB({ h, b });
+  const params = { target, participant: PARTICIPANT, path: '/project/src/a b.txt' };
+  h.lend.respond = call => fileResponse(call.range);
+  const whole = await b.open('file-out', params);
+  assert.deepEqual([...ranged(whole), await whole.text()], [200, 'application/octet-stream', null, '16', 'bytes', '0123456789abcdef']);
+  assert.deepEqual([b.opened.at(-1).stream, b.opened.at(-1).params, b.opened.at(-1).range], ['file-out', { participant: PARTICIPANT, path: '/project/src/a b.txt', grant }, undefined]);
+  assert.deepEqual([h.lend.opened.at(-1).name, h.lend.opened.at(-1).params, h.lend.opened.at(-1).range], ['file-out', { participant: PARTICIPANT, path: '/project/src/a b.txt', grant }, undefined]);
+  const part = await b.open('file-out', params, { headers: { range: 'bytes=2-5' } });
+  assert.deepEqual([b.opened.at(-1).range, h.lend.opened.at(-1).range], ['bytes=2-5', 'bytes=2-5']);
+  assert.deepEqual([...ranged(part), await part.text()], [206, 'application/octet-stream', 'bytes 2-5/16', '4', 'bytes', '2345']);
+  const past = await b.open('file-out', params, { headers: { range: 'bytes=99-' } });
+  assert.deepEqual([...ranged(past), await past.text()], [416, null, 'bytes */16', null, null, '']);
+  for (const code of ['invalid_input', 'forbidden', 'not_found', 'conflict']) {
+    h.lend.refuse = fail(code, `拒绝：${code}`);
+    await assert.rejects(b.open('file-out', params), error => error.code === code && error.message === `拒绝：${code}`);
+  }
+  h.lend.refuse = null;
+  // 老的流照旧：Range 不带过去，应答只带回 Content-Type。
+  h.lend.respond = () => fileResponse('bytes=0-1');
+  const results = await b.open('project-out', { target, participant: PARTICIPANT, turn: TURN }, { headers: { range: 'bytes=0-1' } });
+  assert.deepEqual([b.opened.at(-1).range, h.lend.opened.at(-1).range], [undefined, undefined]);
+  assert.deepEqual(ranged(results), [206, 'application/octet-stream', null, null, null]);
+  await results.text();
+  await until(() => h.lending.streams() === 0, '流都放手');
+});
+
+test('cancel passes to the holder on the new streams through the gateway: the reader of file-out cancelling, the sender of attachment-in leaving', async t => {
+  const { h, b } = await setup(t);
+  const { target } = await lentToB({ h, b });
+  const reader = (await b.open('file-out', { target, participant: PARTICIPANT, path: '/project/big' })).body.getReader();
+  const reading = h.lend.opened.at(-1);
+  reading.push('first');
+  assert.equal(await read(reader), 'first');
+  await reader.cancel();
+  await until(() => reading.canceled, '持有机上的 file-out 被取消');
+  // 持有机一直收着，直到开流的 signal 响了才以它的原因结束（同 coda.openStream）。
+  h.lend.respond = (_call, { signal }) => new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  const leaving = new AbortController(), upload = pushedBody();
+  upload.push(new Uint8Array([1]));
+  const sending = b.open('attachment-in', { target, participant: PARTICIPANT, attachment: ATTACHMENT, name: 'a' }, { body: upload.stream, signal: leaving.signal });
+  await until(() => h.lend.opened.at(-1).name === 'attachment-in', '持有机上的 attachment-in 开了');
+  leaving.abort();
+  await until(() => h.lend.opened.at(-1).aborted, '持有机上的 attachment-in 被中止');
+  await sending.catch(() => {});
+  await until(() => h.lending.streams() === 0, '流都放手');
+});
+
+test('over real HTTP at each hop (caller → gateway, gateway → bridge, bridge → agent record) the longest path, about 12 KiB percent-encoded, goes through, Range goes there and back, and an attachment\'s bytes and answer pass', async t => {
+  const { net, h, b } = await setup(t);
+  const { grant, target } = await lentToB({ h, b });
+  // 持有机后端上的 coda/agent@1：file-out 按 Range 回那个文件，attachment-in 收下请求体回路径；记下收到的 URL、path、Range 与字节。
+  const reached = [];
+  const agent = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://agent'), seen = { url: req.url, params: Object.fromEntries(url.searchParams), range: req.headers.range };
+    reached.push(seen);
+    if (url.pathname === '/file-out') return answer(res, fileResponse(req.headers.range));
+    seen.bytes = [...new Uint8Array(await new Response(Readable.toWeb(req)).arrayBuffer())];
+    return answer(res, Response.json({ path: `/tmp/coda/attachments/${url.searchParams.get('name')}` }));
+  });
+  t.after(async () => { agent.closeAllConnections(); await new Promise(resolve => agent.close(resolve)); });
+  agent.listen(0, '127.0.0.1'); await once(agent, 'listening');
+  h.lend.respond = (call, { search, body, headers, signal }) => fetchStream(`http://127.0.0.1:${agent.address().port}/${call.name}${search}`, { body, headers, signal });
+  const bridge = await serveStreams(t, h.host, { kind: BRIDGE, id: h.bridge.id }, { friend: { author: B, machine: B, bindingAuthor: B, channel: 'node:nb', scope: SCOPE } });
+  net.channels.set('node:nh', { ...net.channels.get('node:nh'), base: bridge.base });
+  const front = await serveStreams(t, b.host, { kind: GATEWAY, id: b.id }, b.LOCAL_STREAM);
+  // 4096 字节的 path，每个字节都要百分号编码。
+  const path = `/${'é'.repeat(2047)}a`;
+  assert.equal(Buffer.byteLength(path), 4096);
+  const url = `${front.base}/file-out?${new URLSearchParams({ target, participant: PARTICIPANT, path })}`;
+  const part = await fetch(url, { headers: { range: 'bytes=2-5' } });
+  assert.deepEqual([...ranged(part), await part.text()], [206, 'application/octet-stream', 'bytes 2-5/16', '4', 'bytes', '2345']);
+  assert.deepEqual(reached.at(-1).params, { participant: PARTICIPANT, path, grant });
+  assert.equal(reached.at(-1).range, 'bytes=2-5');
+  const lengths = [front.seen.at(-1), bridge.seen.at(-1), reached.at(-1).url].map(one => one.length);
+  t.diagnostic(`请求行 URL 长度（调用方→网关、网关→好友桥、好友桥→Agent 记录）：${lengths.join('、')}`);
+  assert.ok(lengths.every(one => one > 12_000), String(lengths));
+  const whole = await fetch(url);
+  assert.deepEqual([...ranged(whole), await whole.text()], [200, 'application/octet-stream', null, '16', 'bytes', '0123456789abcdef']);
+  const past = await fetch(url, { headers: { range: 'bytes=99-' } });
+  assert.deepEqual([...ranged(past), await past.text()], [416, null, 'bytes */16', null, null, '']);
+  // 附件：字节原样到，路径原样回。
+  const sent = await fetch(`${front.base}/attachment-in?${new URLSearchParams({ target, participant: PARTICIPANT, attachment: ATTACHMENT, name: '图.png' })}`,
+    { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: new Uint8Array([0, 1, 255]) });
+  assert.deepEqual([sent.status, sent.headers.get('content-type'), await sent.json()], [200, 'application/json', { path: '/tmp/coda/attachments/图.png' }]);
+  assert.deepEqual([reached.at(-1).params, reached.at(-1).bytes], [{ participant: PARTICIPANT, attachment: ATTACHMENT, name: '图.png', grant }, [0, 1, 255]]);
   await until(() => h.lending.streams() === 0, '流都放手');
 });
 

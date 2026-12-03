@@ -189,29 +189,30 @@ coda self grants.restrict '{"grant":"<授权号>","restrict":{"dirs":[…]}}'   
 
 ## 把本机的 Agent 借给好友
 
-coda#3130。出借端：授权、定向目录、好友桥、撤权，在好友详情里操作，也可经 `coda self`；借用端：本机一条 `coda/agent-gateway@1`，借来的 Agent 出现在 Coda 自己的 Agent 选择器里，这里不另加界面。要 Coda API Level 44（`coda/agent@1` 的 `lend` 权限组与核心协议 `coda/agent-gateway@1`）。
+coda#3130。出借端：授权、定向目录、好友桥、撤权，在好友详情里操作，也可经 `coda self`；借用端：本机一条 `coda/agent-gateway@1`，借来的 Agent 出现在 Coda 自己的 Agent 选择器里，这里不另加界面。要 Coda API Level 45（`coda/agent@1` 的 `lend` 权限组与核心协议 `coda/agent-gateway@1`，含 6.42.0 起的 `attachment-in`、`file-out`）。
 
 - **界面（出借这一侧）**：好友详情「共享」一节里的「借给 TA 的 Agent」。「授出…」选本机的一个 Agent（首发只列 Claude，`coda self agents.targets`）和 TA 已互认的一台机器（名字同详情里那条连接），一个组合一行，已借出的不能再选；行尾菜单里撤销。
   每行的状态都取自 `agents.list`，不另存：「使用中」（这份授权在好友桥上此刻有开着的 `acp-out`，行下写「使用中 · Agent · 好友机器」）、「目录待同步」（`catalog_pending`，写原因）、「清理没完成」（撤了而 `forget` 没做成，写原因；重放做成了就不再列）、「可用」。详情开着时每 5 秒重读一次。
 
 - **授权**：`coda self agents.grant '{"machine":"ed25519:…","agent":"<本机 coda/agent@1 记录 ID>"}'` 把本机一条 Agent 记录借给一台已互认的好友机器（受授的是好友那台的机器钥匙，好友表每项的 `machine`；不是好友的作者）。
   首发只借 Coda 自己提供的 Claude（条目的 `plugin` 是 `coda`、记录的 `spec.agent` 是 `claude-sdk`；别的插件也能实现 `coda/agent@1`，`spec` 是它自报的，不算），别的 Agent、别台的记录、没互认的机器都拒绝；列出、目录、好友桥按同一条判断。同一台机器、同一条记录已有没撤的授权就原样给回那一份。
-  好友桥没就绪（桥记录没建好或四条流没登记全）时一律 `service_unavailable`，原因里写启动失败的错误，不落盘、不发目录；`agents.list`、`agents.revoke` 照常可用。
+  好友桥没就绪（桥记录没建好或六条流没登记全）时一律 `service_unavailable`，原因里写启动失败的错误，不落盘、不发目录；`agents.list`、`agents.revoke` 照常可用。
   返回的 `status` 是 `available`；受授机器的定向目录还没跟上时是 `catalog_pending`，`catalogError` 写明原因（正文超过网关或 Accord 上限、重试也发不出去的会写明），授权照样已落盘，目录照常补发。
   授权存在 `rpc/grants.json` 里，是 Agent 类的一行（`type: "agent"`）：除了授权号、授予时本机的机器钥匙、授予与撤销时刻，只有受授机器钥匙（`grantee`）与 Agent 记录 ID（`agent`）。`coda self agents.list` 列出全部（撤了的也在），每行的 `status`、`catalogError`、`inUse`、`cleanup`、`cleanupError` 同上面界面的几种状态。
 - **定向目录**：每台受授机器一条 `friends/rpc-agents`，本机机器钥匙签，受众恰是那台的机器钥匙：`{ v: 1, holder, grantee, bridge, agents: [{ grant, spec }] }`，`spec` 是那条 `coda/agent@1` 记录的 spec（与协议包 `coda/agent-gateway@1` 的 `Target.spec` 同形），`bridge` 是本机好友桥记录的 ID。
   授出、撤销、Agent 记录变了（模型、名字）或没了时重发或撤回；发不出去（读不出机器钥匙等）的记下来，Accord 变化与每 15 秒兜底时再补。
   订阅不上本机 Agent 记录的变化时写日志，每 15 秒的兜底重试订阅，订阅上后把所有有效授权的目录核对一遍（内容没变的不重发）。
-- **好友桥**：本机一条 `friends/agent-bridge@1`（key `local`），只对好友开放四条流 `acp-out`、`acp-in`、`project-in`、`project-out`（`friendStreams`），参数同 `coda/agent@1` 的同名流、另加必填的 `grant`。
+- **好友桥**：本机一条 `friends/agent-bridge@1`（key `local`），只对好友开放六条流 `acp-out`、`acp-in`、`project-in`、`project-out`、`attachment-in`、`file-out`（`friendStreams`），参数同 `coda/agent@1` 的同名流、另加必填的 `grant`。
   只认宿主给的 `ctx.caller.friend.machine`（请求里自报的身份不算）：`grant` 须是授给这台机器、没撤、由本机此刻的机器钥匙授出的那份，否则 `forbidden`、`effects: none`，什么也不开。
-  通过后以本插件身份（`lend`）开那份授权指向的 `coda/agent@1` 记录的同名流，查询串的 `grant` 填这份授权号，`participant`、`connection`、`turn` 照转；请求体与响应体原样双向转，读的一方取消、来访者走了、上游断了，另一头随之放手。整台机器同时只借给一个好友、工作目录按授权分开，由 Coda 判。
+  通过后以本插件身份（`lend`）开那份授权指向的 `coda/agent@1` 记录的同名流，查询串的 `grant` 填这份授权号，其余参数照转；请求体（流式，不整块读进内存）、响应体与状态原样双向转，读的一方取消、来访者走了、上游断了，另一头随之放手。
+  照转的头：有请求体的带 `Content-Type`；`file-out` 另把请求的 `Range` 带过去，把应答的 `Content-Type`、`Content-Range`、`Content-Length`、`Accept-Ranges` 带回（状态 200、206、416 照抄）；别的流应答只带 `Content-Type`。`attachment-in` 的 200 与 `{"path"}`、各条流的拒绝都原样带回。整台机器同时只借给一个好友、工作目录按授权分开，由 Coda 判。
 - **撤权**：`coda self agents.revoke '{"grant":"…"}'`。先把授权落盘为已撤（之后的新连接读到就拒），再中止这份授权正在转的流，然后调 `coda/agent@1` 的 `forget({ grant })`（寻址那条 Agent 记录；记录已不在的 `not_found` 当作清过了），最后撤回或重发定向目录。
   好友表里原来有的机器不见了（移除了它的最后一条通道，或拉黑后通道不再带它的 `machine`；判断同远程执行授权的失效）：授给它的每份授权照这条路径撤掉，同一台还有别的通道就不撤；之后同一把机器钥匙重新互认，旧授权也不再生效，要重新授出。
   `forget` 别的失败时撤销与目录撤回照旧，返回里多 `cleanup: "incomplete"` 与 `cleanupError`（原因，并说明下次启动会重放）；每次启动对所有已撤的 Agent 授权重放一次 `forget`。
 - **借用端网关**：本机一条 `coda/agent-gateway@1`（key `local`，ID 由 Coda 按插件、种类、key 派生，重启不变），`spec` 为 `{}`，`status.catalogRevision` 是当前目录（目标列表）的 sha256 前 32 位，目录变了才换，不含目录正文。
   - `catalog`：读 Accord 里的 `friends/rpc-agents`，只取验得过的（受众恰是本机机器钥匙、正文的 `grantee` 是本机、`holder` 是签它的作者、记录 ID 对得上），且持有方是此刻已互认、没冲突的好友机器（拉黑、移除的不算）。每条的每个 `agents[]` 项一个目标：`id` 是 sha256(`friends/agent-target\0` + 持有机钥匙 + `\0` + 授权号) 排成的小写 UUID（同一份授权总是同一个，换授权就换），`location` 是「好友 · 昵称 · 机器」（昵称同好友页的公钥展示名，机器名同好友详情里那条连接的名字），`spec` 照目录原样。每个目标先按协议包里 `catalog` 结果的 schema（Coda 校验结果用的同一个）单独校验，不合规的跳过、写日志（哪位好友、哪份授权、错在哪），一位好友发来的坏项不会让整个目录被 Coda 拒掉。至多 500 个，超出的截掉、写日志。Accord 变化通知（互认、拉黑、移除）时当场重算，Accord 记录的增删改由每 15 秒的兜底跟上。
     只有读到「没有 Accord 记录」（`not_found`）才算空目录；读 Accord 别的出错时这一轮作罢，保留上一份目录与去向、不换 `catalogRevision`，写日志，下一轮再算。
-  - 四条流 `acp-out`、`acp-in`、`project-in`、`project-out`：参数同协议（`target` 加 `coda/agent@1` 同名流的参数，不收 `grant`）。按 `target` 在当前目录里找到持有机、授权号、桥记录与通道，找不到是 `not_found`、什么也不开；找到就经 `coda/accord@1` 的 `friend` 流开持有机那条桥记录的同名流，查询串照转、另填这份授权的 `grant`，请求体、响应体原样双向转、带 `content-type`，取消与断开两头互传；出借端的拒绝（如被别的好友占着的 `conflict`）原样抛回。
+  - 六条流 `acp-out`、`acp-in`、`project-in`、`project-out`、`attachment-in`、`file-out`：参数同协议（`target` 加 `coda/agent@1` 同名流的参数，不收 `grant`）。按 `target` 在当前目录里找到持有机、授权号、桥记录与通道，找不到是 `not_found`、什么也不开；找到就经 `coda/accord@1` 的 `friend` 流开持有机那条桥记录的同名流，查询串照转、另填这份授权的 `grant`，请求体（流式）、响应体与状态原样双向转，头同好友桥（`file-out` 的 `Range` 与分段应答的头），取消与断开两头互传；出借端的拒绝（如被别的好友占着的 `conflict`）原样抛回。
   - 只接本机 Coda 自己（会话配置组件）的调用：宿主给的 `ctx.caller` 查询时恰为 `{ machine: 本机 ID, parent: 本网关记录 }`、开流时恰为 `{ machine: 本机 ID }`（本机 ID 取自网关记录的 `owner`）；带 `plugin`、`local`、`device`、`friend`、别的 `parent` 或别台 `machine` 的一律 `forbidden`。
 - **新旧版本**：表里有 Agent 类的行时 `grants.json` 的 `v` 是 3，旧版把它当损坏、停止准入（同 v1→v2）；已有的 v1、v2 表照读。远程执行一侧的授权列表、准入与撤销都看不见 Agent 类的行。
 
@@ -239,7 +240,7 @@ coda#3130。出借端：授权、定向目录、好友桥、撤权，在好友�
 ## 权限与数据边界
 
 - `friends/social@1` 的权限组：`read` 管 `friends`、`records`；`publish` 管 `publish`、`retract`、`outbox`。
-- `uses`：`coda/accord@1` 的 `read`（读好友表）、`publish`（网关代别的插件发布）、`manage`（接受邀请、互认、移除）、`friend-streams`（借用端网关经好友通道开持有机好友桥的流）；`coda/machine@1` 的 `read`（别台的目标读不到时，看那台还在不在空间里；好友页据此标出离线的电脑）；`friends/machine@1` 的 `read`（好友页读各台的身份与好友摘要）；`coda/agent@1` 的 `read`（读本机 Agent 记录的 spec 写进定向目录、核对是不是 Claude）与 `lend`（好友桥开四条流、撤权时 `forget`）。`optionalUses`：`remote-exec/machine@1` 的 `use`（转给本机的远程执行，没装就没有这部分）。
+- `uses`：`coda/accord@1` 的 `read`（读好友表）、`publish`（网关代别的插件发布）、`manage`（接受邀请、互认、移除）、`friend-streams`（借用端网关经好友通道开持有机好友桥的流）；`coda/machine@1` 的 `read`（别台的目标读不到时，看那台还在不在空间里；好友页据此标出离线的电脑）；`friends/machine@1` 的 `read`（好友页读各台的身份与好友摘要）；`coda/agent@1` 的 `read`（读本机 Agent 记录的 spec 写进定向目录、核对是不是 Claude）与 `lend`（好友桥开六条流、撤权时 `forget`）。`optionalUses`：`remote-exec/machine@1` 的 `use`（转给本机的远程执行，没装就没有这部分）。
 - 保留种类 `friends/rpc-grant`、`friends/rpc-call`、`friends/rpc-answer`、`friends/rpc-agents`：只有本插件的内部入口能签发与读取，通用网关的发布、撤回、`records`、`outbox` 都不给出。
 - 入网码（`authKey`）与邀请码是凭据：只在提交时用一次，提交后立即清空输入框，不写入任何文件、日志或页面状态。
 - 节点名等外来数据只当文本渲染（`textContent`），不当指令或 HTML。
