@@ -38,7 +38,7 @@ function median(values) {
  * 转售商兜底价：按官方表（officialTable 的结果）走完 resolvePrice 的四步仍查不到的型号名（键里最后一个 `/` 之后的部分），
  * 取各家转售商报价的中位数。input、output 都有价的条目才算数；同一家（litellm_provider）常按区域各报一条、多是在基础价上加价，
  * 所以同一型号同一家先合成一条，每项取这家的最低价；再跨家四项各取各的中位数，缓存价缺失的那家不参与那一项，全都缺就按 0。
- * 键是这个裸型号名，所以 resolvePrice 不用改：官方四步都没命中时，去前缀那一步正好落到这里。
+ * 键是这个裸型号名：resolvePrice 查原名各步都没命中时，去前缀那一步正好落到这里（别名是精确全名匹配，裸名不含 `/`，不会落到别名上）。
  */
 export function resaleTable(raw, official) {
   const quotes = new Map();
@@ -71,12 +71,29 @@ function lookup(name, table) {
   return key === undefined ? null : table[key];
 }
 
+// 型号别名：本机 Agent 上报的型号名 → LiteLLM 公开价目表里等价的公开型号名，只做精确全名匹配。
+// Kimi Code 本机的模型 ID 与公开表不同名：k3、k3-256k（256K 内同模型结果）、k3.1-pro、k3.1-pro-highspeed 对应 moonshot 官方条目，
+// 目标写全键锁定到 moonshot，别的白名单厂商若有同名条目不取；kimi-for-coding（K2.8 Preview）与 kimi-for-coding-highspeed
+// （K2.7 Code HighSpeed）没有官方条目，目标是转售商报价的裸名（resaleTable 的键）。内置快照没有对应价时查不到、照旧未计价。
+// 别名只在上面的原路径查不到时才试，目标键精确查表，缺失就是 null，不走去前缀、加厂商前缀的兜底。
+const MODEL_ALIASES = {
+  'kimi-code/kimi-for-coding': 'kimi-k2.8-preview',
+  'kimi-code/kimi-for-coding-highspeed': 'kimi-k2.7-code-highspeed',
+  'kimi-code/k3': 'moonshot/kimi-k3',
+  'kimi-code/k3-256k': 'moonshot/kimi-k3',
+  'kimi-code/k3.1-pro': 'moonshot/kimi-k3.1-pro',
+  'kimi-code/k3.1-pro-highspeed': 'moonshot/kimi-k3.1-pro-highspeed',
+};
+
 /**
  * 型号名 → `[input, output, cacheRead, cacheWrite]`（每百万 Token 美元）；查不到是 null，不猜。依次试，命中就停：
- * ① 精确匹配表里的键；② 去掉最后一个 `/` 之前的前缀再精确匹配；③ 对去掉前缀的名字依次加厂商前缀试；④ 去掉日期后缀后再来一遍 ①～③。
+ * ① 精确匹配表里的键；② 去掉最后一个 `/` 之前的前缀再精确匹配；③ 对去掉前缀的名字依次加厂商前缀试；④ 去掉日期后缀后再来一遍 ①～③；
+ * ⑤ 名字在 MODEL_ALIASES 里有精确别名时，取表里以别名目标为键的条目（精确查表，目标键缺失就是 null，不走 ①～③ 的兜底）。
  */
 export function resolvePrice(name, table) {
-  return lookup(name, table) ?? (DATE_SUFFIX.test(name) ? lookup(name.replace(DATE_SUFFIX, ''), table) : null);
+  return lookup(name, table)
+    ?? (DATE_SUFFIX.test(name) ? lookup(name.replace(DATE_SUFFIX, ''), table) : null)
+    ?? (Object.hasOwn(MODEL_ALIASES, name) && Object.hasOwn(table, MODEL_ALIASES[name]) ? table[MODEL_ALIASES[name]] : null);
 }
 
 /** 一批记录（本机用量或镜像的记录：`{ kind, id, body }`）里出现过的型号名 → Token 用量。 */
