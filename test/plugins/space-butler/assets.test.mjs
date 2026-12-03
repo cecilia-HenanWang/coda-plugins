@@ -1,11 +1,12 @@
-// 空间管家的素材与打包：角色帧齐全且是合法 WebP、体积在预算内、Skill 与署名文件到位并在 npm 白名单里。
+// 空间管家的素材与打包：角色帧齐全且是合法 WebP、体积在预算内、首帧露出的那一截与探头深度与素材一致、Skill 与署名文件到位并在 npm 白名单里。
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { fillOf, framesOf, stripsOf } from '../../../scripts/space-butler-strips.mjs';
-import { CHARACTERS, STATES, FRAMES, PERIOD, REVEAL, SIZE, MIN_REVEAL_FILL, STRIPS, spriteFrame } from '../../../plugins/space-butler/view/rules.js';
+import { fillOf, framesOf, stripsOf, peeksOf, pixelsOf, onScreen, placeholderAlpha } from '../../../scripts/space-butler-strips.mjs';
+import { CHARACTERS, STATES, FRAMES, PERIOD, REVEAL, SIZE, MIN_REVEAL_FILL, STRIPS, PEEKS, PLACEHOLDER_PEEK, PEEK_ANGLE, PEEK_LIMIT, PEEK_SLACK, MAX_PEEK_ANGLE, SWAY,
+  MIN_PEEK_PIXELS, PEEK_NEAR, spriteFrame } from '../../../plugins/space-butler/view/rules.js';
 
 const root = fileURLToPath(new URL('../../../plugins/space-butler/', import.meta.url));
 const read = path => readFileSync(join(root, path), 'utf8');
@@ -59,6 +60,37 @@ test('半藏露出的那一条：4 个角色、每种姿态的每一帧，贴左
   assert.equal(checked, CHARACTERS.length * STATES.reduce((sum, state) => sum + FRAMES[state], 0));
 });
 
+test('PEEKS 与实际素材一致：重新按素材算出来的探头深度就是 rules.js 里写的（不一致时跑 node scripts/space-butler-strips.mjs 重贴）', async () => {
+  assert.deepEqual(await peeksOf(), { peeks: PEEKS, placeholder: PLACEHOLDER_PEEK });
+});
+
+// 逐角度直接数像素（不走 peeksOf 的解析式）：探头角度 0…PEEK_LIMIT（含摆动、多歪与弹簧过冲），脚底在屏幕外 depth − PEEK_SLACK（弹簧收尾差的那一点）时，
+// 屏幕里的不透明像素全是头部区域里的、离屏幕边不超过 PEEK_NEAR；不躲回时（PEEK_ANGLE − 摆动 … MAX_PEEK_ANGLE）停在 depth 上至少露出 MIN_PEEK_PIXELS 平方点；
+// 再浅 1 点就会露出头部以外的像素（深度是刚好的那个）。贴左边是水平镜像再反向旋转，屏幕里露出的是同一批像素。
+const ANGLES = Array.from({ length: Math.round(PEEK_LIMIT * 2) + 1 }, (_, i) => Math.min(i / 2, PEEK_LIMIT)).concat(PEEK_LIMIT);
+const RESTING = ANGLES.filter(a => a >= PEEK_ANGLE - SWAY.reduce((sum, s) => sum + s.amplitude, 0) && a <= MAX_PEEK_ANGLE);
+function judgePeek(name, frames, depth) {
+  const sets = frames.map(frame => ({ file: frame.file ?? '占位', area: (SIZE / frame.width) ** 2, pixels: pixelsOf(frame) }));
+  let shallower = false;
+  for (const { file, area, pixels } of sets) for (const angle of ANGLES) {
+    const seen = pixels.filter(p => onScreen(p, depth - PEEK_SLACK, angle)), t = angle * Math.PI / 180;
+    const body = seen.find(p => !p.head), far = seen.find(p => -(p.u * Math.cos(t) - p.v * Math.sin(t)) - (depth - PEEK_SLACK) > PEEK_NEAR);
+    assert.equal(body, undefined, `${name}/${file} 歪 ${angle}° 时屏幕里露出了头部以外的像素 ${JSON.stringify(body)}`);
+    assert.equal(far, undefined, `${name}/${file} 歪 ${angle}° 时屏幕里的像素离屏幕边超过 ${PEEK_NEAR} 点`);
+    if (RESTING.includes(angle)) {
+      const count = pixels.filter(p => onScreen(p, depth, angle)).length * area;
+      assert.ok(count >= MIN_PEEK_PIXELS, `${name}/${file} 歪 ${angle}° 时屏幕里只露出 ${count.toFixed(0)} 平方点，少于 ${MIN_PEEK_PIXELS}`);
+    }
+    shallower ||= pixels.some(p => !p.head && onScreen(p, depth - 1 - PEEK_SLACK, angle));
+  }
+  assert.ok(shallower, `${name} 的深度 ${depth} 不是刚好的：再浅 1 点也只露出头部`);
+}
+
+test('探头：4 个角色每种姿态的每一帧（与占位图形），在探头角度下屏幕里只露出头部、离屏幕边不远、露出的够认出脑袋', async () => {
+  for (const character of CHARACTERS) judgePeek(character, await framesOf(character), PEEKS[character]);
+  judgePeek('占位', [placeholderAlpha()], PLACEHOLDER_PEEK);
+});
+
 test('插件内素材总大小在 2 MiB 以内', () => {
   assert.ok(sizeOf('view/sprites') < 2 * 1024 * 1024);
 });
@@ -86,5 +118,5 @@ test('署名、说明与许可文件都在，含原作者与 CC BY 4.0，且全�
   assert.ok(read('THIRD_PARTY_NOTICES.md').includes('https://creativecommons.org/licenses/by/4.0/'));
   assert.ok(read('THIRD_PARTY_NOTICES.md').includes('https://github.com/springtiger07/codex-chibi-girl-pets'));
   for (const file of ['main.mjs', 'view', 'skills']) assert.ok(manifest.files.includes(file), `${file} 在 files 里`);
-  assert.equal(manifest.version, '0.1.2');
+  assert.equal(manifest.version, '0.1.3');
 });
