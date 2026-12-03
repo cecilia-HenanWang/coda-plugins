@@ -28,7 +28,7 @@ import vm from 'node:vm';
 import { PATTERN_MAX, RAW_MAX, RECALL_LIMIT_MAX, RESULT_BYTES_MAX, fail } from './definitions.mjs';
 import { blockLabel, checkText, cover, paginate, parseBlock, pendingBlocks, pendingCount } from './optmem.mjs';
 import { memoryRel, withProjectLock } from './queue.mjs';
-import { importLegacy, legacyPending, logAppend, logCount, logExists, logPrepare, logScan, logSlice, openStore, treeCount, treeDrop, treeGet, treePut } from './store.mjs';
+import { importLegacy, legacyPending, logAppend, logCount, logExists, logPrepare, logScan, logSlice, openStore, repoBind, repoGet, treeCount, treeDrop, treeGet, treePut } from './store.mjs';
 
 /**
  * 一次调用的上下文，由 main.mjs 按会话的工作区拼出。
@@ -37,10 +37,12 @@ import { importLegacy, legacyPending, logAppend, logCount, logExists, logPrepare
  *   prepare    持有端的本机调用且这个项目已对空间开放：检查完旧记忆后若仍没有 LOG.txt，建空的 LOG.txt 作「已准备」标记
  *   remote     共享调用（别的机器的会话）：只按项目 ID 读写，项目没有 LOG.txt 报 not_ready；recall 的匹配受 regexMs（毫秒，累计）与 signal 约束，
  *              clock（缺省 performance.now）测这段时间
+ *   repo       调用方本次已确认的仓库来源摘要：note 首写后在同一把项目锁内持久化归属（store.mjs 的 repoBind，写下后不改）；
+ *              同仓转发的写由持有端带上自己确认的来源，显式共享不带（不得把来访仓的来源绑成持有仓的）
  *   stateDir   插件状态目录，记忆（projects/<项目>/memory/）与锁目录都在它下面
  *   settings   settings.mjs 的 readSettings 的结果；这里用 memoryDir（旧仓内记忆目录，只用于导入）与 wakeLines
  *   now        取日期用的时刻，缺省为调用时的 new Date()；测试用它固定日期
- * @typedef {{projectId: string, repoDir: string | null, stateDir: string, settings: {enabled: boolean, wakeLines: number, memoryDir: string}, now?: Date, prepare?: boolean, remote?: boolean, regexMs?: number, clock?: () => number, signal?: AbortSignal}} Context
+ * @typedef {{projectId: string, repoDir: string | null, stateDir: string, settings: {enabled: boolean, wakeLines: number, memoryDir: string}, now?: Date, prepare?: boolean, remote?: boolean, repo?: string, regexMs?: number, clock?: () => number, signal?: AbortSignal}} Context
  */
 
 /**
@@ -65,7 +67,7 @@ function checkFields(input = {}, ...allowed) {
 // 写操作已在锁内，把凭证传进来；只读操作只在确有待导入的旧记忆时才取锁，没有旧记忆就什么都不创建。
 // 共享仓例外：本机调用（持有端，工作区确认了项目身份）带 prepare 时，检查完旧记忆后若仍没有 LOG.txt，就建一个空的作「已准备」的标记，
 // 之后别的机器只按项目 ID 读写，不再依赖任何检出路径；共享调用（remote）见不到 LOG.txt 说明持有端还没检查过，报 not_ready。
-async function storeOf({ projectId, repoDir, stateDir, settings, prepare, remote }, lock) {
+async function storeOf({ projectId, repoDir, stateDir, settings, prepare, remote, repo }, lock) {
   const open = () => openStore(stateDir, memoryRel(projectId), settings);
   const store = await open();
   if (remote) {
@@ -73,8 +75,9 @@ async function storeOf({ projectId, repoDir, stateDir, settings, prepare, remote
     return store;
   }
   if (repoDir && await legacyPending(store, repoDir, settings.memoryDir)) {
-    if (lock) await importLegacy(store, lock, repoDir, settings.memoryDir);
-    else await withProjectLock(stateDir, projectId, held => importLegacy(store, held, repoDir, settings.memoryDir));
+    // 导入随日志一起原子发布归属（importLegacy 的暂存目录带上 REPO）：首条日志可见时其已知来源同见，中断两样都没有、可重试。
+    if (lock) await importLegacy(store, lock, repoDir, settings.memoryDir, repo);
+    else await withProjectLock(stateDir, projectId, held => importLegacy(store, held, repoDir, settings.memoryDir, repo));
     return open(); // 导入带进来的 config 会改变尺寸，重新打开；别的会话抢先导入了也一样
   }
   if (prepare && !await logExists(store)) {
@@ -83,6 +86,24 @@ async function storeOf({ projectId, repoDir, stateDir, settings, prepare, remote
   }
   return store;
 }
+/**
+ * 这份记忆此刻的条数与确认过的仓库归属，供 main.mjs 同仓选路与公布：{ total, repo }。
+ * 先照 storeOf 处理 ctx（给了 repoDir 才看旧仓内记忆，prepare 时建空日志作准备标记；本次确认的来源随导入
+ * 一起原子发布）；日志为空时 repo 为 null。日志非空、还没确认过归属、又给了 repo 时，在项目锁内写下它
+ * （store.mjs 的 repoBind，写下后不改），返回生效的归属。
+ * @param {Context} ctx
+ * @param {string | null} [repo]  调用方此刻确认的仓库来源摘要
+ * @returns {Promise<{total: number, repo: string | null}>}
+ */
+export async function owner(ctx, repo) {
+  const store = await storeOf(repo === null || repo === undefined ? ctx : { ...ctx, repo });
+  const total = await logCount(store);
+  if (!total) return { total, repo: null };
+  const bound = await repoGet(store);
+  if (bound !== null || !repo) return { total, repo: bound };
+  return { total, repo: await withProjectLock(ctx.stateDir, ctx.projectId, lock => repoBind(store, lock, repo)) };
+}
+
 const RECALL_REGEX_MS = 2000;
 const logLine = ({ id, date, text }) => `#${id} ${date} ${text}`;
 const rawLines = async (store, lo, hi) => (await logSlice(store, lo, hi)).map(logLine);
@@ -237,6 +258,9 @@ export async function wake(ctx, { part = 1, snapshot } = {}) {
 /**
  * 追加一条记忆。写操作，整体在项目锁内。
  * 文本先过 checkText(text, sizes.entryChars)；日期取 ctx.now 的本机日期（YYYY-MM-DD，本机时区）。第一条记忆顺带建出记忆目录。
+ * 给了 ctx.repo 时（调用方本次已确认的来源），归属在条目之前原子发布：日志可见时归属必已可见，换 origin 后
+ * 别的仓不能认领或续写；归属发布中断则条目还没写（可安全重记），空库留下的孤儿归属无人认领（条数为 0 时
+ * 读取端不看归属）。没给就不绑定。
  * 结果 { id, date, total, nap? }：id 是这条记忆的编号，total = id + 1，nap 是按 T = id + 1 算的下一个待压缩块（没有就不带）。
  * 同一项目的并发调用拿到的 id 恰为连续整数，不重复、不跳号。
  * @param {Context} ctx
@@ -250,6 +274,13 @@ export async function note(ctx, { text } = {}) {
   return lockedWrite(ctx, async (lock, markCommitted) => {
     const store = await storeOf(ctx, lock);
     const entry = checkText(text, store.sizes.entryChars);
+    if (ctx.repo) {
+      const bound = await repoBind(store, lock, ctx.repo); // 归属先于条目落盘：日志可见时归属必已可见
+      if (bound !== ctx.repo) {
+        // 既有归属（含条目未写时留下的）与本次确认的不同：不写入，原件保留，不自动改归属。
+        throw fail('repo_mismatch', `这份日志的归属已确认为另一个 Git 仓库来源，与本次确认的不同：这次没有写入，原件保留；把目录的 origin 改回原来的即恢复，或在它所在机器的 memory.retired 停用这份`);
+      }
+    }
     const date = localDate(ctx.now);
     const id = await logAppend(store, lock, date, entry);
     markCommitted({ id });

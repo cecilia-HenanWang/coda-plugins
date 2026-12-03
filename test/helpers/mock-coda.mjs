@@ -207,6 +207,14 @@ export function createMockCoda({ plugin = {}, settings = {}, records = [], proto
     async settled() {
       while (handling.size) await Promise.allSettled([...handling]);
     },
+    // 只给测试用：宿主侧修改一条记录的 spec/status，不触发任何监听（模拟宿主已改、同步或通知未达）。
+    amend(kind, id, change, owner = TEST_OWNER) {
+      const one = of(kind).get(place(owner, id));
+      if (!one) throw new Error(`没有记录 ${kind}/${id}`);
+      change(one.spec ??= {}, one);
+      one.version = String(++version);
+      return structuredClone(one);
+    },
     close() {
       for (const one of [handlers, selfHandlers, streams, services]) one.clear();
       listeners.clear(); watching.clear();
