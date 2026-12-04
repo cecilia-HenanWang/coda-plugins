@@ -218,6 +218,11 @@ coda#3130。出借端：授权、定向目录、好友桥、撤权，在好友�
   - 只接本机 Coda 自己（会话配置组件）的调用：宿主给的 `ctx.caller` 查询时恰为 `{ machine: 本机 ID, parent: 本网关记录 }`、开流时恰为 `{ machine: 本机 ID }`（本机 ID 取自网关记录的 `owner`）；带 `plugin`、`local`、`device`、`friend`、别的 `parent` 或别台 `machine` 的一律 `forbidden`。
 - **新旧版本**：表里有 Agent 类的行时 `grants.json` 的 `v` 是 3，旧版把它当损坏、停止准入（同 v1→v2）；已有的 v1、v2 表照读。远程执行一侧的授权列表、准入与撤销都看不见 Agent 类的行。
 
+### 工作目录驱动
+
+`agentWorkspaceDriver` 声明本插件支持目录镜像的 Agent 和驱动入口。采用目录镜像的连接两端各起一个驱动，使用宿主为当次会话选定的工作目录。
+驱动计算增量、应用回传，并在冲突时保留候选文件。Shell 的审批与进程生命周期仍由该会话所在的 Coda 后端负责。
+
 ## 社交网关
 
 签名写入与记录查询全部透传 `coda/accord@1`，网关自己没有第二份目录库。本机网关记录（`friends/social@1`，key `local`）的 `status` 给出作者、证书状态（`no_identity` / `needs_cert` / `active`）、好友数、待发数与暂停的 kind。
