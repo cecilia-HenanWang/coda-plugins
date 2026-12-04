@@ -165,7 +165,7 @@ test('the bridge protocol is valid, exposes its ACP streams to friends, and uses
     assert.deepEqual(bare(stream.input), bare(own.input), name);
   }
   assert.deepEqual(definition.permissions['mcp-local'].streams, ['mcp-local']);
-  assert.deepEqual(manifest.contributes.friendStreams, [{ kind: BRIDGE, streams: [...streams, 'mcp'] }]);
+  assert.deepEqual(manifest.contributes.friendStreams, [{ kind: 'friends/session-share@1', streams: ['share'] }, { kind: BRIDGE, streams: [...streams, 'mcp'] }]);
   assert.ok(manifest.contributes.protocolImplementations.includes(BRIDGE));
   assert.ok(manifest.contributes.reservedAccordKinds.includes(KIND_AGENTS));
   assert.deepEqual(manifest.uses[AGENT], ['read', 'lend']);

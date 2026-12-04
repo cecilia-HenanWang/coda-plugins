@@ -4,7 +4,7 @@
   "displayName": "好友",
   "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
   "icon": { "symbol": "person.2.fill", "color": "blue" },
-  "version": "0.20.1",
+  "version": "0.21.0",
   "categories": [
     "Skills 与工具"
   ],
@@ -24,8 +24,11 @@
       "read",
       "publish",
       "manage",
-      "friend-streams"
+      "friend-streams",
+      "friend-shares"
     ],
+    "coda/thread@1": ["read"],
+    "coda/session@1": ["read"],
     "coda/machine@1": [
       "read"
     ],
@@ -54,10 +57,22 @@
           "page"
         ],
         "icon": "person.2.fill",
+        "handles": ["shared-sessions"],
         "frame": "document"
       }
     ],
     "protocols": [
+      {
+        "name": "friends/session-share@1",
+        "title": "好友共享会话",
+        "operations": {},
+        "spec": { "type": "object", "additionalProperties": false },
+        "status": { "type": "object", "additionalProperties": false },
+        "streams": {
+          "read": { "shape": "http", "subprotocol": "coda-shared-session/1", "input": { "type": "object", "additionalProperties": true } },
+          "share": { "shape": "http", "subprotocol": "coda-shared-session/1", "input": { "type": "object", "additionalProperties": true } }
+        }
+      },
       {
         "name": "friends/social@1",
         "title": "好友社交网关",
@@ -345,6 +360,7 @@
     "protocolImplementations": [
       "friends/social@1",
       "friends/machine@1",
+      "friends/session-share@1",
       "friends/agent-bridge@1",
       "coda/agent-gateway@1"
     ],
@@ -355,13 +371,15 @@
       "remote-exec/machine@1"
     ],
     "friendStreams": [
+      { "kind": "friends/session-share@1", "streams": ["share"] },
       { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out", "attachment-in", "file-out", "mcp"] }
     ],
     "reservedAccordKinds": [
       "friends/rpc-grant",
       "friends/rpc-call",
       "friends/rpc-answer",
-      "friends/rpc-agents"
+      "friends/rpc-agents",
+      "friends/session-read"
     ]
   },
   "license": "MIT",
