@@ -2,8 +2,11 @@
   "name": "@coda-console/kimi",
   "id": "kimi",
   "displayName": "Kimi Code",
-  "description": "Kimi Code Agent：Coda 的入口在运行机的 kimi acp 与 Coda 之间转发，读 Kimi 的会话文件报出后台命令与子 Agent；资源页的「Kimi」面板显示账号与额度，可从 Coda 安装和登录。",
-  "version": "1.2.3",
+  "description": "用 Kimi Code 跑会话",
+  "version": "1.8.2",
+  "engines": {
+    "coda": 38
+  },
   "categories": [
     "Agent"
   ],
@@ -20,8 +23,11 @@
         "modes": {
           "title": "审批模式",
           "unset": "人工审批",
+          "manual": "default",
           "auto": "auto",
-          "full": "yolo"
+          "full": "yolo",
+          "safe": ["plan"],
+          "default": "manual"
         },
         "skillsDir": ".agents/skills",
         "configFiles": [
@@ -30,23 +36,30 @@
         "setupHint": "请在「资源」里为运行机添加 Kimi。"
       }
     ],
-    "panels": [
+    "protocolImplementations": [
       {
-        "id": "account",
-        "title": "Kimi",
-        "command": "node \"$CODA_PLUGIN_PATH/scripts/panel.mjs\"",
-        "maxAge": "PT5M",
-        "signIn": {
-          "command": "exec sh \"$CODA_PLUGIN_PATH/scripts/login.sh\"",
-          "installed": "test -x \"$HOME/.kimi-code/bin/kimi\" || command -v kimi >/dev/null",
-          "install": "exec sh \"$CODA_PLUGIN_PATH/scripts/install.sh\"",
-          "note": "登录保存在这台机器的 Kimi CLI 里，由它自己续期。"
+        "kind": "coda/resource@1",
+        "commands": {
+          "sign-in": "scripts/sign-in.mjs",
+          "install": "scripts/install.mjs"
         }
       }
     ],
-    "setup": {
-      "command": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/setup.mjs\""
-    }
+    "records": [
+      {
+        "kind": "coda/resource@1",
+        "command": "scripts/resource.mjs"
+      }
+    ],
+    "tools": {
+      "kimi": {
+        "find": ["~/.kimi-code/bin/kimi", "kimi"],
+        "minimum": "2.1.1",
+        "version": ["--version"],
+        "install": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/install.mjs\""
+      }
+    },
+    "agentTools": { "kimi": ["kimi"] }
   },
   "license": "MIT",
   "repository": {

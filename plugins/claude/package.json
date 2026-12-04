@@ -2,14 +2,17 @@
   "name": "@coda-console/claude",
   "id": "claude",
   "displayName": "Claude",
-  "description": "Claude SDK Agent：Coda 基于 Claude Agent SDK 写的 ACP 入口，一个进程一个 SDK 会话；资源页的「Claude」面板显示会话报告的额度，可从 Coda 登录。",
-  "version": "1.7.9",
+  "description": "用 Claude Agent SDK 跑会话",
+  "version": "1.22.2",
+  "engines": {
+    "coda": 28
+  },
   "categories": [
     "Agent"
   ],
   "dependencies": {
-    "@agentclientprotocol/sdk": "1.4.0",
-    "@anthropic-ai/claude-agent-sdk": "0.3.312"
+    "@agentclientprotocol/sdk": "2.6.0",
+    "@anthropic-ai/claude-agent-sdk": "0.3.333"
   },
   "contributes": {
     "agents": [
@@ -22,9 +25,16 @@
         "command": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/agent/entry.mjs\"",
         "modes": {
           "title": "审批模式",
-          "unset": "人工审批",
+          "unset": "Agent 默认",
+          "note": "未选择时从人工审批开始；Claude 自己切换的模式保持不变。",
+          "manual": "default",
           "auto": "auto",
-          "full": "bypassPermissions"
+          "full": "bypassPermissions",
+          "safe": [
+            "plan",
+            "dontAsk"
+          ],
+          "default": "manual"
         },
         "skillsDir": ".claude/skills",
         "configFiles": [
@@ -60,16 +70,74 @@
         }
       }
     },
-    "panels": [
+    "protocolImplementations": [
       {
-        "id": "limits",
-        "title": "Claude",
-        "command": "node \"$CODA_PLUGIN_PATH/scripts/panel.mjs\"",
-        "signIn": {
-          "command": "exec node \"$CODA_PLUGIN_PATH/scripts/login.mjs\"",
-          "installed": "node \"$CODA_PLUGIN_PATH/scripts/login.mjs\" --installed",
-          "input": "authorizationCode",
-          "note": "登录保存在这台机器上，供 Claude SDK 使用；额度在会话运行后出现。这台机器若已配置 OAuth token、API key 或云服务商，会话仍优先用那些配置。"
+        "kind": "coda/resource@1",
+        "commands": {
+          "sign-in": "scripts/sign-in.mjs"
+        }
+      },
+      "claude/friend-runtime@1"
+    ],
+    "records": [
+      {
+        "kind": "coda/resource@1",
+        "command": "scripts/resource.mjs"
+      }
+    ],
+    "protocols": [
+      {
+        "name": "claude/friend-runtime@1",
+        "title": "Claude 好友借用运行时",
+        "spec": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "status": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "operations": {
+          "forget": {
+            "input": {
+              "type": "object",
+              "properties": {
+                "grant": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+                }
+              },
+              "required": [
+                "grant"
+              ],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {},
+              "additionalProperties": false
+            }
+          }
+        },
+        "streams": {
+          "session": {
+            "shape": "http",
+            "subprotocol": "coda-claude-acp/1", "input": { "type": "object", "properties": {}, "additionalProperties": false }
+          }
+        },
+        "permissions": {
+          "session": {
+            "title": "启动和关闭受限的 Claude 好友借用会话",
+            "read": true,
+            "operations": [
+              "forget"
+            ],
+            "streams": [
+              "session"
+            ]
+          }
         }
       }
     ]
@@ -87,6 +155,16 @@
     ".coda",
     "agent",
     "scripts",
-    "icons"
-  ]
+    "icons",
+    "friend-runtime.mjs"
+  ],
+  "main": "friend-runtime.mjs",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "optionalUses": {
+    "friends/agent-bridge@1": [
+      "mcp-local"
+    ]
+  }
 }

@@ -1,8 +1,10 @@
-// Native OpenCode 2 plugin, loaded only through this ACP process's inline config. Public plugin API, checked with 2.1.4.
+// Native OpenCode 2 plugin, loaded only through this ACP process's inline config. Public plugin API, checked with 2.1.4 and 2.4.3
+// (`permission.hook('evaluate')` gets `{ sessionID, agent?, action, resources, effect, message? }` and sets `effect`).
 // ACP omits shell events. Subscribe before exposing the tool hook; acknowledge registration before the shell tool can
 // return to ACP, so a fast prompt response cannot make Coda retire an apparently idle process.
 import { createConnection } from 'node:net';
 import { createInterface } from 'node:readline';
+import { MANUAL, manualAllows } from '../agent/modes.mjs';
 
 const events = new Set(['shell.created', 'shell.exited', 'session.created', 'session.inbox.enqueued',
   'session.inbox.delivered', 'session.inbox.cancelled', 'session.execution.started', 'session.execution.succeeded',
@@ -90,6 +92,14 @@ export default {
     const instructions = await ctx.session.hook('context', event => {
       if (event.tools.shell) event.tools.shell.description += ' For a finite background job, use background=true and keep the actual command in the foreground inside that shell. Do not add nohup, disown, or &; the completion notification tracks the shell, not detached descendants.';
     });
-    return async () => { await hook.dispose(); await instructions.dispose(); abort.abort(); socket.destroy(); lines.close(); await pump; };
+    // `coda-manual` asks about all but reading, yet a project's saved approval (made in any agent) turns an ask into an allow
+    // after the agent's rules. Ask again for what the mode itself does not allow; a deny is never touched.
+    const permissions = await ctx.permission.hook('evaluate', async event => {
+      if (event.effect !== 'allow' || manualAllows(event.action, event.resources)) return;
+      let agent = event.agent;
+      try { agent ??= (await ctx.session.get({ sessionID: event.sessionID }))?.agent; } catch { return; }
+      if (agent === MANUAL) event.effect = 'ask';
+    });
+    return async () => { await hook.dispose(); await instructions.dispose(); await permissions.dispose(); abort.abort(); socket.destroy(); lines.close(); await pump; };
   },
 };

@@ -1,10 +1,15 @@
 // From Coda's backend/test/codex-accounts.test.mjs at 9ffb9911, as plain node:test: its cases of the bridge alone. The bridge
-// with codex-accounts' source and a Codex CLI is in codex-accounts/accounts.test.mjs.
+// with the managed accounts and a Codex CLI is in multiple-accounts.test.mjs.
 // The codex plugin's account bridge (agent/accounts.mjs): between codex-acp and the app-server, it signs Codex in to the
-// account the source plugged into `account-source` chooses, at a session's boundaries.
+// account its source (with「多账号」on, the managed accounts) chooses, at a session's boundaries.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { startAccountBridge } from '../../../plugins/codex/agent/accounts.mjs';
 
@@ -73,6 +78,34 @@ test('the bridge switches within the same process and thread, defers busy turns,
   await f.send('turn/start', { threadId: 'same-thread' }, 'retry');
   assert.ok(f.sent.some(m => m.id === 'retry'));
   assert.deepEqual(f.logins, ['a', 'b', 'a']);
+});
+
+// codex-acp 1.12 starts a review, a compaction and a goal through native entry points of their own: each sets the model to
+// work, so each takes the chosen account first, as a turn does, and none goes out on the one before.
+test('a review, a compaction and a goal on an idle thread switch to the chosen account first, and are refused when it cannot be taken', async t => {
+  const f = await bridgeFixture(t, 'a');
+  const native = [['review/start', { threadId: 'idle', target: { type: 'uncommittedChanges' } }], ['thread/compact/start', { threadId: 'idle' }],
+    ['thread/goal/set', { threadId: 'idle', objective: 'ship it' }]];
+  const expected = ['a'];
+  for (const [i, [method, params]] of native.entries()) {
+    const next = i % 2 ? 'a' : 'b';
+    f.choose(next); await f.send(method, params, `${method}-switched`);
+    expected.push(next);
+    assert.deepEqual(f.logins, expected, `${method} signs in to the account chosen while the thread was idle`);
+    assert.ok(f.sent.some(m => m.id === `${method}-switched`));
+  }
+  for (const [method, params] of native) {
+    f.choose('gone'); await f.send(method, params, `${method}-gone`);
+    assert.match(error(f, `${method}-gone`).message, /^没能换到所选的 Codex 账号：账号来源没有答复/);
+    assert.ok(!f.sent.some(m => m.id === `${method}-gone`), `${method} is not sent when the source does not answer`);
+  }
+  f.hooks.login = async () => { throw Error('private failure'); };
+  for (const [method, params] of native) {
+    f.choose('a'); await f.send(method, params, `${method}-failed`);
+    assert.match(error(f, `${method}-failed`).message, /^没能换到所选的 Codex 账号 a：private failure/);
+    assert.ok(!f.sent.some(m => m.id === `${method}-failed`), `${method} never goes out on the account before`);
+  }
+  assert.deepEqual(f.logins, expected);
 });
 
 test('legacy null leaves auth alone; every selected identity is explicitly handed in, including a legacy native ID', async t => {
@@ -220,3 +253,53 @@ for (const outcome of ['release', 'fail']) {
     assert.equal(f.sent.some(m => m.id === 'renew'), false);
   });
 }
+
+// The bridge as a process, over a real child standing in for Codex's native program (`fake`, a script of its own): how it
+// ends is how the child ended. `ready` on stderr says the bridge has started and its signal handlers are in place. The
+// managed accounts' lock library is loaded, as it is once a lock has been taken: its exit handlers listen for signals too.
+const bridgeDir = mkdtempSync(join(tmpdir(), 'codex-bridge-'));
+process.on('exit', () => rmSync(bridgeDir, { recursive: true, force: true }));
+const bridgeScript = join(bridgeDir, 'bridge.mjs');
+writeFileSync(bridgeScript, `
+import { runAccountBridge } from ${JSON.stringify(pathToFileURL(new URL('../../../plugins/codex/agent/accounts.mjs', import.meta.url).pathname).href)};
+import { AppServer } from ${JSON.stringify(pathToFileURL(new URL('../../../plugins/codex/scripts/app-server.mjs', import.meta.url).pathname).href)};
+import { createRequire } from 'node:module';
+createRequire(${JSON.stringify(new URL('../../../plugins/codex/package.json', import.meta.url).pathname)})('proper-lockfile');
+const command = JSON.parse(process.argv[2]);
+runAccountBridge({ source: { close() {} }, makeServer: options => new AppServer({ ...options, command }) });
+process.stderr.write('ready\\n');
+`);
+const node = code => [process.execPath, '-e', code];
+const waiting = 'setInterval(() => {}, 1000)';
+function runBridge(command) {
+  const child = spawn(process.execPath, [bridgeScript, JSON.stringify(command)], { stdio: ['pipe', 'pipe', 'pipe'] });
+  let stderr = '';
+  const ready = new Promise(resolve => child.stderr.on('data', chunk => { stderr += chunk; if (stderr.includes('ready')) resolve(); }));
+  const ended = new Promise(resolve => child.on('exit', (code, signal) => resolve({ code, signal })));
+  return { child, ready, ended, stderr: () => stderr };
+}
+
+for (const [name, command, expected] of [
+  ['killed by SIGKILL', node("process.kill(process.pid, 'SIGKILL')"), { code: null, signal: 'SIGKILL' }],
+  ['terminated by SIGTERM', node("process.kill(process.pid, 'SIGTERM')"), { code: null, signal: 'SIGTERM' }],
+  ['exiting with code 7', node('process.exit(7)'), { code: 7, signal: null }],
+  ['exiting with code 0', node('process.exit(0)'), { code: 0, signal: null }],
+  ['not starting at all', [join(bridgeDir, 'missing-codex')], { code: 1, signal: null }],
+]) {
+  test(`the bridge process ends as its app-server did: ${name}`, async () => {
+    const bridge = runBridge(command);
+    assert.deepEqual(await bridge.ended, expected);
+    if (name === 'not starting at all') assert.match(bridge.stderr(), /Codex 无法启动：ENOENT/);
+  });
+}
+
+test('the bridge process closing on its client going away or being told to stop is a normal end, not its app-server failing', async () => {
+  const closed = runBridge(node(waiting));
+  await closed.ready; closed.child.stdin.end();
+  assert.deepEqual(await closed.ended, { code: 0, signal: null });
+  for (const signal of ['SIGTERM', 'SIGINT']) {
+    const stopped = runBridge(node(waiting));
+    await stopped.ready; stopped.child.kill(signal);
+    assert.deepEqual(await stopped.ended, { code: 0, signal: null }, signal);
+  }
+});

@@ -5,15 +5,17 @@ description: 宿主资源插件的名额怎么用：会话里用 run-held 执行
 
 # 宿主资源的名额
 
-这台机器的 Coda 后端实例有一组名额（并发组 `host`，容量是插件设置「名额数」），Xcode 构建、Apple 模拟器和项目要求排队的命令共用。
+这台机器的 Coda 后端实例有一组名额（并发组 `host`，容量是插件设置「名额数」，写在插件给出的组记录里，整台后端只有这一个值），Xcode 构建、Apple 模拟器和项目要求排队的命令共用。
 
 ## 会话里
 
 - Xcode 构建、用 Apple 模拟器的命令、会调用 `host-sim` 的项目脚本，不直接跑：用 `workflow_run` 调用能力 `run-held`，
-  `inputs` 给 `command`（整条命令，由 `$SHELL -c` 执行）与 `cwd`（绝对路径，一般是你的工作目录），用模拟器另给 `what` 为 `模拟器`。
-- 总时限从取得名额、进入执行步骤开始计时，不含排队：`what=模拟器` 默认 60 分钟，其余默认 600 分钟。
+  `inputs` 给 `command`（整条命令，由 `$SHELL -c` 执行）与 `cwd`（绝对路径，一般是你的工作目录），用模拟器另给 `what` 为 `模拟器`。命令只在这台排队、在这台跑。
+- 总时限从命令启动开始计时，不含排队：`what=模拟器` 默认 60 分钟，其余默认 30 分钟。
   长批次在 `inputs` 显式给 `timeoutMinutes: 120` 等正数调高（最多 1440 分钟；0 按种类默认）。
-  超时由引擎取消整组进程，另给 5 分钟清理宽限再释放名额，不按日志增长判断卡死。
+  超时由 run-held 停下整组进程（先 TERM，5 分钟后 KILL），收尾后才释放名额。
+- `idleMinutes` 默认 10 分钟，从命令启动起，stdout 或 stderr 每次有新输出就重新计时；连续到限无输出即失败，先向整组进程发送 TERM（连同命令另起进程组的子进程，如 `swift build` 的编译器），最多留 5 分钟收尾。可在 `inputs` 设 `idleMinutes: 30` 调高，或 `idleMinutes: 0` 关闭（总时限仍生效）。失败结果与会话通知区分「执行超过总时限」「N 分钟无输出」「命令非零退出（退出码 N）」；输出 `failure_reason` 记录原因。
+
 - 排队与执行由 Coda 管：结束得快就随这次调用返回结果，否则结果之后送回会话；调用先返回了，命令照常执行，要停用 `workflow_cancel`。
   命令失败这次调用也失败，结果带着输出的末尾，`exit_code` 是命令的退出码。
 - 原生子 Agent 不能调用 `run-held`：把这一步交回主 Agent，或由主 Agent 用 `spawn` 派一个 Coda 子会话。
@@ -30,6 +32,12 @@ description: 宿主资源插件的名额怎么用：会话里用 run-held 执行
   ```
 
 - 步骤里再调 `host-sim` 会沿用这份名额；没占着组 `host` 的步骤调用 `host-sim` 会被拒绝。
+
+## 无人值守构建
+
+会话和流程里的命令无人值守，任何钥匙串授权框都没人点。项目构建脚本须让 SwiftPM 不读钥匙串：`xcodebuild` 加 `-packageAuthorizationProvider netrc`，`swift build/run/test/package` 加 `--disable-keychain`。签名按 `apple-signing` skill 使用私钥文件，不经钥匙串。
+
+run-held 因无输出或总时限失败时，失败原因里如果带钥匙串授权框提示，就先处理授权框或改构建脚本。
 
 ## 项目脚本经 host-sim 排队
 

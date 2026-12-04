@@ -2,14 +2,25 @@
 // the child process's inline config. OpenCode lists, selects and resumes their models itself; the machine's own providers and
 // config files stay as they are.
 import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { parseTree } from 'jsonc-parser';
+import { parse as parseJsonc, parseTree } from 'jsonc-parser';
 import { lastListed } from './last-listed.mjs';
 
 export const SETTING = 'opencode.modelProviders';
 const packages = { 'openai-completions': '@ai-sdk/openai-compatible', 'openai-responses': '@ai-sdk/openai', 'anthropic-messages': '@ai-sdk/anthropic' };
 const log = text => process.stderr.write(`[opencode-agent] ${text}\n`);
 const parse = text => { try { return JSON.parse(text || '{}'); } catch { return {}; } };
+
+// The resource reference (`coda://<接口种类>/<UUID>`) of the model service an address Coda injected is, from its
+// `…/resources/<接口种类>/<UUID><路径>` (Coda's docs/plugins.md「模型服务」); null for an address of another shape.
+export function serviceReference(url) {
+  let path;
+  try { path = new URL(url).pathname; } catch { return null; }
+  const found = /^\/resources\/(openai-completions|openai-responses|anthropic-messages|openai-speech)\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/|$)/i.exec(path);
+  return found ? `coda://${found[1]}/${found[2].toLowerCase()}` : null;
+}
 
 // The services chosen, in the order chosen. One not on this machine, speaking an API OpenCode is not given, or whose key
 // cannot be read is left out.
@@ -54,6 +65,13 @@ async function askModels({ api, url, key }, fetcher) {
 }
 
 const positive = value => Number.isSafeInteger(value) && value > 0;
+const firstPositive = (...values) => values.find(positive);
+function limits(model) {
+  const context = firstPositive(model.context_length, model.context_window, model.max_model_len, model.max_input_tokens) ?? 128000;
+  const output = firstPositive(model.max_output_tokens, model.max_completion_tokens, model.max_tokens, model.max_output_length)
+    ?? Math.min(16384, Math.max(1, Math.floor(context / 2)));
+  return { context, output };
+}
 export function serviceProvider(service, models) {
   const url = service.url.replace(/\/+$/, '');
   return {
@@ -63,10 +81,11 @@ export function serviceProvider(service, models) {
     options: { baseURL: service.api === 'anthropic-messages' && !url.endsWith('/v1') ? `${url}/v1` : url, apiKey: service.key ?? 'none' },
     models: Object.fromEntries(models.map(model => [model.id, {
       name: model.id,
-      // /models commonly has no limits. OpenCode's default of zero would compact immediately; use conservative limits
-      // unless the service supplies them. Do not guess image support or reasoning settings from a model's name.
-      limit: { context: positive(model.context_length) ? model.context_length : 32768,
-        output: positive(model.max_output_tokens) ? model.max_output_tokens : 4096 },
+      // /models often omits limits. OpenCode's default of zero would compact immediately, and a context under 32000 or so
+      // makes OpenCode reserve a fixed 16000 tokens (leaving ~16.7k at 32768, less than the prompt and tools take), so
+      // fall back to 128000 / 16384, in line with current coding models. Any valid limit the service gives is kept as is;
+      // a fallback output is never above half the context. Do not guess image support or reasoning from a model's name.
+      limit: limits(model),
     }])),
   };
 }
@@ -113,6 +132,27 @@ export function inlineConfig(env) {
     const name = `CODA_OPENCODE_CONFIG_${randomUUID().replaceAll('-', '_')}`;
     return { ...env, ...variables, [name]: updated, OPENCODE_CONFIG_CONTENT: `{env:${name}}` };
   } };
+}
+
+// A whole value of the inline config that is an `{env:…}` or `{file:…}` template, as the config's keys that Coda adds to
+// are read: `value` is its text with the first pass of env done, `variable` the env template that gave it, `file` the
+// `{file:…}` it is. Env in a file's path expands once, before the file is read; one supplied by an env value already has.
+export function templateValue(inline, env, key, empty) {
+  const source = inline.config.get(key) ?? empty, variable = /^\{env:([^}]+)\}$/.exec(source);
+  const value = variable ? env[variable[1]] || '' : !inline.envExpanded && source.startsWith('{file:')
+    ? source.replace(/\{env:([^}]+)\}/g, (_, name) => env[name] || '') : source;
+  return { value, variable, file: /^\{file:([^}]+)\}$/.exec(value.trim()) };
+}
+
+// What OpenCode substitutes for a file reference: the file's trimmed contents, escaped as a JSON string's (not a JSON
+// include), then parsed with the rest. The value, or undefined if that is not valid JSONC. A file that cannot be read
+// substitutes empty. Templates in the file get no second pass.
+export function fileValue(file, env, cwd) {
+  const path = file.startsWith('~/') ? join(env.HOME || homedir(), file.slice(2)) : resolve(cwd, file);
+  let text;
+  try { text = readFileSync(path, 'utf8'); } catch { text = ''; }
+  const errors = [], value = parseJsonc(JSON.stringify(text.trim()).slice(1, -1), errors, { allowTrailingComma: true });
+  return errors.length ? undefined : value;
 }
 
 function inlineProvider(env, id, provider) {

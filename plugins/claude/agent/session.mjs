@@ -2,18 +2,21 @@
 // (docs/agent-protocol.md). Coda's prompts go into the query's input; a prompt is answered by the native result that names
 // its input. What Claude says, its tools and their results, its settings, its title and its usage become session updates;
 // what it keeps going beside a turn, waits (waits.mjs); what it asks, permission requests and forms, withdrawn as the SDK
-// withdraws them. A turn Claude begins on its own is told by what it handles. The plan windows it reports go to the file
-// the plugin's「Claude」panel reads (limits.json in CODA_PLUGIN_STATE, limits.mjs), not to Coda's session. Chosen, a session
+// withdraws them. A turn Claude begins on its own is told by what it handles. The plan windows it reports are told to Coda
+// as `_coda/quota` (limits.mjs), not in the session's updates. Chosen, a session
 // that is to go on later is compacted before its cache expires, as the plugin's lifecycle process asks (compaction.mjs).
+// What the SDK sends that is not registered, and native tools not known, are told to Coda (registry.mjs).
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { agent, PROTOCOL_VERSION, RequestError } from '@agentclientprotocol/sdk';
-import { ClaudeSessionLimits, accountHash } from './limits.mjs';
+import { accountHash, localQuotaId, quotaWindows } from './limits.mjs';
 import { claudeFailure } from './errors.mjs';
 import { sdkEnvironment } from './auth.mjs';
-import { chosenServices, listedModels, serviceSettings } from './providers.mjs';
+import { sessionShell } from './session-shell.mjs';
+import { chosenServices, listedModels, serviceReference, serviceSettings } from './providers.mjs';
 import { SessionTitle } from './titles.mjs';
 import { MODEL_EFFORT, MODES, claudeModels, configOptions, reportedModel } from './models.mjs';
 import { permissionRequest } from './permissions.mjs';
@@ -21,6 +24,8 @@ import { toolCallFields, ToolCallCache } from './tools.mjs';
 import { elicitationForm, questionForm } from './questions.mjs';
 import { ClaudeWaits } from './waits.mjs';
 import { CacheUse } from './compaction.mjs';
+import { PromptUsage } from './usage.mjs';
+import { ASSISTANT_BLOCKS, MESSAGES, USER_BLOCKS, Unrecognized, messageName } from './registry.mjs';
 
 // The Claude Agent SDK this entry runs, as the handshake's `agentInfo` names it (Coda's protocol「Agent 版本」).
 const SDK = (() => {
@@ -42,12 +47,22 @@ const interrupted = m => ['interrupt', 'cancelled'].includes(m.stop_reason) || [
 const errorText = m => (m.errors?.length ? m.errors : [m.result || m.subtype]).join('\n');
 // The inputs a result names as taken in by its turn.
 const takenIn = m => m.user_message_uuids ?? (m.user_message_uuid ? [m.user_message_uuid] : []);
-// What a turn of the main thread says of itself in conversation: what Claude says, its tools' results, what it was woken by.
-// A compaction says none of it, nor does a subagent going on beside it, so that while one goes only these tell that a turn of
-// Claude's own has begun.
-const conversing = m => !m.parent_tool_use_id && (['assistant', 'stream_event'].includes(m.type)
-  || (m.type === 'user' && (!!m.origin || (Array.isArray(m.message?.content) && m.message.content.some(block => block?.type === 'tool_result')))));
+// What only a turn of the main thread that is not a compaction has: what it was woken by, its tools' results. A compaction
+// has neither, nor does a subagent going on beside it, so that while one goes only these tell that a turn of Claude's own
+// has begun. What Claude says can be either's (receive).
+const conversing = m => !m.parent_tool_use_id && m.type === 'user'
+  && (!!m.origin || (Array.isArray(m.message?.content) && m.message.content.some(block => block?.type === 'tool_result')));
 const failure = (message, code = -32603) => new RequestError(code, message);
+// A request for a session not running, with why (what ended it, `endReason`).
+const notRunning = reason => failure(`Claude 会话未在运行${reason ? `：${reason}` : ''}`, -32001);
+// An input refused before it went into the native session: nothing ran it, so Coda may send it again (docs/agent-protocol.md
+// 「原生会话已结束」: `session_ended`, `not_accepted`). A failure the error already names (a quota, a service) keeps its kind,
+// with `not_accepted` where the kind takes an input (not `auth_required`).
+const refused = error => {
+  const own = error.data?._meta?.coda?.failure;
+  const failure = !own ? { kind: 'session_ended', input: 'not_accepted' } : own.kind === 'auth_required' ? own : { ...own, input: 'not_accepted' };
+  return new RequestError(error.code ?? -32603, error.message, { _meta: { coda: { failure } } });
+};
 const denied = { behavior: 'deny', message: 'Coda 没有在请求结束前给出审批' };
 // A child session's output that comes before its task, kept until the task names that session: all of it, since what streamed
 // counts as said, a message's streamed pieces as one.
@@ -56,6 +71,8 @@ const CHUNKS = new Set(['agent_message_chunk', 'agent_thought_chunk']);
 const SAYING = new Set([...CHUNKS, 'tool_call', 'tool_call_update', 'plan']);
 // How many messages sent into a prompt (steer) may be waiting to be taken at once.
 const STEERING_LIMIT = 32;
+// The message types handled whatever their subtype (receive); a system message is handled by its subtype.
+const WHOLE = new Set(['assistant', 'user', 'stream_event', 'result', 'rate_limit_event']);
 
 class InputStream {
   queue = []; wake = null; ended = false;
@@ -69,51 +86,61 @@ class InputStream {
   }
 }
 
+const CONTROLLER_TOOLS = new Set(['read_file', 'write_file', 'bash'].map(name => `mcp__controller__workspace__${name}`));
+
 export class ClaudeSession {
   // `env`: what the SDK's process is started with; `onEnded`: the query ended without being closed; `now`: the clock what is
-  // told of the main thread's cache is read by.
-  constructor({ sdk, env = process.env, environment = sdkEnvironment, initializationTimeoutMs = 60_000, onEnded = () => {}, now }) {
+  // told of the main thread's cache, and of its wakeups' times, is read by.
+  constructor({ sdk, env = process.env, environment = sdkEnvironment, initializationTimeoutMs = 60_000, onEnded = () => {}, now, borrowed }) {
     Object.assign(this, { sdk, env, environment, initializationTimeoutMs, onEnded });
-    this.phase = 'new'; this.input = new InputStream(); this.prompts = new Map(); this.withdrawals = new Set();
+    this.phase = 'new'; this.input = new InputStream(); this.prompts = new Map(); this.withdrawals = new Map();
     // The messages sent into the prompt's turn not yet taken (steer), the prompt whose own turn ended before they were, how
     // the prompt ends once it is ending before they are taken (dropRest), and whether a native turn is going.
     this.steering = new Set(); this.held = null; this.ending = null; this.turning = false;
+    // The model chosen that the turn going runs as (system init): what its usage says it asked for on Claude's own models.
+    this.turnAsked = null;
+    // The models the turn's main thread said it ran on (its init, its own messages; never a subagent's), for that usage.
+    this.turnModels = new Set();
     // The model services chosen in Coda (providers.mjs), and the service's model the query runs on: null on Claude's own.
-    this.services = chosenServices(env); this.serviceModel = null;
-    this.models = []; this.commands = []; this.terminal = null; this.current = { mode: 'default', model: undefined, effort: null };
+    this.borrowed = borrowed;
+    this.services = borrowed ? [] : chosenServices(env); this.serviceModel = null;
+    this.models = []; this.commands = []; this.terminal = null; this.current = { mode: 'default', model: undefined, effort: null, ultracode: null };
     // Streamed text by API message, so that the complete message adds only what was not streamed; tool calls said.
     this.streams = new Map(); this.streamed = new Map(); this.tools = new ToolCallCache(); this.children = new Set(); this.early = new Map(); this.compaction = null;
     this.waits = new ClaudeWaits({ say: (params, sessionId = this.sessionId) => this.notify('_coda/wait', { sessionId, ...params }),
-      going: () => this.prompts.size > 0 || this.waits.handling, registered: sessionId => this.registered(sessionId) });
+      going: () => this.prompts.size > 0 || this.waits.handling, registered: sessionId => this.registered(sessionId), now });
     // What is told of the main thread's cache (compaction.mjs); while a compaction Coda asked for goes, its input and answer; and
     // what the native turn going said of compacting (its boundary, its failure, its command's output), the compaction's once
     // that turn's result names its input.
     this.cacheUse = new CacheUse({ now }); this.compacting = null; this.turnCompaction = {};
+    // What the main thread said in a turn opened while that compaction goes, until it is told whose the turn is (receive).
+    this.aside = [];
+    // The native loop's state as the SDK last said it (session_state_changed: running, requires_action, idle), never as the
+    // waits would have it; null where not known: before it says, in a query started or moved to, once the session ends.
+    this.execution = null;
+    // What the prompts use, from the SDK's cumulative modelUsage (usage.mjs): told in the prompt's response as `usage`.
+    this.usage = new PromptUsage();
+    this.unrecognized = new Unrecognized(params => this.notify('_coda/unrecognized', { sessionId: this.sessionId, ...params }));
   }
   connect(stream) {
     this.connection = agent({ name: 'coda-claude' })
-      .onRequest('initialize', () => ({ protocolVersion: PROTOCOL_VERSION, agentInfo: SDK ? { name: 'claude-agent-sdk', version: SDK } : { name: 'coda-claude', version: '1' },
-        agentCapabilities: { loadSession: true, sessionCapabilities: { additionalDirectories: {}, systemPrompt: {} }, _meta: { coda: { waits: {}, compact: {} } } },
-        _meta: { steering: { supported: true } } }))
-      // The SDK's own reading of these drops what its schema does not name, `systemPrompt` among them: they are read as sent.
+      .onRequest('initialize', params => params ?? {}, ({ params }) => {
+        this.unrecognized.taken = !!params.clientCapabilities?._meta?.coda?.unrecognized;
+        return { protocolVersion: PROTOCOL_VERSION, agentInfo: SDK ? { name: 'claude-agent-sdk', version: SDK } : { name: 'coda-claude', version: '1' },
+          agentCapabilities: { loadSession: true, sessionCapabilities: { additionalDirectories: {}, systemPrompt: {} }, _meta: { coda: { waits: {}, compact: {}, sessionState: {} } } },
+          _meta: { steering: { supported: true } } };
+      })
+      // Read these requests as sent: the SDK's own parsers drop fields its schema does not name.
       .onRequest('session/new', params => params ?? {}, ({ params }) => this.open(params))
       .onRequest('session/load', params => params ?? {}, ({ params }) => this.open(params, params.sessionId))
       .onRequest('session/set_config_option', ({ params }) => this.configure(params.configId, params.value))
       .onRequest('session/set_mode', async ({ params }) => { await this.configure('mode', params.modeId); return {}; })
       .onRequest('session/prompt', ({ params }) => this.prompt(params))
       .onRequest('_session/steering', params => params ?? {}, ({ params }) => this.steer(params))
-      .onNotification('session/cancel', ({ params }) => {
-        if (params.sessionId !== this.sessionId) return;
-        // While the session moves to another query there is none to interrupt: the turn waiting on the move is stopped there.
-        if (this.rerouting) this.cancelling = true;
-        // Messages sent into the turn and not taken yet (steer) are stopped with it: else Claude Code would run them after.
-        if (this.steering.size) this.dropRest({ stopReason: 'cancelled' });
-        // Prompts waiting behind a compaction Coda asked for have not begun: they are dropped with it, else they would run after.
-        else if (this.compacting && this.prompts.size) this.dropQueued();
-        else void this.query?.interrupt().catch(() => {});
-      })
+      .onNotification('session/cancel', ({ params }) => this.cancel(params))
       .onRequest('_coda/wait/stop', params => params, ({ params }) => this.stopWait(params))
       .onRequest('_coda/session/compact', params => params ?? {}, ({ params }) => this.compact(params))
+      .onRequest('_coda/session/state', params => params ?? {}, ({ params }) => this.sessionState(params))
       .connect(stream);
     this.client = this.connection.client;
     return this.connection;
@@ -145,14 +172,15 @@ export class ClaudeSession {
     const instructions = sessionInstructions(systemPrompt);
     this.phase = 'starting';
     try {
-      const dir = await realpath(cwd);
+      const dir = await realpath(this.borrowed?.directory ?? cwd);
       if (!(await stat(dir)).isDirectory()) throw failure('cwd 不是目录', -32602);
       if (resume && !await this.sdk.getSessionInfo(resume, { dir })) throw failure('原生 Claude 会话不存在', -32002);
-      const environment = await this.environment(this.env);
+      const environment = this.borrowed ? { ...this.env } : await this.environment(this.env);
       if (this.phase !== 'starting') throw failure('Claude 会话在启动时已关闭', -32001);
       this.sessionId = resume ?? randomUUID(); this.cwd = dir;
-      // Coda's servers are stdio ones; the SDK keys them by name.
-      const servers = Object.fromEntries(mcpServers.filter(server => typeof server.command === 'string').map(({ name, command, args = [], env = [] }) =>
+      const shell = this.borrowed ? null : sessionShell(this.env, dir);
+      // Coda's ordinary MCP servers use stdio. A borrowed session uses the launcher-owned loopback endpoint.
+      const servers = this.borrowed ? { controller: this.borrowed.server } : Object.fromEntries(mcpServers.filter(server => typeof server.command === 'string').map(({ name, command, args = [], env = [] }) =>
         [name, { command, args, ...(env.length ? { env: Object.fromEntries(env.map(variable => [variable.name, variable.value])) } : {}) }]));
       // What every query of the session starts with; a model of a chosen service runs in a query of its own (`reroute`).
       this.launch = {
@@ -164,10 +192,13 @@ export class ClaudeSession {
         // message would start a turn Coda cannot attribute. Continuing a native subagent is in-process and unaffected.
         settings: { crossSessionInbound: 'refuse' },
         includePartialMessages: true, forwardSubagentText: true, cwd: dir,
-        ...(Object.keys(servers).length ? { mcpServers: servers } : {}), ...(additionalDirectories.length ? { additionalDirectories } : {}),
+        ...(Object.keys(servers).length ? { extraArgs: { 'mcp-config': this.mcpConfig({ mcpServers: servers }) } } : {}), ...(additionalDirectories.length ? { additionalDirectories } : {}),
         // Identify Coda even when a parent supplied an SDK label (anthropics/claude-code#97074).
         // Claude Code reports running and idle only when asked: idle is what ends a task's wait.
-        env: { ...environment, CLAUDE_CODE_ENTRYPOINT: 'coda', CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' },
+        // Claude Code's own temp root (scratchpad, tasks) goes under the directory Coda reclaims with the session; older backends give none.
+        env: { ...environment, CLAUDE_CODE_ENTRYPOINT: 'coda', CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1',
+          ...(shell ? { CLAUDE_CODE_SHELL: shell } : {}),
+          ...(this.env.CODA_SESSION_TMP ? { CLAUDE_CODE_TMPDIR: this.env.CODA_SESSION_TMP } : {}) },
         // Stop supplies the complete list of scheduled wakeups. A CronCreate result alone cannot tell whether one was later
         // deleted or fired.
         hooks: { Stop: [{ hooks: [async input => {
@@ -179,17 +210,34 @@ export class ClaudeSession {
         onElicitation: (request, context) => this.elicitation(request, context),
         stderr: data => process.stderr.write(data),
       };
+      if (this.borrowed) {
+        const env = this.launch.env;
+        for (const name of Object.keys(env)) {
+          if (name.startsWith('CODA_') || name === 'CLAUDE_CODE_SHELL') delete env[name];
+        }
+        Object.assign(env, { ENABLE_CLAUDEAI_MCP_SERVERS: 'false' });
+        Object.assign(this.launch, {
+          tools: [], settingSources: [], allowDangerouslySkipPermissions: false,
+          allowedTools: [...CONTROLLER_TOOLS], permissionMode: 'dontAsk',
+          extraArgs: { ...this.launch.extraArgs, 'strict-mcp-config': null, 'disable-slash-commands': null },
+        });
+        delete this.launch.additionalDirectories;
+        this.current.mode = 'dontAsk';
+      }
       const listed = listedModels(this.services, this.env.CODA_PLUGIN_STATE);
       this.start(resume ? { resume } : { sessionId: this.sessionId });
       const initialization = await this.initialized(), served = await listed;
       if (this.phase !== 'starting') throw failure('Claude 会话在初始化时结束', -32001);
+      const account = initialization.account;
+      if (this.borrowed && account?.apiProvider === 'firstParty' && account.tokenSource === 'none'
+          && (!account.apiKeySource || account.apiKeySource === 'none')) {
+        throw failure('出借机 Claude 尚未登录，请在出借机登录后重试');
+      }
       this.models = [...claudeModels(initialization.models), ...served]; this.commands = initialization.commands ?? [];
-      // Who the session runs as, for the「Claude」panel (limits.mjs): the windows it reports are that account's, and
-      // only while the panel is of that account.
+      // An email lets Coda merge the account's windows across backends.
       const email = initialization.account?.email;
       this.account = typeof email === 'string' && email.trim() ? accountHash(email) : null;
-      if (this.env.CODA_PLUGIN_STATE) new ClaudeSessionLimits({ path: join(this.env.CODA_PLUGIN_STATE, 'limits.json') }).startedAs(this.account);
-      this.current.model = this.models[0]?.id;
+      this.current.model = this.models[0]?.id; this.current.ultracode = await this.ultracode();
       this.phase = 'running';
       return { ...(resume ? {} : { sessionId: this.sessionId }), configOptions: this.options() };
     } catch (error) {
@@ -197,17 +245,33 @@ export class ClaudeSession {
       throw error instanceof RequestError ? error : failure(error?.message || 'Claude 会话启动失败');
     }
   }
+  // The SDK would put `mcpServers` in Claude's command line, where the servers' environment (Coda's token) shows to every user of
+  // the machine. They go in a file only this user reads, by path, which stays until the session ends (`dropMcpConfig`).
+  mcpConfig(config) {
+    this.mcpDir = mkdtempSync(join(tmpdir(), 'coda-claude-mcp-'));
+    const file = join(this.mcpDir, 'mcp.json');
+    writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
+    return file;
+  }
+  dropMcpConfig() {
+    if (this.mcpDir) rmSync(this.mcpDir, { recursive: true, force: true });
+    this.mcpDir = null;
+  }
   // A query of the session, reading a prompt stream of its own: on Claude's own models, or on `model` of a chosen
   // service, which it runs with that service as its API and that model for every role. One started after the session
   // opened goes on with the model, mode and effort chosen.
   start(at, model) {
     this.input = new InputStream();
-    const entry = this.served(model);
+    const entry = this.served(model), service = entry && this.services.find(service => service.ref === entry.service);
     const settings = { ...this.launch.settings, ...(this.current.effort ? { effortLevel: this.current.effort } : {}),
-      ...(entry ? serviceSettings(this.services.find(service => service.ref === entry.service), entry.model) : {}) };
-    this.serviceModel = entry ? model : null; this.cacheUse.restarted();
+      ...(this.current.ultracode === true ? { ultracode: true } : {}),
+      ...(entry ? serviceSettings(service, entry.model) : {}) };
+    // On a service its usage says the service and the model asked, when its address gives a reference (providers.mjs).
+    const reference = service && serviceReference(service.url);
+    this.serviceModel = entry ? model : null; this.cacheUse.restarted(); this.execution = null;
+    this.usage.restarted(!!at.resume, service ? reference ? { service: reference, asked: entry.model } : {} : null);
     // A compaction in the query moved off ends with it.
-    this.compacting?.answer({ compacted: false, reason: '会话换到另一个模型，压缩没有做完' }); this.compacting = null;
+    this.compacting?.answer({ compacted: false, reason: '会话换到另一个模型，压缩没有做完' }); this.compacting = null; this.aside = [];
     this.query = this.sdk.query({ prompt: this.input, options: { ...this.launch, ...at, settings,
       ...(this.phase === 'running' ? { permissionMode: this.current.mode, model: entry ? entry.model : this.current.model } : {}) } });
     this.pump = this.consume(this.query);
@@ -219,6 +283,11 @@ export class ClaudeSession {
       new Promise((_, reject) => { timer = setTimeout(() => reject(failure('Claude 初始化超时', -32001)), this.initializationTimeoutMs); })])
       .finally(() => clearTimeout(timer));
   }
+  // Whether the query's model can run Ultracode (sdk Settings.ultracode), and whether it does; null where it cannot.
+  async ultracode() {
+    const { applied } = await this.query.getSettings();
+    return applied.ultracodeAvailable ? applied.ultracode === true : null;
+  }
   // The model chosen is of another service than the query's (Claude's own, or a chosen service's): the session goes on in a
   // query started for it, resuming what the last one said. Before a turn, as Coda sets a session's model before each.
   async reroute() {
@@ -226,25 +295,33 @@ export class ClaudeSession {
     this.query = null; this.input.close();
     try { previous.close(); } catch {}
     await this.pump;
-    if (this.phase !== 'running') throw failure('Claude 会话未在运行', -32001);
+    if (this.phase !== 'running') throw notRunning(this.endReason);
     // One that cannot be started, or does not start, ends the session, as one that ends of itself does: no later turn waits on it.
     try {
       const said = await this.sdk.getSessionInfo(this.sessionId, { dir: this.cwd });
       this.start(said ? { resume: this.sessionId } : { sessionId: this.sessionId }, this.current.model);
       if (this.title) this.title.query = this.query;
       await this.initialized();
+      const ultracode = await this.ultracode();
+      if (ultracode !== this.current.ultracode) {
+        this.current.ultracode = ultracode;
+        this.update(this.sessionId, { sessionUpdate: 'config_option_update', configOptions: this.options() });
+      }
     } catch (error) {
       this.end(this.query, error);
       throw error instanceof RequestError ? error : failure(error?.message || 'Claude 会话启动失败');
     }
   }
+  // A change of effort turns Ultracode off unless the same settings keep it on.
+  keptUltracode() { return this.current.ultracode === true ? { ultracode: true } : {}; }
   // The chosen services' model that `model` is; null for one of Claude's own.
   served(model) { return this.models.find(m => m.id === model && m.model) ?? null; }
   // Whether the next turn runs in another query than this one: on another service's model, or back on Claude's own.
   rerouted() { return (this.served(this.current.model)?.id ?? null) !== this.serviceModel; }
   async configure(configId, value) {
-    if (this.phase !== 'running') throw failure('Claude 会话未在运行', -32001);
+    if (this.phase !== 'running') throw notRunning(this.endReason);
     if (configId === 'mode') {
+      if (this.borrowed && value !== 'dontAsk') throw failure('借用会话的工具由主控批准', -32602);
       if (!MODES.some(mode => mode.id === value)) throw failure('审批模式不可用', -32602);
       await this.query.setPermissionMode(value); this.current.mode = value;
     } else if (configId === 'model') {
@@ -253,25 +330,29 @@ export class ClaudeSession {
       // what this one still runs would end with it.
       const switching = (this.served(value)?.id ?? null) !== this.serviceModel;
       if (switching && (this.prompts.size || this.waits.pending)) throw failure('后台任务、子 Agent 或定时唤醒还没结束，结束后才能换到这个模型', -32602);
-      if (!switching && !this.serviceModel) await this.query.setModel(value);
+      if (!switching && !this.serviceModel) { await this.query.setModel(value); this.current.ultracode = await this.ultracode(); }
       this.current.model = value;
       // An effort chosen for the last model that this one does not have is no choice of it: the model's own goes on.
       if (this.current.effort !== null && !this.models.find(model => model.id === value).efforts.includes(this.current.effort)) {
-        await this.query.applyFlagSettings({ effortLevel: null }); this.current.effort = null;
+        await this.query.applyFlagSettings({ effortLevel: null, ...this.keptUltracode() }); this.current.effort = null;
       }
     } else if (configId === 'effort') {
       const effort = value === MODEL_EFFORT ? null : value;
       if (effort !== null && !this.models.find(model => model.id === this.current.model)?.efforts.includes(effort)) throw failure('推理强度不适用于当前模型', -32602);
-      await this.query.applyFlagSettings({ effortLevel: effort }); this.current.effort = effort;
+      await this.query.applyFlagSettings({ effortLevel: effort, ...this.keptUltracode() }); this.current.effort = effort;
+    } else if (configId === 'ultracode') {
+      if (typeof value !== 'boolean' || this.current.ultracode === null) throw failure('Ultracode 不可用', -32602);
+      await this.query.applyFlagSettings({ ultracode: value }); this.current.ultracode = value;
     } else throw failure(`没有设置项 ${configId}`, -32602);
     return { configOptions: this.options() };
   }
   // Answered when the native result that names this input arrives; accepting it into the input says nothing yet.
   async prompt({ prompt }) {
-    if (this.phase !== 'running') throw failure('Claude 会话未在运行', -32001);
+    if (this.phase !== 'running') throw refused(notRunning(this.endReason));
     if (this.rerouted()) {
       if (!this.rerouting) { this.cancelling = false; this.rerouting = this.reroute().finally(() => { this.rerouting = null; }); }
-      await this.rerouting;
+      // A query that cannot be moved to fails here, before the input is pushed.
+      try { await this.rerouting; } catch (error) { throw refused(error); }
       // Stopped while it moved: the input is not given to the new query.
       if (this.cancelling) { this.cancelling = false; return { stopReason: 'cancelled' }; }
     }
@@ -295,13 +376,32 @@ export class ClaudeSession {
     this.heard(content);
     return { outcome: 'injected' };
   }
+  // Coda stops what the session runs (session/cancel).
+  cancel({ sessionId }) {
+    if (sessionId !== this.sessionId) return;
+    // While the session moves to another query there is none to interrupt: the turn waiting on the move is stopped there.
+    if (this.rerouting) this.cancelling = true;
+    // Messages sent into the turn and not taken yet (steer) are stopped with it: else Claude Code would run them after.
+    if (this.steering.size) this.dropRest({ stopReason: 'cancelled' });
+    // Prompts waiting behind a compaction Coda asked for have not begun: they are dropped with it, else they would run after.
+    else if (this.compacting && this.prompts.size) this.dropQueued();
+    // A turn of Claude's own the native loop has already left (idle) has nothing to interrupt: what it still handles leaves it
+    // now, as at that idle (idle).
+    else if (this.executionState() === 'idle') this.idle();
+    else void this.query?.interrupt().catch(() => {});
+  }
   // What was said into the prompt and is not taken yet is not to run after it ends, stopped or failed: Claude Code drops it
   // (cancelQueued), and the prompt ends as `outcome` once nothing of it goes on — at the drop's receipt when no native turn
-  // is going (one held, whose own turn ended), else as the turn going ends (result).
+  // is going (one held, whose own turn ended), else as the turn going ends (result). A prompt dropped before any turn took it
+  // ends stopped then.
   dropRest(outcome) {
     this.ending = outcome;
     void this.query?.interrupt({ cancelQueued: true }).then(receipt => {
-      for (const id of receipt?.cancelled ?? []) this.steering.delete(id);
+      for (const id of receipt?.cancelled ?? []) {
+        this.steering.delete(id);
+        const prompt = this.prompts.get(id);
+        if (prompt) { this.prompts.delete(id); this.ending = null; prompt.resolve({ stopReason: 'cancelled' }); }
+      }
       this.dropped(receipt?.cancelled);
       if (this.held && !this.turning) this.settle(this.held, this.ending);
     }, () => {});
@@ -326,10 +426,10 @@ export class ClaudeSession {
   settle(id, { stopReason, failure: error }) {
     const prompt = this.prompts.get(id);
     this.prompts.delete(id); this.held = null; this.ending = null; this.steering.clear();
-    if (!prompt) return;
+    if (!prompt) { this.usage.drop(); return; }
     // What ended before this turn ended was taken in by it.
     this.waits.settled();
-    if (error) prompt.reject(error); else prompt.resolve({ stopReason });
+    if (error) { this.usage.drop(); prompt.reject(error); } else prompt.resolve({ stopReason, ...this.usage.take() });
   }
   // Coda asks the session compacted (the plugin's lifecycle process decides when, compaction.mjs): it compacts as /compact
   // would, in a turn that is neither Coda's nor Claude's own (result), and answers with the context before and after. One not
@@ -343,6 +443,28 @@ export class ClaudeSession {
       this.input.push({ type: 'user', uuid: this.compacting.id, session_id: this.sessionId, parent_tool_use_id: null, message: { role: 'user', content: '/compact' } });
     });
   }
+  // Coda checks how the session stands (docs/agent-protocol.md「会话状态对账」): read, and nothing changed or told. A subagent's
+  // session's own state the SDK does not say: not known.
+  sessionState({ sessionId, handlingWaitIds = [] }) {
+    if (typeof sessionId !== 'string' || !sessionId) throw failure('sessionId 须为非空字符串', -32602);
+    if (!Array.isArray(handlingWaitIds) || handlingWaitIds.length > 200 || handlingWaitIds.some(id => typeof id !== 'string' || !id || id.length > 200))
+      throw failure('handlingWaitIds 须为至多 200 项的 waitId 数组', -32602);
+    if (new Set(handlingWaitIds).size !== handlingWaitIds.length) throw failure('handlingWaitIds 不能有重复项', -32602);
+    const main = sessionId === this.sessionId;
+    if (!main && !this.children.has(sessionId)) throw failure('没有这个会话', -32602);
+    const execution = main ? this.executionState() : 'unknown';
+    return { execution, waits: handlingWaitIds.map(waitId => this.waits.checked(waitId, main ? undefined : sessionId, execution)) };
+  }
+  // The main loop's state: asking Coda, or in a turn here, it is not idle whatever the SDK last said; else as the SDK says it,
+  // and not known before it says, or with no query to say it.
+  executionState() {
+    if (this.phase !== 'running' || this.rerouting) return 'unknown';
+    if (this.asking) return 'requires_action';
+    if (this.prompts.size || this.compacting || this.turning) return this.execution === 'requires_action' ? 'requires_action' : 'running';
+    return this.execution ?? 'unknown';
+  }
+  // Whether something asked of Coda in the main session waits for its answer: what a subagent asks is its session's.
+  get asking() { return [...this.withdrawals.values()].includes(this.sessionId); }
   // What is said to the session goes into what its title is made of.
   heard(content) {
     this.titleContext = ((this.titleContext ?? '') + '\n' + content + '\n').slice(-1000);
@@ -357,6 +479,9 @@ export class ClaudeSession {
 
   permission(toolName, input, { signal, ...context }) {
     if (!['starting', 'running'].includes(this.phase)) return Promise.resolve(denied);
+    if (this.borrowed) {
+      return Promise.resolve(CONTROLLER_TOOLS.has(toolName) ? { behavior: 'allow', updatedInput: input } : denied);
+    }
     // A subagent's request opens no turn of Claude's own while a compaction Coda asked for goes (receive).
     if (!this.compacting || !context.agentID) this.begin();
     // A subagent's request is in its session.
@@ -368,7 +493,9 @@ export class ClaudeSession {
   }
   elicitation(request, { signal }) {
     if (!['starting', 'running'].includes(this.phase)) return Promise.resolve({ action: 'cancel' });
-    this.begin(); this.waits.claim();
+    // It does not say whose it is (a subagent's MCP tool may ask): while a compaction Coda asked for goes, it opens no turn of
+    // Claude's own, nor takes one opened then for Claude's (receive).
+    if (!this.compacting || !this.opening) { this.begin(); this.waits.claim(); }
     return this.ask('elicitation/create', elicitationForm({ sessionId: this.sessionId, request }), signal, { action: 'cancel' });
   }
   // Asked of Coda until it answers; withdrawn (`$/cancel_request`) once the SDK no longer waits for the answer.
@@ -376,7 +503,7 @@ export class ClaudeSession {
     if (signal?.aborted) return fallback;
     const withdrawn = new AbortController(), withdraw = () => withdrawn.abort();
     signal?.addEventListener('abort', withdraw, { once: true });
-    this.withdrawals.add(withdrawn);
+    this.withdrawals.set(withdrawn, params.sessionId);
     try {
       const response = await Promise.race([this.client.request(method, params, { cancellationSignal: withdrawn.signal }),
         new Promise(resolve => withdrawn.signal.addEventListener('abort', () => resolve(null), { once: true }))]);
@@ -399,20 +526,42 @@ export class ClaudeSession {
   end(query, error) {
     if (this.phase === 'ended') return;
     const intended = this.phase === 'closing';
+    // What ended it, kept for the turns that go on asking and written to the log: a query that ends without an error says so.
+    this.endReason = intended ? 'Coda 关闭了会话' : error?.message || 'Claude SDK 查询结束，没有给出错误';
+    if (!intended) process.stderr.write(`Claude 会话结束：${this.endReason}\n`);
+    const held = this.held, compacting = this.compacting;
     this.phase = 'ended'; this.input.close(); this.steering.clear(); this.held = null; this.ending = null;
-    this.compacting?.answer({ compacted: false, reason: error?.message ?? 'Claude 会话已结束' }); this.compacting = null;
-    for (const withdrawn of this.withdrawals) withdrawn.abort();
-    for (const { reject } of this.prompts.values()) reject(failure(error?.message ?? 'Claude 会话已结束'));
-    this.prompts.clear();
+    this.compacting?.answer({ compacted: false, reason: error?.message ?? 'Claude 会话已结束' }); this.compacting = null; this.aside = [];
+    this.execution = null;
+    for (const withdrawn of this.withdrawals.keys()) withdrawn.abort();
+    // Each prompt says whether the native session had its input, where that is known: the one a native turn of Coda's is running
+    // (or whose turn ended with messages left to take) was taken, those queued behind it never ran. With no such turn going, an
+    // input may or may not have been read before the session ended: not said. A compaction Coda asked for came before any prompt
+    // that waits (compact), and the turn going is its: those prompts have not run.
+    const running = !compacting && this.turning && !this.opening && !this.waits.handling && !this.waits.unclaimed;
+    let first = true;
+    for (const [id, { reject }] of this.prompts) {
+      const input = id === held || running && first ? 'accepted' : running || held || compacting ? 'not_accepted' : undefined;
+      first = false;
+      reject(new RequestError(-32603, `Claude 会话已结束：${this.endReason}`, { _meta: { coda: { failure: { kind: 'session_ended', ...(input && { input }) } } } }));
+    }
+    this.prompts.clear(); this.usage.drop();
     try { query?.close(); } catch {}
+    this.dropMcpConfig();
     if (!intended) this.onEnded(error);
   }
   receive(m) {
     const parent = m.parent_tool_use_id ?? null;
-    // While a compaction Coda asked for goes, a turn opened then (its init) is Claude's own once it converses, or ends with a
-    // result not the compaction's; the compaction's once its result names the compaction's input (result).
+    // While a compaction Coda asked for goes, a turn opened then (its init) is Claude's own once it converses, asks (permission,
+    // elicitation) or ends with a result not the compaction's; the compaction's once its result names the compaction's input
+    // (result). What its main thread says until then may be either's (a compaction's failure is said as Claude's): kept, and
+    // said in its order once the turn is Claude's own (begin), else dropped.
+    if (this.compacting && this.opening && !parent && ['assistant', 'stream_event'].includes(m.type)) { this.aside.push(m); return; }
     const compacting = this.compacting && (m.type === 'result' ? takenIn(m).includes(this.compacting.id) : !conversing(m));
-    if (!compacting) this.begin(m.type === 'user' && !parent && m.origin ? { origin: m.origin, text: text(m.message?.content) } : {});
+    // Idle opens nothing: the loop has exited (idle).
+    if (!compacting && !(m.type === 'system' && m.subtype === 'session_state_changed' && m.state === 'idle')) this.begin(m.type === 'user' && !parent && m.origin ? { origin: m.origin, text: text(m.message?.content) } : {});
+    const name = messageName(m);
+    if (!Object.hasOwn(MESSAGES, name)) this.unlisted(`sdk:${name}`, m, parent ?? this.sessionId, m.uuid, WHOLE.has(m.type));
     switch (m.type) {
       case 'system': return this.system(m);
       case 'stream_event': return this.stream(m.event, parent);
@@ -421,7 +570,19 @@ export class ClaudeSession {
       case 'result': return this.result(m);
       case 'rate_limit_event':
         this.turnLimits = this.window = m.rate_limit_info;
-        if (this.env.CODA_PLUGIN_STATE) new ClaudeSessionLimits({ path: join(this.env.CODA_PLUGIN_STATE, 'limits.json') }).observe(m.rate_limit_info, this.account ?? null);
+        this.quota(m.rate_limit_info);
+    }
+  }
+  // A chosen service's model has its own limits. Report Claude's windows once the session is open.
+  quota(info) {
+    if (this.phase !== 'running' || this.serviceModel) return;
+    const windows = quotaWindows(info);
+    if (!windows.length) return;
+    try {
+      const accountId = this.account ?? (this.localQuotaId ??= localQuotaId(this.env.CODA_PLUGIN_STATE));
+      if (accountId) this.notify('_coda/quota', { sessionId: this.sessionId, resourceType: 'limits', accountId, windows });
+    } catch (error) {
+      console.error(`Claude 额度无法上报：${error.message}`);
     }
   }
   system(m) {
@@ -431,9 +592,13 @@ export class ClaudeSession {
         this.turning = true;
         this.turnError = null; this.turnLimits = null;
         this.terminal = m.terminal_slash_commands ?? [];
+        this.unrecognized.tools(m.tools ?? []);
         // Its effort is the one applied, the model's own included: what was chosen stays what it was. A query on the
         // service's model reports it by that service's name for it.
         this.current = { ...this.current, model: this.serviceModel ?? reportedModel(this.models, this.current.model, m.model), mode: m.permissionMode ?? this.current.mode };
+        // The model this turn runs as chosen: a model chosen while it goes is the next turn's.
+        this.turnAsked = this.current.model;
+        this.turnModels = new Set([m.model]);
         if (!this.title) {
           const sessionId = this.sessionId;
           this.title = new SessionTitle({ sdk: this.sdk, query: this.query, cwd: this.cwd, sessionId, alive: () => ['starting', 'running'].includes(this.phase),
@@ -442,8 +607,9 @@ export class ClaudeSession {
           void this.title.refresh();
         }
         // Every native turn opens with an init. One no prompt of Coda's began, and no handling already holds, is Claude's own,
-        // unless it is a compaction Coda asked for (receive, result).
-        if (!this.prompts.size && !this.waits.handling) this.opening = m;
+        // unless it is a compaction Coda asked for (receive, result). While one goes no prompt's turn begins: those given come
+        // after it (compact).
+        if ((this.compacting || !this.prompts.size) && !this.waits.handling) this.opening = m;
         else this.announce(m);
         return;
       }
@@ -466,7 +632,7 @@ export class ClaudeSession {
           this.cacheUse.compacted(m.compact_metadata?.post_tokens);
           Object.assign(this.turnCompaction, { before: m.compact_metadata?.pre_tokens, after: m.compact_metadata?.post_tokens, done: true });
         }
-        if (m.compact_result === 'failed') this.turnCompaction.error = m.compact_error || '压缩失败';
+        if (m.compact_result === 'failed') { this.turnCompaction.failed = true; if (m.compact_error) this.turnCompaction.error = m.compact_error; }
         return;
       }
       case 'local_command_output':
@@ -474,20 +640,31 @@ export class ClaudeSession {
         // did not compact, and is not said; any other turn's is said then (result).
         if (this.compacting) { (this.turnCompaction.outputs ??= []).push(m); return; }
         return this.commandOutput(m);
-      case 'session_state_changed': if (m.state === 'idle') this.waits.settled(); return;
+      case 'session_state_changed':
+        this.execution = m.state;
+        if (m.state === 'idle') this.idle();
+        return;
       case 'task_started': return this.waits.started(m, { start: true });
       case 'task_updated': {
         if (m.patch?.is_backgrounded === true) this.waits.backgrounded(m.task_id);
         if (m.patch?.description) this.waits.renamed(m.task_id, m.patch.description);
-        return this.waits.ended(m.task_id, m.patch?.status);
+        return this.waits.ended(m.task_id, m.patch?.status, { runId: m.run_id });
       }
-      case 'task_notification': return this.waits.ended(m.task_id, m.status, { outputFile: m.output_file });
+      case 'task_notification': return this.waits.ended(m.task_id, m.status, { outputFile: m.output_file, runId: m.run_id });
       case 'background_tasks_changed': if (Array.isArray(m.tasks)) this.waits.snapshot(m.tasks);
     }
   }
   commandOutput(m) {
     const said = m.content ?? m.stdout;
     if (typeof said === 'string') this.update(this.sessionId, { sessionUpdate: 'agent_message_chunk', messageId: m.uuid, content: { type: 'text', text: said } });
+  }
+  // A message, or a content block of an assistant's, not registered (registry.mjs) is told to Coda, and the text it carries (as
+  // the SDK's own carry it: `text`, or `content` as a string or text blocks, or its message's) is said as Claude's; with none
+  // the user saw nothing of it. One `handled` as its type is (a result, whatever its subtype) loses nothing.
+  unlisted(name, item, sessionId, messageId, handled = false) {
+    const said = handled ? '' : typeof item.text === 'string' ? item.text : text(item.content) || text(item.message?.content);
+    this.chunk(sessionId, 'text', messageId, said);
+    this.unrecognized.report('output', name, !handled && !said);
   }
   // A turn Claude began on its own is told by what it handles, before anything said or asked in it; its opening message, when
   // that comes first, may say what that is.
@@ -496,6 +673,32 @@ export class ClaudeSession {
     const init = this.opening; this.opening = null;
     this.waits.takeUp(opening);
     this.announce(init);
+    // What it said while it could have been a compaction's.
+    const aside = this.aside;
+    this.aside = [];
+    for (const m of aside) this.receive(m);
+  }
+  // The native loop idle, which the SDK says once it has wholly exited: what ended since the last turn is not to wake Claude.
+  // With no turn of Coda's, no compaction and nothing asked in the main session going (a subagent's asking is its own), no
+  // native turn goes, one opened included, and nothing is handled any more (waits.idle).
+  idle() {
+    this.waits.settled();
+    if (this.prompts.size || this.compacting || this.asking) return;
+    this.opening = null; this.turning = false;
+    this.waits.idle();
+  }
+  // What the main thread said aside (receive): each message's complete text, or what streamed of one whose complete form did not
+  // come.
+  asideText() {
+    const said = new Map();
+    let streaming;
+    for (const { type, message, event, uuid } of this.aside) {
+      if (type === 'assistant') said.set(message?.id ?? uuid, text(message?.content));
+      else if (event?.type === 'message_start') streaming = event.message?.id;
+      else if (event?.type === 'content_block_start' && event.content_block?.type === 'text') said.set(streaming, (said.get(streaming) ?? '') + (event.content_block.text ?? ''));
+      else if (event?.type === 'content_block_delta' && event.delta?.type === 'text_delta') said.set(streaming, (said.get(streaming) ?? '') + (event.delta.text ?? ''));
+    }
+    return [...said.values()].join('\n').trim().slice(0, 1000);
   }
   // What a turn's init says: the settings the session runs with, and its commands.
   announce(init) {
@@ -543,6 +746,7 @@ export class ClaudeSession {
     if (!parent) {
       this.turnError = m.error ? { error: m.error, message: text(m.message?.content) } : null;
       if (m.error) return;
+      this.turnModels.add(m.message?.model);
       // One not streamed was a request too.
       if (!blocks) this.cacheUse.requested();
       this.cacheUse.used(m.message?.usage);
@@ -559,12 +763,16 @@ export class ClaudeSession {
         if (streamed) streamed.confirmed = true;
         this.chunk(sessionId, block.type, apiId, said.slice(streamed?.sent ?? 0));
         if (!parent && block.type === 'text') this.title?.append(said);
-      }
+      } else if (!Object.hasOwn(ASSISTANT_BLOCKS, block.type)) this.unlisted(`block:${block.type}`, block, sessionId, apiId);
     }
   }
   toolResults(m, parent) {
     for (const block of Array.isArray(m.message?.content) ? m.message.content : []) {
-      if (block.type !== 'tool_result') continue;
+      // A user's message is input to the model, never Claude's words: a block not registered is told to Coda as not shown.
+      if (block.type !== 'tool_result') {
+        if (!Object.hasOwn(USER_BLOCKS, block.type)) this.unrecognized.report('output', `block:${block.type}`, true);
+        continue;
+      }
       const content = this.tools.finish(block.tool_use_id, m.tool_use_result, block.is_error);
       if (!content) continue;
       const said = text(block.content);
@@ -577,6 +785,9 @@ export class ClaudeSession {
     }
   }
   result(m) {
+    // What this turn used; the base moves with every result, whose turn it is told as (below) or not.
+    const spent = this.usage.measure(m, this.turnAsked ?? this.current.model, [...this.turnModels]);
+    this.turnModels = new Set();
     const windows = Object.values(m.modelUsage ?? {});
     const ids = takenIn(m);
     // The compaction Coda asked for (compact) is the turn that names its input. Any other is the session's own, whose cache runs
@@ -595,44 +806,56 @@ export class ClaudeSession {
     this.turning = false;
     // The compaction's: Coda is answered, and nothing is taken up.
     if (compaction) {
-      const { answer } = compaction, { done, error, outputs = [] } = turn, before = turn.before ?? compaction.before, after = turn.after;
+      const { answer } = compaction, { done, failed: compactFailed, error, outputs = [] } = turn, before = turn.before ?? compaction.before, after = turn.after;
       const said = outputs.map(output => output.content ?? output.stdout).filter(text => typeof text === 'string').join('\n').trim();
-      // Its init, which opened no turn of Claude's own.
-      this.compacting = null; this.turnError = null; this.turnLimits = null; this.opening = null;
-      const failed = interrupted(m) ? '压缩被停止' : error ?? (m.is_error || m.subtype !== 'success' ? errorText(m) : done ? null
-        : said ? said.slice(0, 1000) : '没有压缩');
+      // Why it did not compact: its stop, the error it says, the result's, the command's output, what its main thread said (an
+      // API error, as a limit's), and only then that it failed or did nothing.
+      const aside = this.asideText(), errored = m.is_error || m.subtype !== 'success';
+      // Its init, which opened no turn of Claude's own, and what it said, which is not.
+      this.compacting = null; this.turnError = null; this.turnLimits = null; this.opening = null; this.aside = [];
+      const failed = interrupted(m) ? '压缩被停止' : error ?? (errored && (m.errors?.length || m.result) ? errorText(m)
+        : done && !errored && !compactFailed ? null : said.slice(0, 1000) || aside || (compactFailed ? '压缩失败' : errored ? errorText(m) : '没有压缩'));
       answer(failed ? { compacted: false, reason: failed } : { compacted: true, ...(Number.isFinite(before) ? { before } : {}), ...(Number.isFinite(after) ? { after } : {}) });
       return;
     }
     // A message sent into the prompt's turn (steer) is the prompt's, and so is the turn Claude Code runs it in when the prompt's
     // own ended before taking it: the prompt is answered once none is left to take. Stopped or failed with some not taken
-    // yet, it ends once those are dropped (dropRest); one ending already ends as it was to.
+    // yet, it ends once those are dropped (dropRest); one ending already ends as it was to. One held whose messages were all
+    // dropped while another turn went ends as that turn ends.
     const steered = ids.filter(id => this.steering.delete(id)).length > 0;
-    const id = ids.find(id => this.prompts.has(id)) ?? (steered ? this.held : undefined);
+    const id = ids.find(id => this.prompts.has(id)) ?? (steered || !this.steering.size ? this.held : undefined);
     const cancelled = interrupted(m), failed = !cancelled && (m.is_error || m.subtype !== 'success');
     const error = failed ? claudeFailure(m.errors?.length || m.result ? errorText(m) : this.turnError?.message || errorText(m),
       { error: this.turnError?.error, limits: this.turnLimits, window: this.window }) : null;
     this.turnError = null; this.turnLimits = null;
+    // A turn of Claude's own has no RPC reply to fail. End its own activity as failed with the reason, rather than
+    // saying the error as an answer and marking the work complete. The task that woke it retains its own outcome.
+    // It ends before a prompt it took in is answered: Coda opens a turn of Claude's own for what still handles then.
+    const own = this.waits.handling || this.waits.unclaimed;
+    if (own) this.waits.finished(error ? { error: error.message, title: error.data?._meta?.coda?.failure?.kind === 'quota_exhausted' ? '额度不足' : undefined } : {});
     if (id) {
+      this.usage.hold(spent);
       const outcome = this.ending ?? (failed ? { failure: error } : { stopReason: cancelled ? 'cancelled' : 'end_turn' });
       if (this.ending || !this.steering.size) this.settle(id, outcome);
       else { this.held = id; if (cancelled || failed) this.dropRest(outcome); }
-    } else if (this.waits.handling || this.waits.unclaimed) {
-      // A turn of Claude's own has no RPC reply to fail. End its own activity as failed with the reason, rather than
-      // saying the error as an answer and marking the work complete. The task that woke it retains its own outcome.
-      this.waits.finished(error ? { error: error.message, title: error.data?._meta?.coda?.failure?.kind === 'quota_exhausted' ? '额度不足' : undefined } : {});
-    } else if (failed && this.prompts.size) {
-      // A failure of the session itself names no input: none of those given can be said to have run.
-      for (const prompt of this.prompts.values()) prompt.reject(error);
-      this.prompts.clear();
+    } else if (!own && failed && this.prompts.size && !(m.queued_turn_count > 0)) {
+      // A failure of the session itself names no input: none of those given can be said to have run. Those still queued
+      // (queued_turn_count) run after it, each to a result of its own. For the service failing that is `not_accepted`: Coda
+      // sends the input again rather than asking to carry on.
+      const failure = error.data?._meta?.coda?.failure;
+      const unsent = failure?.kind === 'service_unavailable' ? new RequestError(error.code, error.message,
+        { _meta: { coda: { failure: { ...failure, input: 'not_accepted' } } } }) : error;
+      for (const prompt of this.prompts.values()) prompt.reject(unsent);
+      this.prompts.clear(); this.usage.drop();
     }
     void this.title?.refresh(!failed && !cancelled);
   }
   async close() {
     if (this.phase === 'ended' || this.phase === 'closing') return this.pump;
     this.phase = 'closing'; this.input.close();
-    for (const withdrawn of this.withdrawals) withdrawn.abort();
+    for (const withdrawn of this.withdrawals.keys()) withdrawn.abort();
     try { this.query?.close(); } catch {}
     if (this.pump) await this.pump; else this.phase = 'ended';
+    this.dropMcpConfig();
   }
 }

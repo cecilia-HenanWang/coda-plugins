@@ -1,6 +1,8 @@
 // OpenCode 2.1.4 does not put shell lifecycle events on ACP. Its native plugin API does expose them; runtime/server.mjs
 // forwards just those facts over a private local socket. A completed shell *tool call* only started the job. Keep the
 // wait until its native completion notification has been handled, so Coda does not retire the process between turns.
+// The native events are not documented, so under a version where they go by other names its background commands would go
+// untold; a command whose events do not come is reported failed on its own (below). Nothing is said of OpenCode's version.
 const record = x => x && typeof x === 'object' && !Array.isArray(x);
 const id = x => typeof x === 'string' && x.length > 0 && x.length <= 180;
 const shellId = x => id(x) && /^sh_[A-Za-z0-9]+$/.test(x);

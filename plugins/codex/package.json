@@ -2,14 +2,23 @@
   "name": "@coda-console/codex",
   "id": "codex",
   "displayName": "Codex",
-  "description": "Codex Agent：Coda 自带的入口运行 codex-acp，报告子 Agent、后台命令与命令的自动审核。额度与登录由账号来源插件接管；未接入账号来源时使用 Codex 自己的登录面板。",
-  "version": "1.9.0",
+  "description": "用 OpenAI Codex 跑会话",
+  "version": "2.5.2",
+  "type": "module",
+  "main": "main.mjs",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "engines": {
+    "coda": 28
+  },
   "categories": [
     "Agent"
   ],
   "dependencies": {
     "@agentclientprotocol/codex-acp": "1.12.0",
-    "@openai/codex": "0.165.0"
+    "@openai/codex": "0.172.0",
+    "proper-lockfile": "4.1.2"
   },
   "overrides": {
     "@agentclientprotocol/codex-acp": {
@@ -28,9 +37,13 @@
         "command": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/agent/entry.mjs\"",
         "modes": {
           "title": "审批模式",
-          "unset": "完全访问",
+          "unset": "默认（完全放开）",
+          "note": "未选择时为完全访问。",
+          "manual": "manual",
           "auto": "agent",
-          "full": "agent-full-access"
+          "full": "agent-full-access",
+          "safe": [],
+          "default": "full"
         },
         "skillsDir": ".agents/skills",
         "configFiles": [
@@ -55,32 +68,331 @@
           "title": "模型服务",
           "order": 1,
           "description": "勾选插件提供的模型服务（如 Magpie），每个服务各成一组，它列出的模型和 Codex 自己的模型一起出现在会话的模型里；选中哪个服务的模型，那个会话就走那个服务，Codex 自己的模型照旧。只列 OpenAI Responses 接口（openai-responses）的服务：Codex 不再支持 Chat Completions。"
+        },
+        "codex.multipleAccounts": {
+          "type": "boolean",
+          "title": "多账号",
+          "order": 2,
+          "default": false,
+          "description": "在 Coda 里管理多个 Codex 账号：资源页的「Codex」改为每个账号一行（首次打开时导入这台机器已有的 Codex 登录），可添加、切换、移除账号和使用完全重置；会话在开始和两轮之间换到所选的账号，令牌由插件续期。关着时用这台机器上 Codex 自己的登录。"
+        },
+        "codex.accountHosting": {
+          "type": "string",
+          "enum": [
+            "local",
+            "host",
+            "remote"
+          ],
+          "default": "local",
+          "title": "账号托管",
+          "order": 3,
+          "description": "Codex 账号放在哪里：local（本机，默认）：各机器用自己的 Codex 登录，开了「多账号」时用本机管理的账号；host（空间托管中心）：这台机器集中保管账号并给空间里别的机器发短期令牌，别的机器设成 remote 就能用这里的账号；remote（使用空间托管）：会话的令牌都向空间里的托管机领取，托管机离线时直接报错，不会退回本机登录。"
+        },
+        "codex.accountHost": {
+          "type": "string",
+          "default": "",
+          "title": "指定托管机",
+          "order": 4,
+          "description": "只在「账号托管」为 remote 时生效：留空时自动使用空间里唯一的托管机；空间里有多台托管机时，填要用的那台的机器 ID 或机器名。"
         }
       }
     },
-    "panels": [
+    "protocols": [
       {
-        "id": "login",
-        "title": "Codex",
-        "command": "node \"$CODA_PLUGIN_PATH/scripts/panel.mjs\"",
-        "maxAge": "PT0S",
-        "actions": {
-          "reset": {
-            "command": "node \"$CODA_PLUGIN_PATH/scripts/reset.mjs\"",
-            "confirm": "使用一次完全重置？\n用最早到期的那一次。成功后消耗 1 次，无法撤销。"
+        "name": "codex/account-pool@1",
+        "title": "Codex 账号托管中心",
+        "description": "空间里集中保管 Codex 账号的一台机器，每台一条：别的机器上的 Codex 插件经它领取所选账号的短期访问令牌、上报限流与额度故障。记录与操作都不含令牌、邮箱或登录凭据；令牌只经一次性请求的流 tokens 送出。",
+        "spec": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        },
+        "status": {
+          "type": "object",
+          "properties": {
+            "ready": {
+              "type": "boolean"
+            },
+            "accountCount": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "hasSelection": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        "operations": {
+          "status": {
+            "safe": true,
+            "description": "托管中心的池状态：账号数、所选账号的 ID（不含名字与邮箱）、各账号的登录、冷却与最近一次采集的额度摘要（各窗口剩余与重置时间、完全重置次数）。只读：不导入本机的 Codex 登录，不写记录，不含令牌；账号库读不了时 ready 为 false。",
+            "input": {
+              "type": "object",
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "ready": {
+                  "type": "boolean"
+                },
+                "accountCount": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "hasSelection": {
+                  "type": "boolean"
+                },
+                "selected": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ],
+                  "additionalProperties": false
+                },
+                "pool": {
+                  "type": "object",
+                  "properties": {
+                    "accounts": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "accountId": {
+                            "type": "string"
+                          },
+                          "signedIn": {
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "fault": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "quotaAt": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "quota": {
+                            "type": [
+                              "object",
+                              "null"
+                            ],
+                            "properties": {
+                              "windows": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "label": {
+                                      "type": "string"
+                                    },
+                                    "value": {
+                                      "type": "string"
+                                    },
+                                    "fraction": {
+                                      "type": "number",
+                                      "minimum": 0,
+                                      "maximum": 1
+                                    },
+                                    "time": {
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "label",
+                                    "value"
+                                  ],
+                                  "additionalProperties": false
+                                }
+                              },
+                              "resets": {
+                                "type": [
+                                  "object",
+                                  "null"
+                                ],
+                                "properties": {
+                                  "count": {
+                                    "type": "integer"
+                                  },
+                                  "nextExpiresAt": {
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "count"
+                                ],
+                                "additionalProperties": false
+                              }
+                            },
+                            "required": [
+                              "windows",
+                              "resets"
+                            ],
+                            "additionalProperties": false
+                          },
+                          "cooldown": {
+                            "type": [
+                              "object",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "accountId",
+                          "signedIn",
+                          "fault",
+                          "quotaAt",
+                          "quota",
+                          "cooldown"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "accounts"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "ready",
+                "accountCount",
+                "hasSelection",
+                "selected",
+                "pool"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "report-fault": {
+            "description": "上报某个账号被限流或额度用完，托管中心据此让它冷却一段时间；只收故障的种类与时间，不收自由文本。结果是生效的冷却，没有（已过期）为 null。",
+            "input": {
+              "type": "object",
+              "properties": {
+                "accountId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "kind": {
+                  "enum": [
+                    "rate_limited",
+                    "quota_exhausted"
+                  ]
+                },
+                "retryAfterMs": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2592000000
+                },
+                "resetAt": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "model": {
+                  "type": "string",
+                  "maxLength": 64
+                }
+              },
+              "required": [
+                "accountId",
+                "kind"
+              ],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "rate_limited",
+                    "quota_exhausted"
+                  ]
+                },
+                "until": {
+                  "type": "string"
+                },
+                "remainingMs": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "model": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "until",
+                "remainingMs"
+              ],
+              "additionalProperties": false
+            }
           }
         },
-        "signIn": {
-          "command": "NO_COLOR=1 exec node \"$CODA_PLUGIN_PATH/scripts/cli.mjs\" login --device-auth",
-          "note": "接入账号插件后，登录会添加或更新插件管理的账号。"
+        "streams": {
+          "tokens": {
+            "description": "一次性请求：请求体是至多 16 KiB 的 JSON，{ op: \"selected\" } 回答 { selected: { id, name, instanceId? } }（instanceId 区分移除后同一 id 重新登录的账号）；{ op: \"tokens\", account, refresh?, rejectedGeneration? } 回答 { tokens: { accessToken, chatgptAccountId, chatgptPlanType? }, generation, expiresAt }。回答带 Cache-Control: no-store；失败是 { error: { code, message, retryAfterMs?, resetAt? } }，文案固定，不转述上游的话。",
+            "shape": "write",
+            "input": {
+              "type": "object",
+              "properties": {},
+              "additionalProperties": false
+            }
+          }
+        },
+        "permissions": {
+          "pool": {
+            "title": "向空间里的 Codex 托管机领取账号的短期令牌，上报账号故障",
+            "operations": [
+              "status",
+              "report-fault"
+            ],
+            "streams": [
+              "tokens"
+            ]
+          }
         }
       }
     ],
-    "extensionPoints": {
-      "account-source": {
-        "description": "Codex 的账号与登录入口：来源给出当前账号和令牌，响应 --login，并提供账号与额度面板；接入后 Codex 自带的额度面板隐藏。"
+    "protocolImplementations": [
+      "codex/account-pool@1",
+      {
+        "kind": "coda/resource@1",
+        "commands": {
+          "act": "scripts/act.mjs",
+          "sign-in": "scripts/sign-in.mjs"
+        }
       }
-    }
+    ],
+    "records": [
+      {
+        "kind": "coda/resource@1",
+        "command": "scripts/resource.mjs"
+      }
+    ]
   },
   "license": "MIT",
   "repository": {
@@ -92,6 +404,8 @@
     "access": "public"
   },
   "files": [
+    "main.mjs",
+    "lib",
     "agent",
     "scripts",
     "icons"

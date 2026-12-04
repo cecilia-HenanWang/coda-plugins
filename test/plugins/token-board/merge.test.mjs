@@ -1,0 +1,410 @@
+// 目录里 token-board/usage@1 的记录合成页面要的两块：「我」是各台本机用量的合计，好友榜每个（作者, 来源）只算一次——本机的优先，否则取各台镜像里版本最大的。
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { summarize } from '../../../plugins/token-board/lib/merge.mjs';
+import { buildPriceRecord, mergePrices, usedModels } from '../../../plugins/token-board/lib/prices.mjs';
+import { buildTodayBody, rangeWindow, SLOT_MS } from '../../../plugins/token-board/lib/usage.mjs';
+import { DIGITS, NO_NAME, SAKURA, XS_A, XS_B } from '../../helpers/accord-keys.mjs';
+import { A, B, C, DAY, NOW, X, Y, bucket, mirrorDay, mirrorOf, mirrorToday, pricesOf, stateOf, usageOf } from './boards.mjs';
+
+const WINDOW = { from: DAY, to: NOW + 1 };
+const inputOf = (summary, author) => summary.board.entries.find(entry => entry.author === author)?.input;
+const displayIds = summary => Object.fromEntries(summary.board.entries.map(entry => [entry.author, entry.displayId]));
+
+test('「我」：各台本机用量的合计（不分作者、分模型也相加），机器名取条目的 location', () => {
+  const summary = summarize([
+    ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 100)] }),
+    ...usageOf(Y, { author: null, sourceId: 'y', buckets: [bucket(DAY + 2000, 30)] }),
+    ...usageOf({ id: 'z', name: 'NAS' }, { author: C, sourceId: 'z', buckets: [bucket(DAY + 3000, 7)] }),
+  ], WINDOW);
+  assert.deepEqual(summary.mine.machines, ['Mac', 'rig', 'NAS']);
+  assert.equal(summary.mine.input, 137);
+  assert.equal(summary.mine.turns, 3);
+  assert.deepEqual(summary.mine.models.map(model => [model.model, model.totalTokens]), [['opus', 137]]);
+  assert.deepEqual(summarize([], WINDOW).mine.machines, []);
+});
+
+test('同一来源只算一次，本机用量记录优先于镜像：别的设备读到的旧副本（版本再高）压不过本机的', () => {
+  const mac = [bucket(DAY + 1000, 100)], rig = [bucket(DAY + 2000, 30)];
+  const summary = summarize([
+    stateOf(X, { author: A }), stateOf(Y, { author: A }),
+    ...usageOf(X, { author: A, sourceId: 'x', buckets: mac }), ...usageOf(Y, { author: A, sourceId: 'y', buckets: rig }),
+    // 各台镜像来的对方副本：落后的数（版本却更高），本机数据更新，以它为准。
+    mirrorDay(X, A, 'y', [bucket(DAY + 2000, 20)], 9), mirrorToday(X, A, 'y', [bucket(DAY + 2000, 20)], 9),
+    mirrorDay(Y, A, 'x', [bucket(DAY + 1000, 70)], 1), mirrorToday(Y, A, 'x', [bucket(DAY + 1000, 70)], 1),
+  ], WINDOW);
+  assert.equal(summary.board.entries.length, 1);
+  assert.equal(inputOf(summary, A), 130);
+  assert.equal(summary.board.entries[0].turns, 2);
+  assert.equal(summary.board.entries[0].self, true);
+  assert.equal(summary.mine.input, 130);
+});
+
+test('好友的记录被几台镜像到：只算一次，按（作者, kind, id）取版本最大的那条，不看哪台', () => {
+  const summary = summarize([
+    stateOf(X, { author: A, friends: [B] }), stateOf(Y, { author: A, friends: [B] }),
+    mirrorDay(X, B, 'phone', [bucket(DAY + 1000, 50)], 3), mirrorDay(Y, B, 'phone', [bucket(DAY + 1000, 80)], 4),
+    mirrorToday(X, B, 'phone', [bucket(DAY + 1000, 50)], 5), mirrorToday(Y, B, 'phone', [bucket(DAY + 1000, 80)], 2),
+  ], WINDOW);
+  assert.equal(inputOf(summary, B), 50, '今天窗口取曲线：曲线版本 5 的那份（50）；日归档被曲线盖住不取');
+  const week = summarize([
+    stateOf(X, { author: A, friends: [B] }),
+    mirrorDay(X, B, 'phone', [bucket(DAY - 86_400_000, 50)], 3), mirrorDay(Y, B, 'phone', [bucket(DAY - 86_400_000, 80)], 4),
+  ], { from: DAY - 6 * 86_400_000, to: NOW + 1 });
+  assert.equal(inputOf(week, B), 80, '同一块日归档取版本 4 的');
+});
+
+test('旧来源（retired）一律不要：本机记录里的 legacy，在同一作者下，别台镜像的旧副本也不算', () => {
+  const summary = summarize([
+    stateOf(X, { author: A, friends: [B] }),
+    ...usageOf(X, { author: A, sourceId: 'machine-1', legacy: ['old-uuid'], buckets: [bucket(DAY + 1000, 100)] }),
+    mirrorDay(Y, A, 'old-uuid', [bucket(DAY + 1000, 100)]), mirrorToday(Y, A, 'old-uuid', [bucket(DAY + 1000, 100)]),
+    mirrorToday(Y, A, 'tablet', [bucket(DAY + 1000, 7)]),
+    mirrorToday(Y, B, 'old-uuid', [bucket(DAY + 1000, 5)]),
+  ], WINDOW);
+  assert.equal(inputOf(summary, A), 107, '本机 + 兄弟机器，不含旧 UUID');
+  assert.equal(inputOf(summary, B), 5, '别人的同名来源 ID 不受影响');
+});
+
+test('某个来源有新版记录时，不读它的旧版 coda/token-usage；只有旧版的好友照旧读', () => {
+  const legacy = (author, source) => mirrorOf(Y, { author, kind: 'coda/token-usage', id: `2026-11-20/${source}`, body: { blocks: { '01:00': { claude: { opus: { input: 11, output: 0, cacheRead: 0, cacheWrite: 0, turns: 1, reportedTurns: 1 } } } } } });
+  const summary = summarize([
+    stateOf(X, { author: A, friends: [B, C] }),
+    mirrorToday(Y, B, 'phone', [bucket(DAY + 1000, 50)]), legacy(B, 'phone'),
+    legacy(C, 'old-phone'),
+  ], WINDOW);
+  assert.equal(inputOf(summary, B), 50);
+  assert.equal(inputOf(summary, C), 11);
+});
+
+test('时间窗：今天取曲线，近 7 天曲线盖不到的日子取日归档，不双计', () => {
+  const old = bucket(DAY - 3 * 86_400_000 + 36_000_000, 100), recent = bucket(DAY + 3_600_000, 40);
+  const records = [stateOf(X, { author: A, friends: [B] }), mirrorDay(Y, B, 'phone', [old, recent]), mirrorToday(Y, B, 'phone', [old, recent])];
+  assert.equal(inputOf(summarize(records, WINDOW), B), 40, '今天：曲线里的 40，日归档里今天的那份被曲线盖住');
+  assert.equal(inputOf(summarize(records, { from: DAY - 6 * 86_400_000, to: NOW + 1 }), B), 140, '近 7 天：3 天前的日归档 + 今天曲线');
+  assert.equal(inputOf(summarize(records, { from: DAY, to: DAY + 1800_000 }), B), 0);
+});
+
+test('没分享的好友不进排名，另给个数：没有记录、记录被撤回（空记录体）的都算；自己总在榜上', () => {
+  const summary = summarize([
+    stateOf(X, { author: A, friends: [B, C, SAKURA] }),
+    mirrorToday(Y, B, 'phone', [bucket(DAY + 1000, 50)]),
+    mirrorOf(Y, { author: C, kind: 'coda/token-today', id: 'phone', version: 3, body: {} }),
+  ], WINDOW);
+  assert.deepEqual(summary.board.entries.map(entry => [entry.author, entry.self, entry.rank]), [[B, false, 1], [A, true, 2]]);
+  assert.equal(summary.board.unshared, 2);
+  assert.equal(summary.board.friends, 3);
+});
+
+test('撤回的记录版本更高：压过别台留着的旧副本，不算分享', () => {
+  const summary = summarize([
+    stateOf(X, { author: A, friends: [B] }),
+    mirrorToday(X, B, 'phone', [bucket(DAY + 1000, 50)], 1), mirrorOf(Y, { author: B, kind: 'coda/token-today', id: 'phone', version: 2, body: {} }),
+  ], WINDOW);
+  assert.deepEqual(summary.board.entries.map(entry => entry.author), [A]);
+  assert.equal(summary.board.unshared, 1);
+});
+
+test('没有好友（没装好友插件、没有身份）：friends 为 0，榜上只有自己', () => {
+  assert.equal(summarize([stateOf(X, { author: A })], WINDOW).board.friends, 0);
+  assert.equal(summarize([stateOf(X)], WINDOW).board.friends, 0);
+  assert.deepEqual(summarize([stateOf(X)], WINDOW).board.entries, []);
+});
+
+test('榜按总 Token 降序、再按回合数，排名从 1 起；各台状态里的作者都是「我」', () => {
+  const summary = summarize([
+    stateOf(X, { author: A, friends: [B, C] }), stateOf(Y, { author: C, friends: [B] }),
+    ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 10)] }),
+    ...usageOf(Y, { author: C, sourceId: 'y', buckets: [bucket(DAY + 1000, 300)] }),
+    mirrorToday(Y, B, 'phone', [bucket(DAY + 1000, 50)]),
+  ], WINDOW);
+  assert.deepEqual(summary.board.entries.map(entry => [entry.author, entry.rank, entry.self]), [[C, 1, true], [B, 2, false], [A, 3, true]]);
+});
+
+test('展示名：昵称 #4 位尾号，无昵称的公钥给 8 位短码；同昵称且末 4 位尾号相同时向左加位，包括只在别台状态里出现的作者', () => {
+  const shown = (...friends) => displayIds(summarize([stateOf(X, { author: SAKURA, friends }), stateOf(Y, { author: XS_A }), ...friends.map(friend => mirrorToday(Y, friend, 'phone', [bucket(DAY + 1000, 1)]))], WINDOW));
+  assert.deepEqual(shown(DIGITS, NO_NAME), { [SAKURA]: 'sakura #8283', [XS_A]: 'xs #4084', [DIGITS]: '07 #3120', [NO_NAME]: 'ffffffff' });
+  assert.deepEqual(shown(XS_B), { [SAKURA]: 'sakura #8283', [XS_A]: 'xs #04084', [XS_B]: 'xs #14084' });
+});
+
+test('分层的型号行跨来源合并：同一型号名下的请求项相加，轮数只算一次，好友副本也按型号名并进来', () => {
+  const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0, reportedTurns: 0 };
+  const row = (over, start = DAY + 1000) => ({ start, person: '', agent: 'codex', service: null, asked: 'gpt-5', served: null, ...zero, ...over });
+  const mine = [row({ served: 'gpt-5-2025', input: 900 }), row({ turns: 2, reportedTurns: 2 })];
+  const theirs = [row({ served: 'gpt-5-2025', input: 100 }), row({ turns: 1, reportedTurns: 1 })];
+  const summary = summarize([stateOf(X, { author: A, friends: [B] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: mine }), mirrorToday(Y, B, 'phone', theirs)], WINDOW);
+  assert.deepEqual(summary.mine.models.map(model => [model.model, model.totalTokens, model.turns]), [['gpt-5-2025', 900, 2]]);
+  assert.deepEqual(summary.board.entries.find(entry => entry.author === B).models.map(model => [model.model, model.totalTokens, model.turns]), [['gpt-5-2025', 100, 1]]);
+});
+
+test('状态记录原样交给页面：带机器名和记录 ID，页面用它写页脚提示', () => {
+  const state = stateOf(Y, { author: A, share: false, syncState: 'disabled', lastSyncAt: 5, error: '出错' });
+  const { states } = summarize([state], WINDOW);
+  assert.deepEqual(states, [{ id: state.id, owner: 'y', machine: 'rig', record: 'state', share: false, syncState: 'disabled', lastSyncAt: 5, error: '出错', withdrawal: null, author: A, friends: [] }]);
+});
+
+test('「我」每个型号按机器拆分：同一台的日归档与曲线不双计，只列有用量的机器，按 Token、回合、机器名排序', () => {
+  const other = (start, input, model) => ({ ...bucket(start, input), model });
+  const mac = [bucket(DAY + 1000, 100), bucket(DAY + 4000, 20), other(DAY + 2000, 5, 'haiku')], rig = [bucket(DAY + 3000, 30)], nas = [bucket(DAY + 3000, 30)];
+  const summary = summarize([
+    ...usageOf(X, { author: A, sourceId: 'x', buckets: mac }), ...usageOf(Y, { author: A, sourceId: 'y', buckets: rig }), ...usageOf({ id: 'z', name: 'NAS' }, { author: A, sourceId: 'z', buckets: nas }),
+  ], WINDOW);
+  const view = model => summary.mine.models.find(m => m.model === model).machines.map(m => [m.machine, m.input, m.turns, m.totalTokens]);
+  assert.deepEqual(view('opus'), [['Mac', 120, 2, 120], ['NAS', 30, 1, 30], ['rig', 30, 1, 30]]);
+  assert.deepEqual(view('haiku'), [['Mac', 5, 1, 5]]);
+  for (const model of summary.mine.models) for (const field of ['input', 'output', 'cacheRead', 'cacheWrite', 'turns', 'reportedTurns', 'totalTokens']) assert.equal(model.machines.reduce((n, m) => n + m[field], 0), model[field], `${model.model} ${field}`);
+  assert.ok(summary.board.entries.every(entry => entry.models.every(model => !('machines' in model))), '好友榜不带机器名');
+});
+
+// 「我」的型号总计与设备拆分出自同一份按机器各算的结果：两边的 Token 与回合逐项守恒。
+const FIELD_NAMES = ['input', 'output', 'cacheRead', 'cacheWrite', 'turns', 'reportedTurns', 'totalTokens'];
+function assertConserved(mine) {
+  for (const model of mine.models) for (const field of FIELD_NAMES) assert.equal(model.machines.reduce((n, m) => n + m[field], 0), model[field], `${model.model} ${field}`);
+  for (const field of FIELD_NAMES) assert.equal(mine.models.reduce((n, model) => n + model[field], 0), mine[field], field);
+}
+const zeros = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0, reportedTurns: 0 };
+const layer = over => ({ start: DAY + 1000, person: '', agent: 'codex', service: null, asked: 'gpt-5', served: null, ...zeros, ...over });
+
+test('Kimi K3.1 Pro 在「我」与好友榜均跨 Agent 合并，保留原请求名与高速版，旧价格记录也可计价', () => {
+  const code = 'kimi-code/k3.1-pro', go = 'opencode-go/kimi-k3.1-pro', canonical = 'moonshot/kimi-k3.1-pro';
+  const highspeed = 'kimi-code/k3.1-pro-highspeed';
+  const kimi = layer({ agent: 'kimi', asked: code, input: 1e6, output: 1e6, cacheWrite: 1e6, turns: 2, reportedTurns: 2 });
+  const opencode = layer({ agent: 'opencode', asked: go, input: 2e6, cacheRead: 5e6, turns: 3, reportedTurns: 3 });
+  const fast = layer({ agent: 'kimi', asked: highspeed, input: 1e6, turns: 1, reportedTurns: 1 });
+  const entries = [
+    stateOf(X, { author: A, friends: [B] }),
+    ...usageOf(X, { author: A, sourceId: 'x', buckets: [kimi, fast] }),
+    ...usageOf(Y, { author: A, sourceId: 'y', buckets: [opencode] }),
+    mirrorDay(X, B, 'laptop', [kimi, opencode, fast]),
+  ];
+  const standardPrice = [2, 10, 0.2, 2], fastPrice = [4, 20, 0.2, 4];
+  const oldPrices = pricesOf(X, { [code]: standardPrice, [go]: standardPrice, [highspeed]: fastPrice }).spec;
+  const freshPrices = buildPriceRecord({
+    used: usedModels(entries.map(entry => entry.spec)),
+    table: { [canonical]: standardPrice, 'moonshot/kimi-k3.1-pro-highspeed': fastPrice },
+    source: 'litellm', fetchedAt: NOW,
+  });
+  assert.deepEqual(freshPrices.models, { [canonical]: standardPrice, [highspeed]: fastPrice });
+
+  for (const record of [oldPrices, freshPrices]) {
+    const { mine, board } = summarize(entries, { ...WINDOW, prices: mergePrices([record]) });
+    assert.deepEqual(board.entries.map(entry => entry.author).sort(), [A, B]);
+    for (const summary of [mine, ...board.entries]) {
+      assert.deepEqual([summary.totalTokens, summary.turns, summary.cost, summary.unpricedTokens], [11e6, 6, 23, 0]);
+      assert.deepEqual(summary.models.map(m => [m.model, m.totalTokens, m.turns, m.cost]),
+        [[canonical, 10e6, 5, 19], [highspeed, 1e6, 1, 4]]);
+      const [standard] = summary.models;
+      assert.deepEqual(standard.agents.map(a => [a.agent, a.totalTokens, a.turns, a.cost]),
+        [['opencode', 7e6, 3, 5], ['kimi', 3e6, 2, 14]]);
+      assert.deepEqual(standard.items.map(i => [i.asked, i.totalTokens, i.turns, i.cost]),
+        [[go, 7e6, 3, 5], [code, 3e6, 2, 14]]);
+    }
+  }
+});
+
+test('「我」两台设备同一请求名跑到不同实际型号：型号总计与设备拆分的回合一致，各台的回合记在各自的型号上', () => {
+  const mac = [layer({ served: 'gpt-5-a', input: 100 }), layer({ turns: 2, reportedTurns: 2 })], rig = [layer({ served: 'gpt-5-b', input: 40 }), layer({ turns: 3, reportedTurns: 3 })];
+  const { mine } = summarize([...usageOf(X, { author: A, sourceId: 'x', buckets: mac }), ...usageOf(Y, { author: A, sourceId: 'y', buckets: rig })], WINDOW);
+  assert.deepEqual(mine.models.map(model => [model.model, model.totalTokens, model.turns, model.machines.map(m => [m.machine, m.totalTokens, m.turns])]),
+    [['gpt-5-a', 100, 2, [['Mac', 100, 2]]], ['gpt-5-b', 40, 3, [['rig', 40, 3]]]]);
+  assert.equal(mine.turns, 5);
+  assertConserved(mine);
+});
+
+test('「我」一台只有纯回合请求行、另一台有实际型号 Token 行：不抛错，结果守恒；空用量也安全', () => {
+  const mac = [layer({ turns: 2, reportedTurns: 2 })], rig = [layer({ served: 'gpt-5-a', input: 40 })];
+  const { mine } = summarize([...usageOf(X, { author: A, sourceId: 'x', buckets: mac }), ...usageOf(Y, { author: A, sourceId: 'y', buckets: rig })], WINDOW);
+  assert.deepEqual(mine.models.map(model => [model.model, model.totalTokens, model.turns, model.machines.map(m => [m.machine, m.totalTokens, m.turns])]),
+    [['gpt-5-a', 40, 0, [['rig', 40, 0]]], ['gpt-5', 0, 2, [['Mac', 0, 2]]]]);
+  assertConserved(mine);
+  const empty = summarize([], WINDOW).mine;
+  assert.deepEqual([empty.machines, empty.models, empty.totalTokens, empty.turns], [[], [], 0, 0]);
+});
+
+test('同一作者两台设备同一请求名跑到不同实际型号：「我」与好友榜里同一作者的各型号回合一致', () => {
+  const mac = [layer({ served: 'gpt-5-a', input: 100 }), layer({ turns: 2, reportedTurns: 2 })], rig = [layer({ served: 'gpt-5-b', input: 40 }), layer({ turns: 3, reportedTurns: 3 })];
+  const { mine, board } = summarize([stateOf(X, { author: A }), ...usageOf(X, { author: A, sourceId: 'x', buckets: mac }), ...usageOf(Y, { author: A, sourceId: 'y', buckets: rig })], WINDOW);
+  const turnsOf = models => models.map(model => [model.model, model.totalTokens, model.turns]);
+  assert.deepEqual(turnsOf(mine.models), [['gpt-5-a', 100, 2], ['gpt-5-b', 40, 3]]);
+  assert.deepEqual(turnsOf(board.entries.find(entry => entry.author === A).models), turnsOf(mine.models));
+});
+
+test('两台同名设备（owner、sourceId 不同）不合并：设备拆分保留两项、标签可区分、回合不互相串扰', () => {
+  const same = { id: 'y-1234', name: 'Mac' }, first = { id: 'x-abcd', name: 'Mac' };
+  const { mine } = summarize([...usageOf(first, { author: A, sourceId: 'x', buckets: [layer({ served: 'gpt-5', input: 100 }), layer({ turns: 2, reportedTurns: 2 })] }),
+    ...usageOf(same, { author: A, sourceId: 'y', buckets: [layer({ served: 'gpt-5', input: 40 }), layer({ turns: 3, reportedTurns: 3 })] }),
+    ...usageOf({ id: 'z', name: 'rig' }, { author: A, sourceId: 'z', buckets: [layer({ served: 'gpt-5', input: 1 })] })], WINDOW);
+  assert.deepEqual(mine.machines, ['Mac · abcd', 'Mac · 1234', 'rig'], '只有重名的加后缀');
+  assert.deepEqual(mine.models.map(model => [model.model, model.turns, model.machines.map(m => [m.machine, m.totalTokens, m.turns])]),
+    [['gpt-5', 5, [['Mac · abcd', 100, 2], ['Mac · 1234', 40, 3], ['rig', 1, 0]]]]);
+  assertConserved(mine);
+});
+
+test('同名设备的区分标签相撞：尾号相同向左加位，生成的标签撞上另一台的原名也避开，每台设备的用量都在', () => {
+  const dev = (id, name, input) => usageOf({ id, name }, { author: A, sourceId: id, buckets: [layer({ served: 'gpt-5', input })] });
+  const tail = summarize([...dev('aaaa1234', 'Mac', 1), ...dev('bbbb1234', 'Mac', 10), ...dev('c', 'rig', 100)], WINDOW).mine;
+  assert.deepEqual(tail.machines, ['Mac · 1234', 'Mac · b1234', 'rig']);
+  assert.deepEqual(tail.models[0].machines.map(m => [m.machine, m.totalTokens]), [['rig', 100], ['Mac · b1234', 10], ['Mac · 1234', 1]]);
+  const name = summarize([...dev('x-abcd', 'Mac', 1), ...dev('y-1234', 'Mac', 10), ...dev('z', 'Mac · abcd', 100)], WINDOW).mine;
+  assert.equal(new Set(name.machines).size, 3);
+  assert.deepEqual(name.machines, ['Mac · -abcd', 'Mac · 1234', 'Mac · abcd'], '生成的标签不与原名「Mac · abcd」相同');
+  assert.equal(name.totalTokens, 111);
+  assertConserved(name);
+});
+
+// ——— 趋势：每个人一列累计 Token，和榜单、「我」的合计出自同一次聚合 ———
+
+const HOUR = 3_600_000, DAYS = 86_400_000;
+// 在某个时区里按当地时间取窗口再汇总；用完还原时区。
+function trendIn(zone, range, now, entries) {
+  const saved = process.env.TZ;
+  process.env.TZ = zone;
+  try { return summarize(entries, { ...rangeWindow(range, now), range }); } finally { if (saved === undefined) delete process.env.TZ; else process.env.TZ = saved; }
+}
+const lineOf = (summary, author) => summary.trend.lines.find(line => line.author === author).cumulative;
+const monotone = list => list.every((value, i) => i === 0 || value >= list[i - 1]);
+
+test('趋势·今天：桶从当地 0 点到当前槽结束，累计不减，终点是榜单上的 Token 总量；没有用量的槽沿用上一个值', () => {
+  const summary = trendIn('UTC', 'today', NOW, [stateOf(X, { author: A, friends: [B] }),
+    ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 100), bucket(DAY + 3 * HOUR + 10 * 60_000, 40)] }),
+    mirrorToday(Y, B, 'phone', [bucket(DAY + 3 * HOUR, 7)])]);
+  const { starts } = summary.trend;
+  assert.equal(starts[0], DAY, '从当地 0 点开始');
+  assert.deepEqual(starts.slice(0, 3), [DAY, DAY + SLOT_MS, DAY + 2 * SLOT_MS]);
+  assert.ok(starts.at(-1) <= NOW && starts.at(-1) + SLOT_MS > NOW, '到当前槽（含 now 的那槽）为止');
+  assert.equal(starts.length, 9);
+  assert.deepEqual(lineOf(summary, A), [100, 100, 100, 100, 100, 100, 140, 140, 140]);
+  assert.deepEqual(lineOf(summary, B), [0, 0, 0, 0, 0, 0, 7, 7, 7]);
+  for (const line of summary.trend.lines) assert.ok(monotone(line.cumulative));
+  assert.equal(lineOf(summary, A).at(-1), summary.mine.totalTokens);
+  assert.equal(lineOf(summary, B).at(-1), summary.board.entries.find(entry => entry.author === B).totalTokens);
+});
+
+test('趋势·今天：超限的记录是 60 分钟一槽，按槽起点落进 30 分钟桶，终点仍是总量', () => {
+  const big = Array.from({ length: 24 }, (_, i) => ({ ...bucket(DAY + i * 600_000, 1), model: `m${i}`, agent: `a${i}` }));
+  const body = buildTodayBody(big, { now: NOW, maxBytes: 700 });
+  assert.equal(body.slotMs, HOUR);
+  const summary = trendIn('UTC', 'today', NOW, [stateOf(X, { author: A, friends: [B] }), mirrorOf(Y, { author: B, kind: 'coda/token-today', id: 'phone', version: 1, body })]);
+  assert.equal(lineOf(summary, B).at(-1), 24);
+  assert.deepEqual(lineOf(summary, B).slice(0, 4), [6, 6, 12, 12], '0:00、1:00 两个 60 分钟槽各 6 个十分钟桶');
+});
+
+test('趋势·近 7 天、近 30 天：按当地日期分桶，日归档与曲线拼接不双计，每条线的终点等于 summarize 给的总量', () => {
+  const mine = [bucket(DAY - 3 * DAYS + HOUR, 100), bucket(DAY - DAYS + 2 * HOUR, 200), bucket(DAY + 1000, 300), bucket(DAY + 3 * HOUR, 40)];
+  const phone = [bucket(DAY - 2 * DAYS + HOUR, 50), bucket(DAY - DAYS + HOUR, 5), bucket(DAY + 1000, 80)];
+  const entries = [stateOf(X, { author: A, friends: [B] }), ...usageOf(X, { author: A, sourceId: 'x', buckets: [...mine, bucket(DAY - 15 * DAYS, 9)] }),
+    mirrorDay(Y, B, 'phone', phone), mirrorToday(Y, B, 'phone', phone)];
+  const week = trendIn('UTC', '7d', NOW, entries);
+  assert.deepEqual(week.trend.starts, Array.from({ length: 7 }, (_, i) => DAY + (i - 6) * DAYS));
+  assert.deepEqual(lineOf(week, A), [0, 0, 0, 100, 100, 300, 640], '昨天的数据同时在日归档与曲线里，只算一次');
+  assert.deepEqual(lineOf(week, B), [0, 0, 0, 0, 50, 55, 135]);
+  for (const view of [week, trendIn('UTC', '30d', NOW, entries)]) {
+    assert.equal(lineOf(view, A).at(-1), view.mine.totalTokens);
+    assert.equal(lineOf(view, B).at(-1), view.board.entries.find(entry => entry.author === B).totalTokens);
+    for (const line of view.trend.lines) assert.ok(monotone(line.cumulative));
+  }
+  const month = trendIn('UTC', '30d', NOW, entries);
+  assert.equal(month.trend.starts.length, 30);
+  assert.equal(lineOf(month, A)[14], 9, '15 天前的用量落在第 15 个桶');
+  assert.equal(month.mine.totalTokens, 649);
+});
+
+test('趋势：日归档的行记在 UTC 零点，按它落在当地的哪一天归入；落在窗口之前的并进第一天，终点不丢', () => {
+  const now = Date.UTC(2026, 10, 25, 12);
+  const phone = [bucket(Date.UTC(2026, 10, 19, 1), 3), bucket(Date.UTC(2026, 10, 22, 1), 100)];
+  const entries = [stateOf(X, { author: A, friends: [B] }), mirrorDay(Y, B, 'phone', phone)];
+  const east = trendIn('Asia/Shanghai', '7d', now, entries);
+  assert.deepEqual(lineOf(east, B), [3, 3, 3, 103, 103, 103, 103], 'UTC+8：UTC 日零点是当地 8 点，仍是同一天');
+  const west = trendIn('America/New_York', '7d', now, entries);
+  assert.deepEqual(west.trend.starts.slice(0, 2), [Date.UTC(2026, 10, 19, 5), Date.UTC(2026, 10, 20, 5)]);
+  assert.deepEqual(lineOf(west, B), [3, 3, 103, 103, 103, 103, 103], 'UTC-5：UTC 日零点是前一天晚上，归入前一天；19 日那天早于窗口，并进第一天');
+  assert.equal(lineOf(west, B).at(-1), west.board.entries.find(entry => entry.author === B).totalTokens);
+});
+
+test('趋势：同一作者几台设备合计成这一行的线；没分享的好友没有线；榜上的自己不重复画', () => {
+  const summary = trendIn('UTC', 'today', NOW, [stateOf(X, { author: A, friends: [B, C] }), stateOf(Y, { author: A, friends: [B, C] }),
+    ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 100)] }), ...usageOf(Y, { author: A, sourceId: 'y', buckets: [bucket(DAY + 2 * HOUR, 30)] }),
+    mirrorToday(X, B, 'phone', [bucket(DAY + HOUR, 5)]), mirrorOf(Y, { author: C, kind: 'coda/token-today', id: 'old', version: 2, body: {} })]);
+  assert.deepEqual(summary.trend.lines.map(line => [line.author, line.self]), [[A, true], [B, false]]);
+  assert.deepEqual(lineOf(summary, A), [100, 100, 100, 100, 130, 130, 130, 130, 130]);
+  assert.equal(lineOf(summary, A).at(-1), summary.mine.totalTokens);
+});
+
+test('趋势：「我」那一行含经镜像收到的同作者别的设备，线的终点等于榜单行，「我」卡片仍是本机合计', () => {
+  const summary = trendIn('UTC', 'today', NOW, [stateOf(X, { author: A, friends: [B] }),
+    ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 100)] }),
+    mirrorToday(Y, A, 'tablet', [bucket(DAY + 2 * HOUR, 30)])]);
+  const row = summary.board.entries.find(entry => entry.author === A);
+  assert.equal(row.totalTokens, 130);
+  assert.equal(lineOf(summary, A).at(-1), row.totalTokens);
+  assert.deepEqual(lineOf(summary, A), [100, 100, 100, 100, 130, 130, 130, 130, 130]);
+  assert.equal(summary.mine.totalTokens, 100);
+});
+
+test('趋势：两个本机身份各有自己的线，终点是各自的榜单行', () => {
+  const summary = trendIn('UTC', 'today', NOW, [stateOf(X, { author: A, friends: [C] }), stateOf(Y, { author: B, friends: [C] }),
+    ...usageOf(X, { author: A, sourceId: 'x', buckets: [bucket(DAY + 1000, 100)] }), ...usageOf(Y, { author: B, sourceId: 'y', buckets: [bucket(DAY + 2 * HOUR, 20)] })]);
+  assert.deepEqual(summary.trend.lines.map(line => [line.author, line.self]), [[A, true], [B, true]]);
+  for (const author of [A, B]) assert.equal(lineOf(summary, author).at(-1), summary.board.entries.find(entry => entry.author === author).totalTokens);
+  assert.deepEqual([lineOf(summary, A).at(-1), lineOf(summary, B).at(-1), summary.mine.totalTokens], [100, 20, 120]);
+});
+
+test('趋势：没有榜单行（没有身份、没有状态记录）时只有本机合计一条线，终点等于「我」卡片', () => {
+  const summary = trendIn('UTC', 'today', NOW, [...usageOf(X, { author: null, sourceId: 'x', buckets: [bucket(DAY + 1000, 100)] }), ...usageOf(Y, { author: null, sourceId: 'y', buckets: [bucket(DAY + 2 * HOUR, 20)] })]);
+  assert.deepEqual(summary.board.entries, []);
+  assert.deepEqual(summary.trend.lines.map(line => [line.author, line.self]), [[null, true]]);
+  assert.equal(lineOf(summary, null).at(-1), 120);
+  assert.equal(summary.mine.totalTokens, 120);
+});
+
+test('趋势：没有数据时每个窗口都有桶、没有榜单行时只有本机一条全 0 的线；没给 range 不带 trend', () => {
+  for (const [range, size] of [['today', 9], ['7d', 7], ['30d', 30]]) {
+    const { trend } = trendIn('UTC', range, NOW, []);
+    assert.equal(trend.starts.length, size);
+    assert.deepEqual(trend.lines, [{ author: null, self: true, cumulative: Array(size).fill(0) }]);
+  }
+  assert.equal(summarize([], WINDOW).trend, undefined);
+});
+
+// 好友的当天曲线每 10 分钟才同步一次（离线时更久）：曲线没盖到「现在」时榜单用日归档顶替这一天，趋势不能在 UTC 零点出现台阶。
+const ramp = (size, points) => { const at = new Map(points); let sum = 0; return Array.from({ length: size }, (_, i) => (sum += at.get(i) ?? 0)); };
+const LATE = DAY + 10 * HOUR + 35 * 60_000, CURVE_AT = DAY + 10 * HOUR + 29 * 60_000;   // 现在 10:35；曲线是 10:29 生成的，到 10:30 为止
+const nightly = bucket(DAY + 2 * HOUR, 100), morning = bucket(DAY + 10 * HOUR + 5 * 60_000, 50), unsynced = bucket(DAY + 10 * HOUR + 32 * 60_000, 7);
+
+test('趋势·曲线没盖到现在：曲线里的槽照槽起点记，归档多出的部分补在曲线结束（10:30）那一桶，终点等于合计', () => {
+  const entries = [stateOf(X, { author: A, friends: [B] }), mirrorDay(Y, B, 'phone', [nightly, morning, unsynced]), mirrorToday(Y, B, 'phone', [nightly, morning], 1, CURVE_AT)];
+  const summary = trendIn('UTC', 'today', LATE, entries);
+  assert.equal(summary.board.entries.find(entry => entry.author === B).totalTokens, 157, '榜单仍取日归档');
+  assert.deepEqual(lineOf(summary, B), ramp(22, [[4, 100], [20, 50], [21, 7]]), '02:00、10:00 按槽递增，10:30 补差额，UTC 零点没有台阶');
+  assert.equal(lineOf(summary, B).at(-1), 157);
+  const week = trendIn('UTC', '7d', LATE, [...entries, mirrorDay(Y, B, 'old', [bucket(DAY - 3 * DAYS + HOUR, 11)])]);
+  assert.deepEqual(lineOf(week, B), ramp(7, [[3, 11], [6, 157]]));
+  assert.equal(lineOf(week, B).at(-1), week.board.entries.find(entry => entry.author === B).totalTokens);
+});
+
+test('趋势·曲线没盖到现在：东八区，当地零点前的曲线槽照常记，归档日的槽和补差额都落在当地时刻', () => {
+  const before = bucket(DAY - 4 * HOUR, 30);   // UTC 前一天 20:00 = 当地 04:00，不在这一天的归档里，走曲线
+  const summary = trendIn('Asia/Shanghai', 'today', LATE, [stateOf(X, { author: A, friends: [B] }), mirrorDay(Y, B, 'phone', [before, nightly, morning, unsynced]), mirrorToday(Y, B, 'phone', [before, nightly, morning], 1, CURVE_AT)]);
+  assert.deepEqual(lineOf(summary, B), ramp(38, [[8, 30], [20, 100], [36, 50], [37, 7]]));
+  assert.equal(lineOf(summary, B).at(-1), summary.board.entries.find(entry => entry.author === B).totalTokens);
+});
+
+test('趋势·只有日归档没有曲线：归档量记在窗口内这一天的第一个桶；归档比曲线还少时终点仍是归档量', () => {
+  const only = trendIn('UTC', 'today', LATE, [stateOf(X, { author: A, friends: [B] }), mirrorDay(Y, B, 'phone', [nightly, morning])]);
+  assert.deepEqual(lineOf(only, B), ramp(22, [[0, 150]]));
+  assert.equal(lineOf(only, B).at(-1), only.board.entries.find(entry => entry.author === B).totalTokens);
+  const week = trendIn('UTC', '7d', LATE, [stateOf(X, { author: A, friends: [B] }), mirrorDay(Y, B, 'phone', [bucket(DAY - 8 * DAYS, 5), bucket(DAY - 6 * DAYS + HOUR, 9), nightly])]);
+  assert.deepEqual(lineOf(week, B), ramp(7, [[0, 9], [6, 100]]), '近 7 天里第一天只有半天在窗口内也算，记在窗口第一个桶');
+  const stale = trendIn('UTC', 'today', LATE, [stateOf(X, { author: A, friends: [B] }), mirrorDay(Y, B, 'phone', [nightly]), mirrorToday(Y, B, 'phone', [nightly, morning], 1, CURVE_AT)]);
+  assert.deepEqual(lineOf(stale, B), ramp(22, [[4, 100]]));
+  assert.equal(lineOf(stale, B).at(-1), stale.board.entries.find(entry => entry.author === B).totalTokens);
+});
+
+test('趋势·曲线停在昨天、归档是今天：今天的归档量记在今天，不堆到曲线结束那一桶；终点仍等于合计', () => {
+  const entries = [stateOf(X, { author: A, friends: [B] }), mirrorDay(Y, B, 'phone', [bucket(DAY - DAYS + 5 * HOUR, 40), bucket(DAY + 2 * HOUR, 60)]),
+    mirrorToday(Y, B, 'phone', [bucket(DAY - DAYS + 5 * HOUR, 40)], 1, DAY - HOUR)];
+  const week = trendIn('UTC', '7d', LATE, entries);
+  assert.deepEqual(lineOf(week, B).slice(-2), [40, 100]);
+  assert.deepEqual(lineOf(week, B), ramp(7, [[5, 40], [6, 60]]));
+  assert.equal(lineOf(week, B).at(-1), week.board.entries.find(entry => entry.author === B).totalTokens);
+});

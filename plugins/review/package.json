@@ -2,8 +2,9 @@
   "name": "@coda-console/review",
   "id": "review",
   "displayName": "PR 生命流程",
-  "description": "会话开的 PR 从开出来起一条流程：每个新版本先跑项目声明的检查，再请另一家 Agent 评审，要求修改时交给开 PR 的会话处理、有分歧时交给你仲裁；通过后请你批准合并，跑过项目的合并前检查再合并，合并后按你的选择删除远程分支、调用项目的部署和发布流程，PR 合并或关闭时结束。",
-  "version": "2.10.0",
+  "description": "PR 从检查、评审到批准合并；简易开发与反思开发",
+  "icon": { "symbol": "checkmark.bubble.fill", "color": "purple" },
+  "version": "4.5.0",
   "categories": [
     "工作流程"
   ],
@@ -11,9 +12,19 @@
     "github"
   ],
   "contributes": {
+    "capabilities": [
+      "review-commit"
+    ],
     "configuration": {
       "title": "PR 生命流程",
       "properties": {
+        "review.autoRun": {
+          "title": "PR 自动运行",
+          "type": "boolean",
+          "order": 0,
+          "default": true,
+          "description": "会话开的 PR 新建或有新提交时自动开始 PR 生命流程，别人写的 PR 自动开始只评审。关掉后只能手动发起；会话或目录在「工作流」里单独设过的，按它们的。不影响简易开发和反思开发。"
+        },
         "review.reviewers": {
           "title": "评审组合",
           "type": "object",
@@ -46,21 +57,12 @@
             "opencode": {
               "agent": "claude-sdk",
               "mode": "auto"
+            },
+            "*": {
+              "agent": "codex",
+              "mode": "agent"
             }
           }
-        },
-        "review.blockingSeverity": {
-          "title": "阻塞级别",
-          "type": "string",
-          "order": 2,
-          "enum": [
-            "P0",
-            "P1",
-            "P2",
-            "P3"
-          ],
-          "default": "P2",
-          "description": "这一级及更严重的问题要求修改：交给开 PR 的会话处理，它不同意时交给你仲裁。更轻的问题不挡住 PR，评审仍算通过，写在 PR 评论和批准卡上。P0 最严重，P3 最轻。"
         },
         "review.principles": {
           "title": "评审重点",
@@ -82,12 +84,12 @@
               {
                 "const": "architecture",
                 "title": "架构与腐化",
-                "description": "绕过边界、依赖反向、第二个事实来源或第二套机制、复制核心逻辑、迁移做一半、死代码、为不存在的需求做的抽象。会扩散的按 P1。"
+                "description": "绕过边界、依赖反向、第二个事实来源或第二套机制、复制核心逻辑、迁移做一半、死代码、为不存在的需求做的抽象。"
               },
               {
                 "const": "tests",
                 "title": "测试",
-                "description": "缺少回归测试或失败路径的测试；不能失败的测试；依赖时序、顺序、外部环境的脆弱测试；不必要的重型或缓慢测试。偶发失败、会被照搬的写法按 P1。"
+                "description": "缺少回归测试或失败路径的测试；不能失败的测试；依赖时序、顺序、外部环境的脆弱测试；不必要的重型或缓慢测试。"
               }
             ]
           },
@@ -140,36 +142,18 @@
                 "description": "删除这个 PR 的远程源分支，本地分支和工作树保留"
               },
               {
-                "const": "deploy",
-                "title": "部署",
-                "description": "调用项目里的部署流程",
-                "workflowKind": "deploy"
-              },
-              {
-                "const": "preview",
-                "title": "发布预览版",
-                "description": "调用项目里的预览发布流程",
-                "workflowKind": "preview"
-              },
-              {
-                "const": "release",
-                "title": "发布正式版",
-                "description": "调用项目里的正式发布流程",
-                "workflowKind": "release"
-              },
-              {
                 "const": "notify",
                 "title": "全部完成后通知 Agent",
-                "description": "合并及所选删除分支、部署、发布结束后通知"
+                "description": "合并及所选删除分支、合并后的流程结束后通知"
               }
             ]
           },
           "default": [],
-          "description": "合并卡片初始勾选这些选项，直接点「合并」也按此执行。每次合并前可以调整；目录可以覆盖，且只显示该目录可用的选项。"
+          "description": "合并卡片初始勾选这些选项，直接点「合并」也按此执行。每次合并前可以调整；目录可以覆盖。合并后的流程勾不勾由项目里的流程自己声明。"
         }
       }
     },
-    "instructions": "开 PR 用 review-target-branch 查目标，以 --base 指定；叠放可用依赖分支。开出即评审；等前提的开草稿（-R 在 --draft 前），满足后 gh pr ready。只合并到目标分支。验证声明为流程或必需检查。正常结束只更新状态，任务与失败回会话，勿轮询。手动 pull-request 用 gh pr view 取完整地址传 pr，同 PR 复用未结束运行。",
+    "instructions": "反思开发由用户或 Agent 提议开启；同一 Agent 自审，结构改动先经用户确认；本运行管 PR、检查与合并，勿另启评审。沿用已有 PR 说明限制，由用户决定。开 PR 用 review-target-branch 查目标、--base 指定。待依赖或发布的 PR 先开草稿，满足后 gh pr ready。只合并进目标分支（空为默认），验证用流程或必需检查。手动启动传完整地址，复用未结束运行。",
     "commands": [
       {
         "name": "review-target-branch",

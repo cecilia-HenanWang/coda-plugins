@@ -1,0 +1,403 @@
+{
+  "name": "@coda-console/friends",
+  "id": "friends",
+  "displayName": "好友",
+  "description": "管理 Accord 身份与熟人好友通道，并提供业务无关的好友网关",
+  "icon": { "symbol": "person.2.fill", "color": "blue" },
+  "version": "0.21.0",
+  "categories": [
+    "Skills 与工具"
+  ],
+  "type": "module",
+  "engines": {
+    "coda": 52
+  },
+  "main": "main.mjs",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "uses": {
+    "friends/machine@1": [
+      "read"
+    ],
+    "coda/accord@1": [
+      "read",
+      "publish",
+      "manage",
+      "friend-streams",
+      "friend-shares"
+    ],
+    "coda/thread@1": ["read"],
+    "coda/session@1": ["read"],
+    "coda/machine@1": [
+      "read"
+    ],
+    "coda/agent@1": [
+      "read",
+      "lend"
+    ]
+  },
+  "optionalUses": {
+    "claude/friend-runtime@1": ["session"],
+    "remote-exec/machine@1": [
+      "use"
+    ]
+  },
+  "contributes": {
+    "agentLocalProxies": { "magpie-friend-claude": "magpie" },
+    "commands": [
+      { "name": "coda-friends-claude", "command": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/lib/claude-proxy-command.mjs\"" }
+    ],
+    "views": [
+      {
+        "id": "friends",
+        "title": "好友",
+        "entry": "view/index.html",
+        "in": [
+          "page"
+        ],
+        "icon": "person.2.fill",
+        "handles": ["shared-sessions"],
+        "frame": "document"
+      }
+    ],
+    "protocols": [
+      {
+        "name": "friends/session-share@1",
+        "title": "好友共享会话",
+        "operations": {},
+        "spec": { "type": "object", "additionalProperties": false },
+        "status": { "type": "object", "additionalProperties": false },
+        "streams": {
+          "read": { "shape": "http", "subprotocol": "coda-shared-session/1", "input": { "type": "object", "additionalProperties": true } },
+          "share": { "shape": "http", "subprotocol": "coda-shared-session/1", "input": { "type": "object", "additionalProperties": true } }
+        }
+      },
+      {
+        "name": "friends/social@1",
+        "title": "好友社交网关",
+        "description": "业务无关的好友网关：读好友与好友分享的记录，向好友发布、撤回记录；签名与记录全部透传 coda/accord@1，没有身份或证书过期时在本机排队，恢复后自动补发。",
+        "spec": {
+          "type": "object",
+          "properties": { "version": { "const": 1 } },
+          "required": ["version"],
+          "additionalProperties": false
+        },
+        "status": {
+          "type": "object",
+          "properties": {
+            "author": { "type": ["string", "null"] },
+            "certState": { "enum": ["no_identity", "needs_cert", "active"] },
+            "certUntil": { "type": "integer", "minimum": 0 },
+            "friendCount": { "type": "integer", "minimum": 0 },
+            "pendingCount": { "type": "integer", "minimum": 0 },
+            "pausedKinds": { "type": "array", "items": { "type": "string" } }
+          },
+          "required": ["author", "certState", "friendCount", "pendingCount", "pausedKinds"],
+          "additionalProperties": false
+        },
+        "operations": {
+          "friends": {
+            "safe": true,
+            "input": {
+              "type": "object",
+              "properties": { "includePending": { "type": "boolean" } },
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "selfAuthor": { "type": ["string", "null"] },
+                "certState": { "enum": ["no_identity", "needs_cert", "active"] },
+                "friends": { "type": "array", "items": { "type": "object" } }
+              },
+              "required": ["selfAuthor", "certState", "friends"],
+              "additionalProperties": false
+            }
+          },
+          "records": {
+            "safe": true,
+            "input": {
+              "type": "object",
+              "properties": {
+                "kind": { "type": "string", "minLength": 1 },
+                "author": { "type": "string" },
+                "id": { "type": "string", "minLength": 1, "maxLength": 256 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                "cursor": { "type": "string" },
+                "includeAudience": { "type": "boolean" }
+              },
+              "required": ["kind"],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "records": { "type": "array", "items": { "type": "object" } },
+                "truncated": { "type": "boolean" },
+                "nextCursor": { "type": "string" }
+              },
+              "required": ["records", "truncated"]
+            }
+          },
+          "publish": {
+            "idempotent": true,
+            "input": {
+              "type": "object",
+              "properties": {
+                "kind": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}(?:/[a-z][a-z0-9-]{0,63})?$" },
+                "id": { "type": "string", "minLength": 1, "maxLength": 256 },
+                "body": { "type": "object" },
+                "audience": {
+                  "type": "array",
+                  "items": { "type": "string", "pattern": "^(?:public|ed25519:[0-9a-f]{64})$" },
+                  "maxItems": 500,
+                  "default": ["public"]
+                }
+              },
+              "required": ["kind", "id", "body"],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "state": { "enum": ["synced", "queued", "paused", "no_identity", "needs_cert", "error"] },
+                "skipped": { "type": "boolean" },
+                "author": { "type": ["string", "null"] },
+                "version": { "type": "integer", "minimum": 0 },
+                "error": { "type": "string" }
+              },
+              "required": ["state"],
+              "additionalProperties": false
+            }
+          },
+          "retract": {
+            "idempotent": true,
+            "input": {
+              "type": "object",
+              "properties": {
+                "kind": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}(?:/[a-z][a-z0-9-]{0,63})?$" },
+                "id": { "type": "string", "minLength": 1, "maxLength": 256 }
+              },
+              "required": ["kind"],
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "state": { "enum": ["retracted", "queued", "no_identity", "needs_cert", "error"] },
+                "count": { "type": "integer", "minimum": 0 },
+                "queued": { "type": "integer", "minimum": 0 },
+                "truncated": { "type": "boolean" },
+                "error": { "type": "string" }
+              },
+              "required": ["state", "count"],
+              "additionalProperties": false
+            }
+          },
+          "outbox": {
+            "safe": true,
+            "input": {
+              "type": "object",
+              "properties": { "kind": { "type": "string" } },
+              "additionalProperties": false
+            },
+            "result": {
+              "type": "object",
+              "properties": {
+                "author": { "type": ["string", "null"] },
+                "certState": { "enum": ["no_identity", "needs_cert", "active"] },
+                "pausedKinds": { "type": "array", "items": { "type": "string" } },
+                "pendingCount": { "type": "integer", "minimum": 0 },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "kind": { "type": "string" },
+                      "id": { "type": "string" },
+                      "desired": { "enum": ["publish", "retract"] },
+                      "state": { "type": "string" },
+                      "lastSyncedAt": { "type": "integer", "minimum": 0 },
+                      "lastError": { "type": "string" }
+                    },
+                    "required": ["kind", "id", "desired", "state"],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": ["author", "certState", "pausedKinds", "pendingCount", "items"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "permissions": {
+          "read": { "title": "查看好友列表、读取好友分享的记录", "read": true, "operations": ["friends", "records"] },
+          "publish": { "title": "通过好友网关发布、撤回记录、查看待发队列", "operations": ["publish", "retract", "outbox"] }
+        }
+      },
+      {
+        "name": "friends/machine@1",
+        "title": "各台机器的好友身份摘要",
+        "description": "每台机器的本机 Accord 身份与好友摘要（作者、好友通道、证书状态、待回收的网络节点）：好友页是目录聚合视图，读它们就能一次看全各台，离线的机器也显示它最后写下的；不含私钥、入网码与证书签名。",
+        "spec": {
+          "type": "object",
+          "properties": { "author": { "type": ["string", "null"] } },
+          "required": ["author"],
+          "additionalProperties": false
+        },
+        "status": {
+          "type": "object",
+          "properties": {
+            "friends": { "type": "array", "items": { "type": "object" } },
+            "certificate": {
+              "type": ["object", "null"],
+              "properties": {
+                "key": { "type": "string" },
+                "root": { "type": "string" },
+                "active": { "type": "boolean" },
+                "from": { "type": "integer", "minimum": 0 },
+                "until": { "type": "integer", "minimum": 0 }
+              },
+              "additionalProperties": false
+            },
+            "networkRemovals": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": { "node": { "type": "string" }, "since": { "type": "integer", "minimum": 0 } },
+                "required": ["node", "since"],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": ["friends", "networkRemovals"],
+          "additionalProperties": false
+        },
+        "operations": {},
+        "permissions": {
+          "read": { "title": "读各台机器的好友身份与好友列表摘要", "read": true }
+        }
+      },
+      {
+        "name": "friends/agent-bridge@1",
+        "title": "借给好友的 Agent 的好友桥",
+        "description": "本机一条（key 为 local），只对好友开放：好友机器带本机授给它的 Agent 授权号（grant）打开六条流，好友插件核对来访机器与授权后，转到那份授权指向的本机 coda/agent@1 记录的同名流（lend 权限组），请求体与响应体原样转。ID 写在发给受授机器的定向目录（friends/rpc-agents）里。不对别的插件开放。",
+        "spec": { "type": "object", "properties": {}, "additionalProperties": false },
+        "status": { "type": "object", "properties": {}, "additionalProperties": false },
+        "operations": {},
+        "permissions": { "mcp-local": { "title": "把借用会话的 MCP 调用交还主控", "streams": ["mcp-local"] } },
+        "streams": {
+          "acp-out": {
+            "description": "同 coda/agent@1 的 acp-out，grant 是本机授给来访机器的 Agent 授权号。",
+            "shape": "read",
+            "frames": true,
+            "input": {
+              "type": "object",
+              "properties": { "callback": { "type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$" }, "grant": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" }, "participant": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" }, "connection": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" } },
+              "required": ["grant", "participant", "connection"],
+              "additionalProperties": false
+            }
+          },
+          "acp-in": {
+            "description": "同 coda/agent@1 的 acp-in，grant 是本机授给来访机器的 Agent 授权号。",
+            "shape": "write",
+            "frames": true,
+            "input": {
+              "type": "object",
+              "properties": { "grant": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" }, "connection": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" } },
+              "required": ["grant", "connection"],
+              "additionalProperties": false
+            }
+          },
+          "project-in": {
+            "description": "同 coda/agent@1 的 project-in，grant 是本机授给来访机器的 Agent 授权号。",
+            "shape": "write",
+            "input": {
+              "type": "object",
+              "properties": { "grant": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" }, "participant": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" }, "turn": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" } },
+              "required": ["grant", "participant", "turn"],
+              "additionalProperties": false
+            }
+          },
+          "project-out": {
+            "description": "同 coda/agent@1 的 project-out，grant 是本机授给来访机器的 Agent 授权号。",
+            "shape": "read",
+            "input": {
+              "type": "object",
+              "properties": { "grant": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" }, "participant": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" }, "turn": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" } },
+              "required": ["grant", "participant", "turn"],
+              "additionalProperties": false
+            }
+          },
+          "attachment-in": {
+            "description": "同 coda/agent@1 的 attachment-in，grant 是本机授给来访机器的 Agent 授权号。成功的应答（200 与 {\"path\"}）和失败原样带回。",
+            "shape": "write",
+            "input": {
+              "type": "object",
+              "properties": { "grant": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" }, "participant": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" }, "attachment": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" },
+                "name": { "type": "string", "minLength": 1, "maxLength": 255, "pattern": "^[^/\\u0000-\\u001f\\u007f]+$", "not": { "enum": [".", ".."] } } },
+              "required": ["grant", "participant", "attachment", "name"],
+              "additionalProperties": false
+            }
+          },
+          "mcp": { "shape": "http", "subprotocol": "coda-friend-mcp/1", "input": { "type": "object", "properties": {}, "additionalProperties": false } },
+          "mcp-local": { "shape": "http", "subprotocol": "coda-friend-mcp/1", "input": { "type": "object", "properties": {}, "additionalProperties": false } },
+          "file-out": {
+            "description": "同 coda/agent@1 的 file-out，grant 是本机授给来访机器的 Agent 授权号。请求的 Range，应答的状态（200、206、416）、Content-Range、Content-Length、Accept-Ranges 与失败原样带回。",
+            "shape": "read",
+            "input": {
+              "type": "object",
+              "properties": { "grant": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" }, "participant": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" },
+                "path": { "type": "string", "minLength": 1, "maxLength": 4096, "pattern": "^/[^\\u0000-\\u001f\\u007f]*$" } },
+              "required": ["grant", "participant", "path"],
+              "additionalProperties": false
+            }
+          }
+        }
+      }
+    ],
+    "protocolImplementations": [
+      "friends/social@1",
+      "friends/machine@1",
+      "friends/session-share@1",
+      "friends/agent-bridge@1",
+      "coda/agent-gateway@1"
+    ],
+    "directoryViews": [
+      "friends"
+    ],
+    "optionalProtocolImplementations": [
+      "remote-exec/machine@1"
+    ],
+    "friendStreams": [
+      { "kind": "friends/session-share@1", "streams": ["share"] },
+      { "kind": "friends/agent-bridge@1", "streams": ["acp-out", "acp-in", "project-in", "project-out", "attachment-in", "file-out", "mcp"] }
+    ],
+    "reservedAccordKinds": [
+      "friends/rpc-grant",
+      "friends/rpc-call",
+      "friends/rpc-answer",
+      "friends/rpc-agents",
+      "friends/session-read"
+    ]
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/coda-console/coda-plugins.git",
+    "directory": "plugins/friends"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "main.mjs",
+    "lib",
+    "view",
+    "THIRD-PARTY.md"
+  ],
+  "dependencies": {
+    "@coda-console/protocol": "6.42.0"
+  }
+}

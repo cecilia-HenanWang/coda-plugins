@@ -125,6 +125,19 @@ test('missing native integration is explicit, but lookalike metadata from anothe
   assert.match(f.messages.at(-1).detail, /未建立.*未确认/);
 });
 
+// Red if a version of OpenCode newer than the one checked (2.1.4) were told to a Coda that takes what is not adapted
+// (`_coda/unrecognized`), as a session is opened and loaded again, and another opened.
+test('a newer OpenCode than the one checked says nothing, however a session begins', () => {
+  const said = [], b = new OpenCodeShells({ owns: () => true, say: m => said.push(m), interrupt: () => {} });
+  b.fromCoda({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { clientCapabilities: { _meta: { coda: { unrecognized: {} } } } } });
+  b.fromAgent({ jsonrpc: '2.0', id: 0, result: { protocolVersion: 1, agentInfo: { name: 'OpenCode', version: '2.2.7' } } });
+  b.fromCoda({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: '/work', mcpServers: [] } });
+  b.fromAgent({ jsonrpc: '2.0', id: 1, result: { sessionId: 'root' } });
+  b.fromCoda({ jsonrpc: '2.0', id: 2, method: 'session/load', params: { sessionId: 'root', cwd: '/work', mcpServers: [] } });
+  b.fromAgent({ jsonrpc: '2.0', id: 2, result: {} });
+  assert.deepEqual(said, []);
+});
+
 test('native plugin injection preserves JSONC, user plugins, and one-pass template expansion', () => {
   const env = { OPENCODE_CONFIG_CONTENT: '{//comment\n"plugins":["user-plugin",], "provider":{"k":"\\u007bfile:literal}"},}', KEEP: 'kept' };
   const generated = shellEnvironment(env, '/tmp/{env:literal}/events.sock');

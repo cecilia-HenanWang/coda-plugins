@@ -19,11 +19,12 @@ export function fixtureSdk(argv = []) {
     queue = []; wake = null; closed = false; controller = new AbortController();
     constructor({ prompt, options }) {
       this.options = options; this.id = options.resume ?? options.sessionId; this.model = options.model ?? models[0].value; this.mode = options.permissionMode ?? 'default';
-      this.effort = options.settings?.effortLevel;
+      this.effort = options.settings?.effortLevel; this.ultracode = options.settings?.ultracode === true;
       this.entries = options.resume ? JSON.parse(readFileSync(path(options.cwd, this.id))) : [];
       this.persist(); queries.set(this.id, this);
       // What the client writes is read as it comes (`received`, all of it), and turns run one at a time: a message marked `next`
       // that comes while one runs is taken into it at its next tool round (fold), as Claude Code does; else it runs after it.
+      // A turn of Claude Code's own (own) takes in at its tool rounds whatever is queued, marked `next` or not.
       this.inbox = []; this.received = [];
       void (async () => { for await (const m of prompt) { if (this.closed) break; this.received.push(m); this.inbox.push(m); this.arrived?.(); } })();
       void (async () => { while (!this.closed) { const m = this.paused ? undefined : this.inbox.shift(); if (m) await this.respond(m); else await new Promise(r => { this.arrived = r; }); } })();
@@ -62,8 +63,9 @@ export function fixtureSdk(argv = []) {
       this.entries.push({ type: 'user', text, uuid: input.uuid }); this.persist();
       this.init();
       this.system('session_state_changed', { state: 'running' });
-      // Tests place the exact SDK error/result sequence themselves, without a timer or an implicit result racing it.
-      if (text === 'manual') return;
+      // Tests place the exact SDK error/result sequence themselves, without a timer or an implicit result racing it; a
+      // compaction's too when a test says so (`compactManual`).
+      if (text === 'manual' || (text === '/compact' && this.compactManual)) return;
       if (text === 'permission' || text === 'cancelled-permission') {
         const abort = text === 'cancelled-permission' ? setTimeout(() => this.controller.abort(), 200) : null;
         const answer = await this.options.canUseTool('Bash', { command: 'echo fixture' }, { signal: this.controller.signal,
@@ -272,10 +274,24 @@ export function fixtureSdk(argv = []) {
       this.emit({ type: 'result', subtype: 'success', is_error: false, stop_reason: 'end_turn', usage: {} });
       this.system('session_state_changed', { state: 'idle' });
     }
-    // The messages marked `next` that came while the turn ran, taken into it at a tool round: each said, and named by the result.
+    // The messages marked `next` that came while the turn ran, or any queued in a turn of Claude Code's own, taken into it at a
+    // tool round: each said, and named by the result.
     fold() {
-      for (const m of this.inbox.filter(m => m.priority === 'next')) { this.folded.push(m.uuid); this.text(`插话：${m.message.content}`); }
-      this.inbox = this.inbox.filter(m => m.priority !== 'next');
+      const taken = m => this.meta || m.priority === 'next';
+      for (const m of this.inbox.filter(taken)) { this.folded.push(m.uuid); this.text(`插话：${m.message.content}`); }
+      this.inbox = this.inbox.filter(m => !taken(m));
+    }
+    // A turn of Claude Code's own (meta), as a task's end opens one: what is given meanwhile waits behind it, until the test ends it
+    // (the function returned). It takes in what is queued by then at its last tool round, and its result names those, the last as
+    // `user_message_uuid` (sdk.d.ts 0.3.312).
+    own() {
+      const resume = this.pause(); this.meta = true; this.folded = []; this.init();
+      return () => {
+        this.fold(); this.meta = false;
+        this.emit({ type: 'result', subtype: 'success', is_error: false, stop_reason: 'end_turn', usage: {},
+          ...(this.folded.length ? { user_message_uuid: this.folded.at(-1), user_message_uuids: this.folded.slice(0, 64) } : {}) });
+        resume();
+      };
     }
     // `usage`: what each response of the main thread says it carried and wrote to the cache.
     text(text, id = randomUUID(), parent = null) {
@@ -284,7 +300,17 @@ export function fixtureSdk(argv = []) {
     }
     async setModel(model) { this.model = model; }
     async setPermissionMode(mode) { this.mode = mode; }
-    async applyFlagSettings(settings) { this.effort = settings.effortLevel; }
+    // As the SDK applies them: an effort moved to another without `ultracode` turns Ultracode off (`flags`: each applied).
+    async applyFlagSettings(settings) {
+      (this.flags ??= []).push(settings);
+      if ('effortLevel' in settings) { if (settings.effortLevel !== this.effort && !('ultracode' in settings)) this.ultracode = false; this.effort = settings.effortLevel; }
+      if ('ultracode' in settings) this.ultracode = settings.ultracode;
+    }
+    // Ultracode runs on the fixture model alone, its variant included.
+    async getSettings() {
+      const ultracodeAvailable = this.model.startsWith('fixture-model');
+      return { applied: { ultracode: ultracodeAvailable && this.ultracode, ultracodeAvailable } };
+    }
     // `cancelQueued`: the messages that came and are not taken yet go too, as Claude Code cancels them (`interrupts`: each asked).
     async interrupt(options) {
       (this.interrupts ??= []).push(options ?? null);

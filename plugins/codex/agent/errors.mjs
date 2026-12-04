@@ -1,25 +1,48 @@
+import { providerQuota, quotaReset, resetText, suggestedWait } from '../lib/errors.mjs';
+
 // codex-acp puts model-service errors in data.message, SDK-wrapped exceptions in data.details, and some configuration
 // errors in a string data payload. Explain them in ACP's standard message so clients need not know those private shapes.
 export function explainCodexError(message) {
   if (!message || typeof message !== 'object' || !('id' in message) || 'method' in message) return message;
   const error = message.error;
   if (!error || typeof error.message !== 'string') return message;
-  const parts = [error.message];
+  const resetAt = error.data?._meta?.coda?.failure?.resetAt;
+  const readable = text => resetAt ? text.replace(resetText, (_, prefix, time) => `${prefix}<t:${time}>`) : text;
+  const parts = [readable(error.message)];
   for (const value of [error.data?.message, error.data?.details, error.data]) {
-    const detail = typeof value === 'string' ? value.trim() : '';
+    const detail = typeof value === 'string' ? readable(value.trim()) : '';
     if (detail && !parts.some(part => part.includes(detail))) parts.push(detail);
   }
-  return parts.length === 1 ? message : { ...message, error: { ...error, message: parts.join('\n\n') } };
+  const explained = parts.join('\n\n');
+  return explained === error.message ? message : { ...message, error: { ...error, message: explained } };
 }
+
+// The ChatGPT login gone (docs/agent-protocol.md「需要重新登录」): Codex's own words when refreshing the access token fails for good
+// (its refresh token expired, was already used or revoked, or the account was logged out or switched). Its `unauthorized` kind and a
+// bare 401 or 403 also cover a wrong API key or a missing permission, which logging in again does not mend, so they stay unmarked.
+const loginLost = /^Your access token could not be refreshed\b[^\n]*\bsign in again\b/;
 
 // Native service facts, not a retry policy: Coda decides when/how often to try again. Explicit permanent kinds win over
 // generic messages (in particular, quota failures also arrive as JSON-RPC Internal error).
 export function codexFailureData(error, input) {
   const data = error.data && typeof error.data === 'object' && !Array.isArray(error.data) ? error.data : {};
   const info = data.codexErrorInfo;
+  const reported = failure => ({ ...data, _meta: { ...data._meta, coda: { ...data._meta?.coda, failure } } });
+  const quota = () => { const resetAt = quotaReset(error, data); return reported({ kind: 'quota_exhausted', ...(resetAt ? { resetAt } : {}) }); };
+  if (info === 'usageLimitExceeded') return quota();
   const message = typeof data.message === 'string' ? data.message : typeof data.details === 'string' ? data.details : typeof error.data === 'string' ? error.data : error.message;
   let provider; try { provider = JSON.parse(message); } catch {}
   const status = provider?.status ?? (info && typeof info === 'object' ? Object.values(info)[0]?.httpStatusCode : null);
+  if (loginLost.test(message?.trim()))
+    return { ...reported({ kind: 'auth_required', login: 'ChatGPT 账号' }), ...(data.message || data.details ? {} : { details: message }) };
+  const accepted = data._meta?.coda?.failure?.input === 'accepted' ? 'accepted' : input;
+  if (status === 429 && info && typeof info === 'object' && 'httpConnectionFailed' in info) {
+    const text = [data.additionalDetails, message].filter(value => typeof value === 'string').join('\n');
+    if (providerQuota.test(text)) return quota();
+    const retryAfterMs = suggestedWait(text);
+    return { ...reported({ kind: 'service_unavailable', input: accepted, ...(retryAfterMs == null ? {} : { retryAfterMs }) }),
+      ...(data.message || data.details ? {} : { details: error.message }) };
+  }
   const permanent = ['usageLimitExceeded', 'unauthorized', 'contextWindowExceeded', 'sessionBudgetExceeded',
     'cyberPolicy', 'misalignmentPolicyViolation', 'sandboxError', 'threadRollbackFailed'].includes(info) || [401, 403].includes(status);
   const unavailableModel = provider?.type === 'error' && status === 400 && provider.error?.type === 'invalid_request_error' &&
@@ -32,8 +55,7 @@ export function codexFailureData(error, input) {
     (info === 'other' && message === 'Selected model is at capacity. Please try a different model.') ||
     (info == null && error.code === -32603 && message?.trim() === 'Internal error'));
   if (!temporary) return data;
-  return { ...data, ...(data.message || data.details ? {} : { details: error.message }),
-    _meta: { ...data._meta, coda: { ...data._meta?.coda, failure: { kind: 'service_unavailable', input: data._meta?.coda?.failure?.input === 'accepted' ? 'accepted' : input } } } };
+  return { ...reported({ kind: 'service_unavailable', input: accepted }), ...(data.message || data.details ? {} : { details: error.message }) };
 }
 
 // codex-acp 1.12 only throws quota/auth failures for plain ACP clients; other failed native turns look successful.

@@ -2,8 +2,11 @@
   "name": "@coda-console/grok",
   "id": "grok",
   "displayName": "Grok",
-  "description": "Grok Agent：适配运行机上 Grok CLI 的 ACP 与审批模式；资源页的「Grok」面板显示账号与额度，可从 Coda 安装和登录。",
-  "version": "1.4.0",
+  "description": "用 Grok CLI 跑会话",
+  "version": "1.11.1",
+  "engines": {
+    "coda": 38
+  },
   "categories": [
     "Agent"
   ],
@@ -20,9 +23,12 @@
         "modes": {
           "title": "审批模式",
           "unset": "按运行机配置",
+          "note": "切换对后续消息生效；新会话未选择时沿用运行机的 Grok 配置。",
+          "manual": null,
           "auto": "auto",
           "full": "always-approve",
-          "note": "切换对后续消息生效；新会话未选择时沿用运行机的 Grok 配置。"
+          "safe": [],
+          "default": null
         },
         "skillsDir": ".agents/skills",
         "configFiles": [
@@ -31,23 +37,30 @@
         "setupHint": "请在「资源」里为运行机添加 Grok。"
       }
     ],
-    "panels": [
+    "protocolImplementations": [
       {
-        "id": "account",
-        "title": "Grok",
-        "command": "node \"$CODA_PLUGIN_PATH/scripts/panel.mjs\"",
-        "maxAge": "PT5M",
-        "signIn": {
-          "command": "g=\"$HOME/.grok/bin/grok\"; [ -x \"$g\" ] || g=grok; BROWSER=/usr/bin/true NO_COLOR=1 exec \"$g\" login --device-auth",
-          "installed": "test -x \"$HOME/.grok/bin/grok\" || command -v grok >/dev/null",
-          "install": "SHELL= PATH=\"$HOME/.grok/bin:$PATH\" exec bash -c 'set -o pipefail; curl -fsSL https://x.ai/cli/install.sh | bash'",
-          "note": "登录保存在这台机器的 Grok CLI 里，由它自己续期；可以用 X 账号确认。"
+        "kind": "coda/resource@1",
+        "commands": {
+          "sign-in": "scripts/sign-in.mjs",
+          "install": "scripts/install.mjs"
         }
       }
     ],
-    "setup": {
-      "command": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/setup.mjs\""
-    }
+    "records": [
+      {
+        "kind": "coda/resource@1",
+        "command": "scripts/resource.mjs"
+      }
+    ],
+    "tools": {
+      "grok": {
+        "find": ["~/.grok/bin/grok", "grok"],
+        "minimum": "1.0.52",
+        "version": ["--version"],
+        "install": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/install.mjs\""
+      }
+    },
+    "agentTools": { "grok": ["grok"] }
   },
   "license": "MIT",
   "repository": {

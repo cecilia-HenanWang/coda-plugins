@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- PR 生命流程（docs/plugins.md「内置插件：PR 生命流程」）：会话开的 PR 从开出来起一条运行，走到合并或关闭才结束。
      草稿：等作者标记为可评审。
-     检查：在这个提交上调用项目声明为检查的流程（coda:kind="check"），再等它在 GitHub 上的检查都有结果；有没通过的交给开 PR 的会话。
-     评审：另一家 Agent 评审这个版本；要求修改交给开 PR 的会话，它不同意交给你仲裁。有新提交就从头再来。
+     检查：在这个提交上调用项目加入挂点 check 的流程（检查），再等它在 GitHub 上的检查都有结果；有没通过的交给开 PR 的会话。
+     评审：另一家 Agent 评审这个版本，只有「必须修」要求修改，交给开 PR 的会话，它不同意交给你仲裁。有新提交就从头再来；再评时只评上次评过的提交之后的变动。
      叠放：base 不是合并目标分支的不合并，等 base 改过去再接着走。
-     合并：请你批准，再在这个提交上调用项目声明为合并前检查的流程（coda:kind="premerge"），都通过才合并；没通过或 GitHub 没合并就交给开 PR 的会话，
+     合并：请你批准，再在这个提交上调用项目加入挂点 premerge 的流程（合并前检查），都通过才合并；没通过或 GitHub 没合并就交给开 PR 的会话，
      它推了新提交、评审通过后按你的批准合并，不再问。
      删除分支：你勾选后，等 GitHub 确认合并，再删除仍指向该提交的远程源分支；本地分支与工作树保留。
-     部署与发布：合并后按你勾选的，在合并提交上调用项目里声明为这一类的流程（coda:kind）。
-     PR 在 GitHub 上合并或关闭，运行随之结束。也可以手动发起（传 GitHub 返回的 PR 地址），只评审一次。BPMN 2.0，由 Coda 执行（docs/workflows.md）。 -->
+     合并后的流程：合并后在合并提交上运行你在批准卡上勾的流程（项目里加入挂点 merged 的）。
+     PR 在 GitHub 上合并或关闭，运行随之结束。也可以手动发起（传 GitHub 返回的 PR 地址），只评审一次；先问 GitHub 是不是自己的 PR，别人的不进这条流程，改用 pull-request-review。BPMN 2.0，由 Coda 执行（docs/workflows.md）。 -->
 <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:coda="https://coda.pub/schema/bpmn/1.0"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" id="pull-request-definitions" targetNamespace="https://coda.pub/plugins/review">
   <message id="dispatch" name="workflow.dispatch" />
@@ -17,9 +17,9 @@
   <message id="ready" name="pull_request.ready_for_review" />
   <message id="edited" name="pull_request.edited" />
   <message id="closed" name="pull_request.closed" />
-  <process id="pull-request" name="PR 生命流程" isExecutable="true"
+  <process id="pull-request" name="PR 生命流程" isExecutable="true" coda:autoRun="=vars.review.autoRun"
     coda:key='=lower case(if github.event.pull_request.html_url != null then github.event.pull_request.html_url
-      else if matches(inputs.pr, "^https://github[.]com/[a-z0-9_.-]+/[a-z0-9_.-]+/pull/[1-9][0-9]*$", "i") then inputs.pr else null)'
+      else if matches(inputs.pr, "^[hH][tT][tT][pP][sS]://([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?[.])+[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?/([A-Za-z0-9_.-]{3,}|[A-Za-z0-9_-][A-Za-z0-9_.-]?|[.][A-Za-z0-9_-])/([A-Za-z0-9_.-]{3,}|[A-Za-z0-9_-][A-Za-z0-9_.-]?|[.][A-Za-z0-9_-])/pull/[1-9][0-9]*$") and not(matches(inputs.pr, "^[hH][tT][tT][pP][sS]://[^/]*[.][0-9]+/")) and 253 >= string length(substring before(substring after(inputs.pr, "://"), "/")) then inputs.pr else null)'
     coda:title='PR {{if github.event.coda.heard = null then (if review.pr = null then inputs.pr else review.pr) else "#" + string(github.event.number) + " " + github.event.pull_request.title}}'>
     <extensionElements>
       <coda:input name="pr" label="PR 地址" required="true" description="GitHub 返回的完整 PR 地址，不带末尾斜线、查询参数或片段；编号先用 gh pr view 解析。已有未结束运行时复用它" />
@@ -30,7 +30,24 @@
     <startEvent id="asked" name="手动发起"><messageEventDefinition messageRef="dispatch" /></startEvent>
     <sequenceFlow id="new-open" sourceRef="new" targetRef="opening" />
     <sequenceFlow id="pushed-open" sourceRef="pushed" targetRef="opening" />
-    <sequenceFlow id="asked-review" sourceRef="asked" targetRef="reviewing" />
+    <sequenceFlow id="asked-whose" sourceRef="asked" targetRef="whose" />
+
+    <!-- 手动发起先问一次 GitHub：PR 的作者是不是本机用于这个仓库的账号。别人写的代码不进这条处理链（检查、合并前检查、修复任务、批准、合并、部署），
+         手动发起也一样，这样的 PR 改用「只评审」的流程 pull-request-review；问不到就失败，不猜。自动入口收到的本来只有自己的 PR（别人的发 foreign_pull_request.*）。 -->
+    <scriptTask id="whose" name="看 PR 是谁的" coda:timeout="2" coda:checkout="false" coda:status="看 PR 是谁的" scriptFormat="bash">
+      <extensionElements>
+        <coda:env name="URL" value="=inputs.pr" />
+        <coda:output name="mine" />
+      </extensionElements>
+      <script>node "${CODA_PLUGIN_PATH}/scripts/mine.mjs"</script>
+    </scriptTask>
+    <sequenceFlow id="whose-known" sourceRef="whose" targetRef="owned" />
+    <exclusiveGateway id="owned" name="自己的 PR 吗" default="asked-review" />
+    <sequenceFlow id="asked-review" sourceRef="owned" targetRef="reviewing" />
+    <sequenceFlow id="asked-foreign" sourceRef="owned" targetRef="foreign-pr">
+      <conditionExpression xsi:type="tFormalExpression">=not(whose.mine)</conditionExpression>
+    </sequenceFlow>
+    <endEvent id="foreign-pr" coda:status="别人的 PR，不进这条流程：评审它请用「只评审」的流程 pull-request-review（参数 pr 同这个地址）" />
 
     <!-- 每次有了新版本都从这里重新看：草稿等作者，不是草稿就先等检查、再评审。 -->
     <exclusiveGateway id="opening" name="草稿吗" default="to-checking" />
@@ -52,15 +69,15 @@
     <boundaryEvent id="closed-while-drafted" name="PR 关闭" attachedToRef="drafting"><messageEventDefinition messageRef="closed" /></boundaryEvent>
     <sequenceFlow id="drafted-closed" sourceRef="closed-while-drafted" targetRef="ended" />
 
-    <!-- 检查：机器检查便宜，先过了它们再请 Agent 评审。项目在自己的仓库里声明哪些流程是检查（coda:kind="check"）：这里在这个提交上调用它们，
+    <!-- 检查：机器检查便宜，先过了它们再请 Agent 评审。项目在自己的仓库里让检查流程加入挂点 check：这里在这个提交上调用它们，
          一个没通过（运行失败）就交给开 PR 的会话；都通过了，再等这个提交在 GitHub 上的全部检查（项目检查写的状态、GitHub Actions 等）有结果，
-         它们的一句话结论交给评审方、写在批准卡上。会话推新提交就从头再来；重跑外部检查或处理好别的后答复，再跑一遍。 -->
+         它们的一句话结论交给评审方、写在批准卡上。会话推了新提交就答复「已推送新版本」，等新提交从头再来；重跑外部检查或处理好别的后答复，再跑一遍。 -->
     <subProcess id="checking" name="检查">
       <startEvent id="checking-in" />
       <sequenceFlow id="c-in" sourceRef="checking-in" targetRef="run-checks" />
       <serviceTask id="run-checks" name="跑项目的检查" coda:action="run-workflows" coda:status="跑项目的检查">
         <extensionElements>
-          <coda:param name="kind" value="check" />
+          <coda:param name="hook" value="check" />
           <coda:param name="commit" value="=github.event.pull_request.head.sha" />
         </extensionElements>
       </serviceTask>
@@ -82,29 +99,44 @@
         <conditionExpression xsi:type="tFormalExpression">=not(checks.passed)</conditionExpression>
       </sequenceFlow>
       <sequenceFlow id="checks-passed" sourceRef="checked" targetRef="checking-out" />
-      <userTask id="fix-checks" name="检查没通过：处理后答复" coda:status="检查没通过：开 PR 的会话处理中" coda:completeLabel="已处理，再跑检查" coda:rejectLabel="处理不了">
+      <userTask id="fix-checks" name="检查没通过：处理后答复" coda:status="检查没通过：开 PR 的会话处理中">
         <documentation>PR #{{github.event.number}}（{{github.event.pull_request.html_url}}）的检查没通过。没通过的项目检查列在这次运行页的「调用的流程」里（运行 {{run.id}}）；
 GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 查看。
 
-请查明原因。是这次改动导致的就修改、验证并推送新版本（新版本会重新检查、评审），不必答复这个任务；检查本身出了问题（偶发、机器离线），处理好后答复 completed，项目的检查会再跑一遍，GitHub 上的其他检查要你自己重跑。做不了就答复 rejected，在 note 里写明原因，交给用户。</documentation>
+请查明原因。是这次改动导致的就修改、验证并推送新版本，再答复 completed、choice pushed：这个版本不再重跑检查，新版本会重新检查、评审；检查本身出了问题（偶发、机器离线），处理好后答复 completed、choice again，项目的检查会再跑一遍，GitHub 上的其他检查要你自己重跑。做不了就答复 rejected，在 note 里写明原因，交给用户。</documentation>
+        <extensionElements>
+          <coda:choice id="again" name="已处理，再跑检查" primary="true" />
+          <coda:choice id="pushed" name="已推送新版本" />
+        </extensionElements>
       </userTask>
-      <sequenceFlow id="run-again" sourceRef="fix-checks" targetRef="run-checks" />
+      <sequenceFlow id="to-fixed-checks" sourceRef="fix-checks" targetRef="fixed-checks" />
+      <exclusiveGateway id="fixed-checks" name="推送了吗" default="run-again" />
+      <sequenceFlow id="checks-fix-pushed" sourceRef="fixed-checks" targetRef="checking-fixing">
+        <conditionExpression xsi:type="tFormalExpression">=fix-checks.chose.pushed</conditionExpression>
+      </sequenceFlow>
+      <sequenceFlow id="run-again" sourceRef="fixed-checks" targetRef="run-checks" />
       <boundaryEvent id="checks-stuck" name="做不了" attachedToRef="fix-checks"><errorEventDefinition /></boundaryEvent>
       <sequenceFlow id="to-checks-user" sourceRef="checks-stuck" targetRef="checks-user" />
-      <userTask id="checks-user" name="检查没通过：等你处理" coda:assignee="user" coda:handback="false" coda:status="检查没通过：等你处理" coda:completeLabel="再跑检查" coda:rejectLabel="不再等">
+      <userTask id="checks-user" name="检查没通过：等你处理" coda:assignee="user" coda:status="检查没通过：等你处理" coda:completeLabel="再跑检查" coda:rejectLabel="不再等">
         <documentation>PR #{{github.event.number}}（{{github.event.pull_request.html_url}}）的检查没通过，开 PR 的会话处理不了，理由在这次运行的「检查没通过：处理后答复」任务里；
 没通过的项目检查见运行页「调用的流程」，GitHub 上的检查见 PR 页面。
 
 处理好后选「再跑检查」；推送新提交也会从头再来。</documentation>
       </userTask>
       <sequenceFlow id="run-again-by-user" sourceRef="checks-user" targetRef="run-checks" />
-      <endEvent id="checking-out" />
+      <endEvent id="checking-out"><extensionElements><coda:output name="outcome" value="passed" /></extensionElements></endEvent>
+      <endEvent id="checking-fixing" name="等新提交"><extensionElements><coda:output name="outcome" value="fixing" /></extensionElements></endEvent>
     </subProcess>
     <boundaryEvent id="pushed-while-checking" name="新提交" attachedToRef="checking"><messageEventDefinition messageRef="synchronize" /></boundaryEvent>
     <sequenceFlow id="checking-pushed" sourceRef="pushed-while-checking" targetRef="opening" />
     <boundaryEvent id="closed-while-checking" name="PR 关闭" attachedToRef="checking"><messageEventDefinition messageRef="closed" /></boundaryEvent>
     <sequenceFlow id="checking-closed" sourceRef="closed-while-checking" targetRef="ended" />
-    <sequenceFlow id="to-reviewing" sourceRef="checking" targetRef="reviewing" />
+    <sequenceFlow id="checked-out" sourceRef="checking" targetRef="after-checking" />
+    <exclusiveGateway id="after-checking" name="接下来" default="to-reviewing" />
+    <sequenceFlow id="checked-fixing" sourceRef="after-checking" targetRef="waiting">
+      <conditionExpression xsi:type="tFormalExpression">=checking.outcome = "fixing"</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="to-reviewing" sourceRef="after-checking" targetRef="reviewing" />
 
     <!-- 评审这个版本：同一个提交在同一个 base 上评审通过过就不再评；自动评审到了上限请你决定。结束时 head 是通过的那个提交，合并只合它。 -->
     <subProcess id="reviewing" name="评审">
@@ -122,7 +154,6 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
       <scriptTask id="review" name="交叉评审" coda:audience="user" coda:timeout="120" coda:status="评审中" scriptFormat="bash">
         <extensionElements>
           <coda:env name="REVIEWERS" value="=vars.review.reviewers" />
-          <coda:env name="BLOCKING" value="=vars.review.blockingSeverity" />
           <coda:env name="PRINCIPLES" value="=vars.review.principles" />
           <coda:env name="SESSION" value="=github.event.coda.session" />
           <coda:env name="PULL_REQUEST" value="=github.event.pull_request" />
@@ -139,6 +170,7 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
           <coda:output name="rules" />
           <coda:output name="files" />
           <coda:output name="pr" />
+          <coda:output name="open" />
           <coda:output name="head" />
           <coda:output name="base" />
           <coda:output name="count" />
@@ -153,7 +185,7 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
       </sequenceFlow>
       <sequenceFlow id="approved" sourceRef="verdict" targetRef="passed" />
 
-      <userTask id="limit" name="评审次数已到上限" coda:assignee="user" coda:handback="false" coda:status="评审次数已到上限：等你决定">
+      <userTask id="limit" name="评审次数已到上限" coda:assignee="user" coda:status="评审次数已到上限：等你决定">
         <documentation>PR #{{github.event.number}} 在这条运行里已自动评审 {{review.count}} 次，到了上限（{{vars.review.maxReviews}} 次）。当前版本 {{github.event.pull_request.head.sha}} 还没评审过。
 
 最近一次评审（提交 {{review.head}}）：{{review.line}}
@@ -174,7 +206,7 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
       <sequenceFlow id="released" sourceRef="limit-how" targetRef="released-at-limit" />
 
       <userTask id="fix" name="处理评审意见" coda:status="评审要求修改：处理评审意见" coda:completeLabel="已修改并推送" coda:rejectLabel="不同意评审意见">
-        <documentation>交叉评审要求修改 PR {{review.pr}}，阻塞级别（{{vars.review.blockingSeverity}}）及以上的问题如下（本任务只处理这些问题）：
+        <documentation>交叉评审要求修改 PR {{review.pr}}，必须修的问题如下（本任务只处理这些问题）：
 
 {{review.findings}}
 
@@ -182,14 +214,14 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
 
 {{review.rules}}
 
-请照这些规则独立核实：没有可达的触发路径的、属于规则说不报的、按严重程度的定义其实低于阻塞级别的，都不算成立。
+请照这些规则独立核实：没有可达的触发路径的、属于规则说不报的、按级别的定义其实不算必须修的，都不算成立。
 成立的就修改、验证并推送新版本（新版本会自动重新评审），然后用 completed 答复。不同意的，用 rejected 答复，在 note 里写明理由和依据的规则，交给用户仲裁；用户维持评审意见时这个任务会再交给你。</documentation>
       </userTask>
       <sequenceFlow id="fixed" sourceRef="fix" targetRef="fixing" />
       <boundaryEvent id="disputed" name="不同意" attachedToRef="fix"><errorEventDefinition /></boundaryEvent>
       <sequenceFlow id="to-arbitrate" sourceRef="disputed" targetRef="arbitrate" />
-      <userTask id="arbitrate" name="仲裁评审意见" coda:assignee="user" coda:handback="false" coda:status="评审意见有分歧：等你仲裁" coda:completeLabel="放行本次评审" coda:rejectLabel="按评审意见修改">
-        <documentation>交叉评审要求修改 PR {{review.pr}}，开 PR 的会话不同意，理由在这次运行的「处理评审意见」任务里。阻塞级别及以上的问题：
+      <userTask id="arbitrate" name="仲裁评审意见" coda:assignee="user" coda:status="评审意见有分歧：等你仲裁" coda:completeLabel="放行本次评审" coda:rejectLabel="按评审意见修改">
+        <documentation>交叉评审要求修改 PR {{review.pr}}，开 PR 的会话不同意，理由在这次运行的「处理评审意见」任务里。必须修的问题：
 
 {{review.findings}}
 
@@ -284,12 +316,17 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
         <sequenceFlow id="as-approved" sourceRef="standing" targetRef="premerge">
           <conditionExpression xsi:type="tFormalExpression">=approval.base = based.base and number(approval.at) > number(review.changesAt) and (base-changed.at = null or number(approval.at) > number(base-changed.at))</conditionExpression>
         </sequenceFlow>
-        <sequenceFlow id="ask" sourceRef="standing" targetRef="kinds" />
-        <!-- 批准卡只给项目有的部署、发布：项目在这个提交上没有这一类流程，就没有那个勾选项；有合并前检查的才在卡上说先跑它。 -->
-        <serviceTask id="kinds" name="看项目有哪些部署、发布" coda:action="workflow-kinds" />
-        <sequenceFlow id="kinds-known" sourceRef="kinds" targetRef="approve" />
+        <sequenceFlow id="ask" sourceRef="standing" targetRef="joiners" />
+        <!-- 批准卡只放做决定用得到的数据和控件；合并后的勾选项是项目在这个提交上加入挂点 merged 的流程（hook-joiners），默认勾不勾由它们自己声明。 -->
+        <serviceTask id="joiners" name="合并后的流程" coda:action="hook-joiners">
+          <extensionElements>
+            <coda:param name="hook" value="merged" />
+            <coda:param name="commit" value="=reviewing.head" />
+          </extensionElements>
+        </serviceTask>
+        <sequenceFlow id="joiners-known" sourceRef="joiners" targetRef="approve" />
 
-        <userTask id="approve" name="批准合并" coda:assignee="user" coda:handback="false" coda:status="评审通过：等你批准合并">
+        <userTask id="approve" name="批准合并" coda:assignee="user" coda:status="评审通过：等你批准合并">
           <documentation>PR #{{github.event.number}} 可以合并。
 
 - **评审**：{{review.line}}
@@ -298,17 +335,13 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
 - **检查**：{{if checks.lines = null or checks.lines = "" then "没有" else checks.lines}}
 - **PR**：{{github.event.pull_request.html_url}}
 
-最近一次评审（提交 {{review.head}}；点「让 Agent 处理评审意见」才交给开 PR 的会话）：
-{{review.report}}
-
-「合并」以 {{vars.review.mergeMethod}} 方式合并提交 {{reviewing.head}}{{if kinds.premerge then "，先在它上面跑项目的合并前检查，都通过才合并" else ""}}。没合并成（合并前检查没通过，或 GitHub 没合并：冲突、检查没过等）就交给开 PR 的会话处理，它推送的新版本评审通过后按这次的选择合并，不再问你；评审要求修改则这次批准作废。</documentation>
+最近一次评审（提交 {{review.head}}）：
+{{review.report}}</documentation>
           <extensionElements>
             <coda:choice id="merge" name="合并" primary="true">
               <coda:option default='=list contains(vars.review.mergeOptions, "deleteBranch")' id="deleteBranch" name="合并后删除远程分支" detail="删除这个 PR 的远程源分支，本地分支和工作树保留" />
-              <coda:option default='=list contains(vars.review.mergeOptions, "deploy")' id="deploy" name="部署" detail="调用项目里的部署流程" coda:shown="=kinds.deploy" />
-              <coda:option default='=list contains(vars.review.mergeOptions, "preview")' id="preview" name="发布预览版" detail="调用项目里的预览发布流程" coda:shown="=kinds.preview" />
-              <coda:option default='=list contains(vars.review.mergeOptions, "release")' id="release" name="发布正式版" detail="调用项目里的正式发布流程" coda:shown="=kinds.release" />
-              <coda:option default='=list contains(vars.review.mergeOptions, "notify")' id="notify" name="全部完成后通知 Agent" detail="合并及所选删除分支、部署、发布结束后通知" />
+              <coda:optionList value="=joiners.list" />
+              <coda:option default='=list contains(vars.review.mergeOptions, "notify")' id="notify" name="全部完成后通知 Agent" detail="合并及所选删除分支、合并后的流程结束后通知" />
             </coda:choice>
             <coda:choice id="send" name="让 Agent 处理评审意见" />
             <coda:choice id="close" name="关闭 PR" detail="不合并，在 GitHub 上关闭这个 PR" />
@@ -337,30 +370,33 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
         <boundaryEvent id="not-handled" name="做不了" attachedToRef="handed"><errorEventDefinition /></boundaryEvent>
         <sequenceFlow id="back-to-approve" sourceRef="not-handled" targetRef="approve" />
 
-        <!-- 记下批准的时刻、目标和合并后要做的事：之后评审再要求修改或 base 变更，批准作废；
-             合并后的删分支、部署、发布与通知都照这里，不论 Coda 先从合并步骤还是先从 GitHub 得知合并了。 -->
+        <!-- 记下你批准的时刻、目标和合并后要做的事：之后评审再要求修改（review.changesAt 更晚）或 base 变更，这次批准作废；
+             合并后的删分支、合并后的流程与通知都照这里，不论 Coda 先从合并步骤还是先从 GitHub 得知合并了。 -->
         <scriptTask id="approval" name="记下批准" coda:timeout="5" coda:checkout="false" scriptFormat="bash">
           <extensionElements>
             <coda:env name="APPROVED" value="=approve" />
             <coda:env name="BASE" value="=based.base" />
+            <coda:env name="JOINERS" value="=joiners.list" />
             <coda:output name="at" />
             <coda:output name="base" />
             <coda:output name="deleteBranch" />
-            <coda:output name="deploy" />
-            <coda:output name="release" />
-            <coda:output name="releaseKinds" />
             <coda:output name="notify" />
             <coda:output name="what" />
+            <coda:output name="only" />
+            <coda:output name="inputs" />
+            <coda:output name="missing" />
+            <coda:output name="asks" />
+            <coda:output name="needs" />
           </extensionElements>
           <script>node "${CODA_PLUGIN_PATH}/scripts/approval.mjs"</script>
         </scriptTask>
         <sequenceFlow id="to-premerge" sourceRef="approval" targetRef="premerge" />
 
-        <!-- 合并前检查：每个版本都跑嫌贵的验证（如后端全套），项目声明为 coda:kind="premerge"，批准后在要合并的提交上只跑一次。
-             没通过交给开 PR 的会话：推新提交就从头再来，评审通过后按原批准合并；检查本身出了问题，处理好后答复，再跑一遍。 -->
+        <!-- 合并前检查：每个版本都跑嫌贵的验证（如后端全套），项目让它加入挂点 premerge，批准后在要合并的提交上只跑一次。
+             没通过交给开 PR 的会话：推了新提交答复「已推送新版本」，等新提交从头再来，评审通过后按原批准合并；检查本身出了问题，处理好后答复，再跑一遍。 -->
         <serviceTask id="premerge" name="合并前检查" coda:action="run-workflows" coda:status="合并前检查">
           <extensionElements>
-            <coda:param name="kind" value="premerge" />
+            <coda:param name="hook" value="premerge" />
             <coda:param name="commit" value="=reviewing.head" />
           </extensionElements>
         </serviceTask>
@@ -377,15 +413,24 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
         <sequenceFlow id="handed-over" sourceRef="handing" targetRef="preparing-ready" />
         <boundaryEvent id="premerge-broke" name="没通过" attachedToRef="premerge"><errorEventDefinition /></boundaryEvent>
         <sequenceFlow id="premerge-to-fix" sourceRef="premerge-broke" targetRef="fix-premerge" />
-        <userTask id="fix-premerge" name="合并前检查没通过：处理后答复" coda:status="合并前检查没通过：开 PR 的会话处理中" coda:completeLabel="已处理，再跑检查" coda:rejectLabel="处理不了">
+        <userTask id="fix-premerge" name="合并前检查没通过：处理后答复" coda:status="合并前检查没通过：开 PR 的会话处理中">
           <documentation>用户已批准合并 PR #{{github.event.number}}（{{github.event.pull_request.html_url}}），但提交 {{reviewing.head}} 的合并前检查没通过，还没有合并。没通过的检查列在这次运行页的「调用的流程」里（运行 {{run.id}}）。
 
-请查明原因。是这次改动导致的就修改、验证并推送新版本（新版本会重新检查、评审，通过后按用户的批准合并），不必答复这个任务；检查本身出了问题（偶发、机器离线），处理好后答复 completed，合并前检查会再跑一遍。做不了就答复 rejected，在 note 里写明原因，交给用户。</documentation>
+请查明原因。是这次改动导致的就修改、验证并推送新版本，再答复 completed、choice pushed：这个版本不再跑合并前检查，新版本会重新检查、评审，通过后按用户的批准合并；检查本身出了问题（偶发、机器离线），处理好后答复 completed、choice again，合并前检查会再跑一遍。做不了就答复 rejected，在 note 里写明原因，交给用户。</documentation>
+          <extensionElements>
+            <coda:choice id="again" name="已处理，再跑检查" primary="true" />
+            <coda:choice id="pushed" name="已推送新版本" />
+          </extensionElements>
         </userTask>
-        <sequenceFlow id="premerge-again" sourceRef="fix-premerge" targetRef="premerge" />
+        <sequenceFlow id="to-fixed-premerge" sourceRef="fix-premerge" targetRef="fixed-premerge" />
+        <exclusiveGateway id="fixed-premerge" name="推送了吗" default="premerge-again" />
+        <sequenceFlow id="premerge-fix-pushed" sourceRef="fixed-premerge" targetRef="preparing-fixing">
+          <conditionExpression xsi:type="tFormalExpression">=fix-premerge.chose.pushed</conditionExpression>
+        </sequenceFlow>
+        <sequenceFlow id="premerge-again" sourceRef="fixed-premerge" targetRef="premerge" />
         <boundaryEvent id="premerge-stuck" name="做不了" attachedToRef="fix-premerge"><errorEventDefinition /></boundaryEvent>
         <sequenceFlow id="to-premerge-user" sourceRef="premerge-stuck" targetRef="premerge-user" />
-        <userTask id="premerge-user" name="合并前检查没通过：等你处理" coda:assignee="user" coda:handback="false" coda:status="合并前检查没通过：等你处理" coda:completeLabel="再跑检查" coda:rejectLabel="不再等">
+        <userTask id="premerge-user" name="合并前检查没通过：等你处理" coda:assignee="user" coda:status="合并前检查没通过：等你处理" coda:completeLabel="再跑检查" coda:rejectLabel="不再等">
           <documentation>你已批准合并 PR #{{github.event.number}}（{{github.event.pull_request.html_url}}），但合并前检查没通过，开 PR 的会话处理不了，理由在这次运行的「合并前检查没通过：处理后答复」任务里；
 没通过的检查见运行页「调用的流程」。
 
@@ -438,20 +483,29 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
       <subProcess id="resolving" name="处理合并阻碍">
         <startEvent id="resolving-in" />
         <sequenceFlow id="resolving-started" sourceRef="resolving-in" targetRef="unblock" />
-        <!-- 没有合并：开 PR 的会话推新提交（经评审后按原批准合并），或处理好之后答复重试；它做不了交给你。 -->
-        <userTask id="unblock" name="合并没成功：处理后答复" coda:status="没有合并：开 PR 的会话处理中" coda:completeLabel="已处理，重试合并" coda:rejectLabel="处理不了">
+        <!-- 没有合并：开 PR 的会话推新提交后答复「已推送新版本」（经评审后按原批准合并），或处理好之后答复重试；它做不了交给你。 -->
+        <userTask id="unblock" name="合并没成功：处理后答复" coda:status="没有合并：开 PR 的会话处理中">
           <documentation>用户已批准合并 PR #{{github.event.number}}（{{github.event.pull_request.html_url}}），但没有合并：{{merge.reason}}
 
-- 与目标分支 {{github.event.pull_request.base.ref}} 有冲突，或要求先合入：把它合入这个 PR 的分支，解决冲突、验证并推送。新提交照常评审，通过后按用户的批准合并，不必答复这个任务。
-- PR 是草稿：确认可以评审后用 `gh pr ready` 标记，再答复 completed 重试合并。
-- 必需的检查还没通过：等它通过后答复 completed 重试；检查失败就修复并推送。
+- 与目标分支 {{github.event.pull_request.base.ref}} 有冲突，或要求先合入：把它合入这个 PR 的分支，解决冲突、验证并推送，再答复 completed、choice pushed。新提交照常评审，通过后按用户的批准合并。
+- PR 是草稿：确认可以评审后用 `gh pr ready` 标记，再答复 completed、choice again 重试合并。
+- 必需的检查还没通过：等它通过后答复 completed、choice again 重试；检查失败就修复并推送，再答复 completed、choice pushed。
 
 做不了就答复 rejected，在 note 里写明原因，交给用户。</documentation>
+          <extensionElements>
+            <coda:choice id="again" name="已处理，重试合并" primary="true" />
+            <coda:choice id="pushed" name="已推送新版本" />
+          </extensionElements>
         </userTask>
-        <sequenceFlow id="retry" sourceRef="unblock" targetRef="resolving-retry" />
+        <sequenceFlow id="to-unblocked" sourceRef="unblock" targetRef="unblocked" />
+        <exclusiveGateway id="unblocked" name="推送了吗" default="retry" />
+        <sequenceFlow id="unblock-pushed" sourceRef="unblocked" targetRef="resolving-fixing">
+          <conditionExpression xsi:type="tFormalExpression">=unblock.chose.pushed</conditionExpression>
+        </sequenceFlow>
+        <sequenceFlow id="retry" sourceRef="unblocked" targetRef="resolving-retry" />
         <boundaryEvent id="stuck" name="做不了" attachedToRef="unblock"><errorEventDefinition /></boundaryEvent>
         <sequenceFlow id="to-unblock-user" sourceRef="stuck" targetRef="unblock-user" />
-        <userTask id="unblock-user" name="合并没成功：等你处理" coda:assignee="user" coda:handback="false" coda:status="没有合并：等你处理">
+        <userTask id="unblock-user" name="合并没成功：等你处理" coda:assignee="user" coda:status="没有合并：等你处理">
           <documentation>你已批准合并 PR #{{github.event.number}}（{{github.event.pull_request.html_url}}），但没有合并：{{merge.reason}}
 
 开 PR 的会话处理不了，理由在这次运行的「合并没成功：处理后答复」任务里。在 GitHub 上处理好后选「重试合并」；推送新提交也会接着评审、按你的批准合并。</documentation>
@@ -469,6 +523,7 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
 
         <endEvent id="resolving-retry"><extensionElements><coda:output name="outcome" value="retry" /></extensionElements></endEvent>
         <endEvent id="resolving-close"><extensionElements><coda:output name="outcome" value="close" /></extensionElements></endEvent>
+        <endEvent id="resolving-fixing"><extensionElements><coda:output name="outcome" value="fixing" /></extensionElements></endEvent>
       </subProcess>
       <boundaryEvent id="closed-while-resolving" name="PR 关闭" attachedToRef="resolving"><messageEventDefinition messageRef="closed" /></boundaryEvent>
       <sequenceFlow id="resolving-ended" sourceRef="closed-while-resolving" targetRef="merging-elsewhere" />
@@ -476,6 +531,9 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
       <exclusiveGateway id="after-resolving" name="重试还是关闭" default="resolved-retry" />
       <sequenceFlow id="resolved-close" sourceRef="after-resolving" targetRef="close">
         <conditionExpression xsi:type="tFormalExpression">=resolving.outcome = "close"</conditionExpression>
+      </sequenceFlow>
+      <sequenceFlow id="resolved-fixing" sourceRef="after-resolving" targetRef="merging-fixing">
+        <conditionExpression xsi:type="tFormalExpression">=resolving.outcome = "fixing"</conditionExpression>
       </sequenceFlow>
       <sequenceFlow id="resolved-retry" sourceRef="after-resolving" targetRef="merge" />
       <endEvent id="merging-elsewhere"><extensionElements><coda:output name="outcome" value="elsewhere" /></extensionElements></endEvent>
@@ -546,73 +604,58 @@ GitHub 上各项检查用 `gh pr checks {{github.event.pull_request.html_url}}` 
     </scriptTask>
     <sequenceFlow id="branch-deleted" sourceRef="delete-branch" targetRef="delivering-or-not" />
 
-    <exclusiveGateway id="delivering-or-not" name="部署或发布吗" default="merged-only" />
+    <exclusiveGateway id="delivering-or-not" name="运行合并后的流程吗" default="merged-only" />
     <sequenceFlow id="to-delivering" sourceRef="delivering-or-not" targetRef="delivering">
-      <conditionExpression xsi:type="tFormalExpression">=approval.deploy or approval.release</conditionExpression>
+      <conditionExpression xsi:type="tFormalExpression">=approval.only != "[]"</conditionExpression>
     </sequenceFlow>
     <sequenceFlow id="merged-only" sourceRef="delivering-or-not" targetRef="merged-here" />
     <endEvent id="merged-here" coda:status="已合并" coda:notify="=approval.notify" />
 
-    <!-- 部署与发布：项目自己声明哪些流程是部署（coda:kind="deploy"）、预览发布（preview）、正式发布（release），这里在合并提交上调用它们；
-         项目没有这一类的流程，这一步直接过去。先部署，再请开 PR 的会话写更新说明、发布。失败时运行失败，交回开 PR 的会话。 -->
-    <subProcess id="delivering" name="部署与发布" coda:optional="true">
+    <!-- 合并后的流程：在合并提交上运行你勾的（项目里加入挂点 merged 的流程，only）；它们要的文字卡上没写的，先请开 PR 的会话逐项写。
+         失败时运行失败，交回开 PR 的会话。 -->
+    <subProcess id="delivering" name="合并后的流程" coda:optional="true">
       <startEvent id="delivering-in" />
-      <sequenceFlow id="dl-in" sourceRef="delivering-in" targetRef="deploying" />
-      <exclusiveGateway id="deploying" name="部署吗" default="not-deploying" />
-      <sequenceFlow id="to-deploy" sourceRef="deploying" targetRef="deploy">
-        <conditionExpression xsi:type="tFormalExpression">=approval.deploy</conditionExpression>
+      <sequenceFlow id="dl-in" sourceRef="delivering-in" targetRef="fill-choice" />
+      <exclusiveGateway id="fill-choice" name="有没写的文字吗" default="fill-skip" />
+      <sequenceFlow id="fill-needed" sourceRef="fill-choice" targetRef="fill">
+        <conditionExpression xsi:type="tFormalExpression">=approval.missing != ""</conditionExpression>
       </sequenceFlow>
-      <sequenceFlow id="not-deploying" sourceRef="deploying" targetRef="releasing" />
-      <serviceTask id="deploy" name="部署" coda:action="run-workflows" coda:status="部署中">
-        <extensionElements>
-          <coda:param name="kind" value="deploy" />
-          <coda:param name="commit" value="=github.event.pull_request.merge_commit_sha" />
-        </extensionElements>
-      </serviceTask>
-      <sequenceFlow id="deployed" sourceRef="deploy" targetRef="releasing" />
-      <exclusiveGateway id="releasing" name="发布吗" default="deploy-only" />
-      <sequenceFlow id="to-notes" sourceRef="releasing" targetRef="notes">
-        <conditionExpression xsi:type="tFormalExpression">=approval.release</conditionExpression>
-      </sequenceFlow>
-      <sequenceFlow id="deploy-only" sourceRef="releasing" targetRef="delivered" />
-      <endEvent id="delivered" coda:status="已合并并部署" />
-
-      <userTask id="notes" name="写更新说明" coda:status="发布：写更新说明" coda:completeLabel="提交并继续发布" coda:rejectLabel="无法提供更新说明" coda:noteLabel="更新说明">
-        <documentation>PR #{{github.event.number}}（{{github.event.pull_request.html_url}}）已合并，接下来按用户的选择发布。
-
-请写这次发布的更新说明：Markdown，面向用户，写这次改了什么、用户会注意到什么变化，不写内部实现，不超过 2000 字。用 completed 答复，note 里只放更新说明本身。做不了就用 rejected 并说明原因，由用户来写。</documentation>
+      <sequenceFlow id="fill-skip" sourceRef="fill-choice" targetRef="merged-inputs" />
+      <userTask id="fill" name="填写合并后流程要的文字" coda:status="合并后：填写流程要的文字" coda:noteLabel="要填的文字">
+        <documentation>用户批准合并时勾的流程要一段文字，批准卡上没有写：
+{{split(approval.asks, "\n")[loopCounter]}}
+PR #{{github.event.number}}（{{github.event.pull_request.html_url}}）已合并。
+按这次合并进来的改动写这段面向用户的文字（Markdown，不写内部实现，不用审查意见），备注只放文字本身。
+选「这一项这次不跑」（备注可不写）：这段文字不写，要它的流程这次都不跑，其余勾了的照常运行；都不跑了就直接结束。不想发出这段文字、写不出时选它，不要答复 rejected。</documentation>
+        <extensionElements><coda:choice id="done" name="已写好" primary="true" note="required" /><coda:choice id="skip" name="这一项这次不跑" /></extensionElements>
+        <multiInstanceLoopCharacteristics isSequential="true" coda:inputCollection='=split(approval.missing, ",")' coda:inputElement="input" />
       </userTask>
-      <sequenceFlow id="noted" sourceRef="notes" targetRef="publishing" />
-      <boundaryEvent id="no-notes" name="做不了" attachedToRef="notes"><errorEventDefinition /></boundaryEvent>
-      <sequenceFlow id="to-notes-user" sourceRef="no-notes" targetRef="notes-user" />
-      <userTask id="notes-user" name="写更新说明" coda:assignee="user" coda:status="发布：等你写更新说明" coda:completeLabel="提交并继续发布" coda:rejectLabel="不再发布" coda:noteLabel="更新说明">
-        <documentation>PR #{{github.event.number}}（{{github.event.pull_request.html_url}}）已合并，接下来按你的选择发布。开 PR 的会话没写更新说明，理由在这次运行的「写更新说明」任务里。
-
-请填写面向用户的更新说明（Markdown，不超过 2000 字）。</documentation>
-      </userTask>
-      <sequenceFlow id="noted-by-user" sourceRef="notes-user" targetRef="publishing" />
-      <boundaryEvent id="not-releasing" name="不再发布" attachedToRef="notes-user"><errorEventDefinition /></boundaryEvent>
-      <sequenceFlow id="to-unreleased" sourceRef="not-releasing" targetRef="unreleased" />
-      <endEvent id="unreleased" coda:status="你决定不再发布" />
-
-      <scriptTask id="publishing" name="整理发布参数" coda:timeout="5" coda:checkout="false" scriptFormat="bash">
+      <sequenceFlow id="filled" sourceRef="fill" targetRef="merged-inputs" />
+      <scriptTask id="merged-inputs" name="整理合并后流程的参数" coda:timeout="5" coda:checkout="false" scriptFormat="bash">
         <extensionElements>
-          <coda:env name="AGENT" value="=notes" />
-          <coda:env name="USER" value="=notes-user" />
-          <coda:output name="inputs" />
+          <coda:env name="INPUTS" value="=approval.inputs" />
+          <coda:env name="MISSING" value="=approval.missing" />
+          <coda:env name="ASKS" value="=approval.asks" />
+          <coda:env name="FILLS" value="=fill" /><coda:env name="NEEDS" value="=approval.needs" /><coda:env name="ONLY" value="=approval.only" />
+          <coda:output name="inputs" /><coda:output name="only" />
         </extensionElements>
-        <script>node "${CODA_PLUGIN_PATH}/scripts/notes.mjs"</script>
+        <script>node "${CODA_PLUGIN_PATH}/scripts/approval.mjs" inputs</script>
       </scriptTask>
-      <sequenceFlow id="to-publish" sourceRef="publishing" targetRef="publish" />
-      <serviceTask id="publish" name="发布" coda:action="run-workflows" coda:status="发布中">
+      <sequenceFlow id="to-run-merged" sourceRef="merged-inputs" targetRef="left" />
+      <exclusiveGateway id="left" name="还有要跑的合并后流程吗" default="left-run" />
+      <sequenceFlow id="left-none" sourceRef="left" targetRef="delivered-none"><conditionExpression xsi:type="tFormalExpression">=merged-inputs.only = "[]"</conditionExpression></sequenceFlow>
+      <sequenceFlow id="left-run" sourceRef="left" targetRef="run-merged" />
+      <serviceTask id="run-merged" name="合并后的流程" coda:action="run-workflows" coda:status="运行合并后的流程">
         <extensionElements>
-          <coda:param name="kind" value="=approval.releaseKinds" />
+          <coda:param name="hook" value="merged" />
+          <coda:param name="only" value="=merged-inputs.only" />
           <coda:param name="commit" value="=github.event.pull_request.merge_commit_sha" />
-          <coda:param name="inputs" value="=publishing.inputs" />
+          <coda:param name="inputs" value="=merged-inputs.inputs" />
         </extensionElements>
       </serviceTask>
-      <sequenceFlow id="published" sourceRef="publish" targetRef="released-end" />
-      <endEvent id="released-end" coda:status="已发布" />
+      <sequenceFlow id="ran-merged" sourceRef="run-merged" targetRef="delivered" />
+      <endEvent id="delivered" coda:status="已合并，合并后的流程已结束" />
+      <endEvent id="delivered-none" coda:status="已合并，没有要跑的合并后流程" />
     </subProcess>
     <sequenceFlow id="to-delivered" sourceRef="delivering" targetRef="delivering-done" />
     <endEvent id="delivering-done" coda:notify="=approval.notify" />

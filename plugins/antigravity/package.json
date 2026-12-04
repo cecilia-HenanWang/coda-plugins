@@ -1,0 +1,78 @@
+{
+  "name": "@coda-console/antigravity",
+  "id": "antigravity",
+  "displayName": "Antigravity",
+  "description": "用 Antigravity CLI 跑会话",
+  "version": "1.8.3",
+  "engines": {
+    "coda": 42
+  },
+  "categories": ["Agent"],
+  "contributes": {
+    "agents": [
+      {
+        "id": "antigravity",
+        "displayName": "Antigravity",
+        "icon": {
+          "light": "icons/antigravity.pdf",
+          "template": true
+        },
+        "command": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/agent/entry.mjs\"",
+        "modes": {
+          "title": "工作模式",
+          "unset": "Agent 默认",
+          "note": "全部放行由插件代答审批，底层跑 default；Auto 对不可逆操作与 MCP 工具仍会询问。其余权限沿用运行机 ~/.gemini/antigravity-cli/settings.json。",
+          "manual": "default",
+          "auto": "auto",
+          "full": "full",
+          "safe": ["plan"],
+          "default": null
+        },
+        "skillsDir": ".agents/skills",
+        "configFiles": [
+          "~/.gemini/antigravity-cli/settings.json"
+        ],
+        "setupHint": "请在「资源」里为运行机添加 Antigravity。"
+      }
+    ],
+    "protocolImplementations": [
+      {
+        "kind": "coda/resource@1",
+        "commands": {
+          "sign-in": "scripts/sign-in.mjs",
+          "install": "scripts/install.mjs"
+        }
+      }
+    ],
+    "records": [
+      {
+        "kind": "coda/resource@1",
+        "command": "scripts/resource.mjs"
+      }
+    ],
+    "tools": {
+      "agy": {
+        "find": ["~/.local/bin/agy", "agy"],
+        "minimum": "1.5.20",
+        "version": ["--version"],
+        "versionEnv": { "AGY_CLI_DISABLE_AUTO_UPDATE": "true" },
+        "install": "exec \"$CODA_NODE\" \"$CODA_PLUGIN_PATH/scripts/install.mjs\""
+      }
+    },
+    "agentTools": { "antigravity": ["agy"] }
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/coda-console/coda-plugins.git",
+    "directory": "plugins/antigravity"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "agent",
+    "scripts",
+    "icons"
+  ]
+}

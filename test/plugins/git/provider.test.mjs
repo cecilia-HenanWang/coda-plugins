@@ -1,278 +1,310 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { writeFile, readFile, symlink, unlink } from 'node:fs/promises';
-import { fixture, command, env } from './helpers.mjs';
+import { fileURLToPath } from 'node:url';
+import { readFileSync } from 'node:fs';
+import { mkdir, mkdtemp, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { fixture, command, gateway, host } from './helpers.mjs';
 import { GitProvider } from '../../../plugins/git/lib/provider.mjs';
-import { SOURCE, SNAPSHOT, definitions } from '../../../plugins/git/lib/definitions.mjs';
-import { providerDefinition } from '../../../check/coda/components/protocols/provider-definition.mjs';
-import { ProtocolTypes, validate } from '../../../check/coda/components/protocols/types.mjs';
-import { providerAPI } from '../../../check/coda/adapters/provider-api.mjs';
+import { SOURCE } from '../../../plugins/git/lib/definitions.mjs';
+import { repository } from '../../../plugins/git/lib/git.mjs';
+import { definitionProblem, ownedProtocolsProblem } from '@coda-console/protocol/protocol';
+import { manifestProblem, pointProblem } from '@coda-console/protocol/validate';
 
-// The plugin's reconciliation runs against the synchronized host API and real Git. Storage/transport belong
-// to Coda's tests; this fixture supplies events and rejects stale revisions, without starting a backend.
-function host(state) {
-  const types = new ProtocolTypes(), objects = new Map(), listeners = new Map(), runs = new Map();
-  const failures = []; let revision = 0;
-  const emit = (collection, event) => { for (const fn of listeners.get(collection) ?? []) fn(structuredClone(event)); };
-  const watch = async (collection, fn, filter) => {
-    const set = listeners.get(collection) ?? new Set(); listeners.set(collection, set); set.add(fn);
-    const entries = collection.startsWith('provider:') ? [...objects.values()].filter(o => `provider:${o.kind}` === collection) : [...runs.values()];
-    for (const object of entries) if (!filter?.run || object.id === filter.run) fn({ type: 'ADDED', id: object.id, object: structuredClone(object) });
-    return { dispose: () => set.delete(fn) };
-  };
-  const call = async (method, args) => {
-    if (method === 'define') {
-      const def = providerDefinition(args[0]);
-      if (!types.types.has(def.kind)) types.register({ ...def, participants: () => [] });
-      return;
-    }
-    const [kind, id] = method === 'put' ? [args[0].kind, args[0].id] : args;
-    const key = `${kind}/${id}`, old = objects.get(key), type = types.get(kind);
-    if (method === 'publish') return;
-    if (method === 'delete') { objects.delete(key); if (old) emit(`provider:${kind}`, { type: 'DELETED', id, object: old }); return; }
-    const expected = method === 'put' ? args[0].revision : args[3];
-    if (old && expected !== old.revision) throw new Error('revision conflict');
-    const spec = method === 'put' ? args[0].spec : old.spec, status = method === 'setStatus' ? args[2] : old?.status ?? {};
-    validate(type.spec, spec, 'spec'); validate(type.status, status, 'status');
-    if (old && JSON.stringify(old.spec) === JSON.stringify(spec) && JSON.stringify(old.status) === JSON.stringify(status)) return old;
-    const object = { kind, id, spec, status, instance: old?.instance ?? randomUUID(), revision: String(++revision) };
-    objects.set(key, object); emit(`provider:${kind}`, { type: old ? 'MODIFIED' : 'ADDED', id, object }); return object;
-  };
-  const coda = { plugin: { state }, environment: async () => env, watch,
-    api: async path => { const run = runs.get(path.split('/').at(-1)); if (!run) throw new Error('run not found'); return run; },
-    services: { register: async (_id, handler) => { coda.handler = handler; return { dispose() {} }; } },
-    protocols: providerAPI({ call, watch, report: (...error) => failures.push(error) }),
-  };
-  return { coda, objects, failures, run(id, state = 'running') {
-    const object = { id, runId: id, state }; runs.set(id, object); emit('workflow-runs', { type: 'MODIFIED', id, object });
-  } };
+const manifest = JSON.parse(readFileSync(new URL('../../../plugins/git/package.json', import.meta.url), 'utf8'));
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const get = (h, id) => h.objects.get(`${SOURCE}/${id}`);
+// The management routes of the service, as its callers reach them.
+async function request(h, url, body = {}, { caller = { local: true }, method = 'POST' } = {}) {
+  const response = await h.served.serve('repository', new Request(`http://service${url}`, { method,
+    ...(method === 'GET' ? {} : { body: JSON.stringify(body) }) }), { caller });
+  return { code: response.status, value: await response.json() };
 }
-async function idle(provider) {
-  for (let i = 0; i < 100; i++) {
-    const queue = provider.queue; await queue; await new Promise(resolve => setImmediate(resolve));
-    if (queue === provider.queue) return;
-  }
-  throw new Error('controller did not settle');
+const address = id => `/v1/records/git%2Fsource%401/${id}/streams/transport`;
+async function register(h, name, spec) {
+  const { code, value } = await request(h, `/sources/${name}`, { spec });
+  assert.equal(code, 200, value.error);
+  return value.id;
 }
-const put = (h, kind, id, spec, revision) => h.coda.protocols.put({ kind, id, spec, ...(revision ? { revision } : {}) });
-const get = (h, kind, id) => h.objects.get(`${kind}/${id}`);
+const remove = async (h, name) => assert.equal((await request(h, `/sources/${name}/delete`)).code, 200);
 
 async function setup(t) {
-  const dir = await fixture(t), h = host(join(dir, '.git', 'coda-state'));
+  const dir = await fixture(t), h = host(t, join(dir, '.git', 'coda-state'));
   const provider = new GitProvider(h.coda); t.after(() => provider.stop()); await provider.start();
-  h.run('run'); await put(h, SOURCE, 'source', { path: dir });
-  await writeFile(join(dir, 'new'), 'captured');
-  await put(h, SNAPSHOT, 'snapshot', { source: 'source', mode: 'worktree', run: 'run' });
-  await idle(provider);
-  return { dir, h, provider };
+  const id = await register(h, 'source', { path: dir });
+  return { dir, h, provider, id };
 }
 
-test('同步契约接受类型与 schema，拒绝拓扑字段及不完整 spec', () => {
-  for (const definition of definitions) assert.doesNotThrow(() => providerDefinition(definition));
-  const types = new ProtocolTypes(); for (const d of definitions) types.register({ ...d, participants: () => [] });
-  assert.equal(types.get(SOURCE).spec({ path: '/tmp/repo', machine: 'remote' }), false);
-  assert.equal(types.get(SNAPSHOT).spec({ source: 'source', mode: 'commit', run: 'run' }), false);
+test('清单只有 git/source@1，定义合乎格式与命名空间，spec 有登记名，拒绝多余字段，流 transport 归权限组 fetch，只给预览渠道', () => {
+  const dir = fileURLToPath(new URL('../../../plugins/git/', import.meta.url));
+  assert.equal(manifestProblem(manifest, dir), null);
+  assert.equal(ownedProtocolsProblem(manifest), null);
+  for (const definition of manifest.contributes.protocols) assert.equal(definitionProblem(definition, { namespace: 'git', where: definition.name }), null);
+  assert.deepEqual(manifest.contributes.protocols.map(definition => definition.name), [SOURCE]);
+  assert.deepEqual(manifest.contributes.protocolImplementations, [SOURCE]);
+  assert.deepEqual(manifest.coda, { channels: ['preview'] });
+  const [{ streams, permissions }] = manifest.contributes.protocols;
+  assert.deepEqual(Object.entries(streams).map(([name, { shape, subprotocol, input }]) => ({ name, shape, subprotocol, input })),
+    [{ name: 'transport', shape: 'http', subprotocol: 'git-smart-http/2', input: { type: 'object', additionalProperties: false } }]);
+  assert.deepEqual(permissions, { fetch: { title: '读取 Git 源和它的代码', read: true, streams: ['transport'] } });
+  assert.equal(manifest.engines.coda, 14);
+  const valid = spec => pointProblem(manifest.contributes.protocols[0].spec, spec, 'spec') === null;
+  assert.equal(valid({ name: 'repo', path: '/tmp/repo' }), true);
+  assert.equal(valid({ path: '/tmp/repo' }), false);
+  assert.equal(valid({ name: 'a/b', path: '/tmp/repo' }), false);
+  assert.equal(valid({ name: 'repo', path: '/tmp/repo', machine: 'remote' }), false);
 });
 
-test('办事员生成并稳定复用快照，运行结束回收 ref', async t => {
-  const { dir, h, provider } = await setup(t);
-  const ready = get(h, SNAPSHOT, 'snapshot'); assert.equal(ready.status.ready, true);
-  assert.equal(await command(dir, ['show', `${ready.status.commit}:new`]), 'captured');
-  await writeFile(join(dir, 'new'), 'changed after snapshot'); await provider.schedule(); await idle(provider);
-  assert.equal(get(h, SNAPSHOT, 'snapshot').status.commit, ready.status.commit);
-  h.run('run', 'succeeded'); await idle(provider);
-  assert.equal(get(h, SNAPSHOT, 'snapshot').status.released, true);
-  assert.equal(await command(dir, ['for-each-ref', ready.status.ref]), '');
-  assert.deepEqual(h.failures, []);
+test('登记的源以名字为 key，ID 是宿主由它派生的，名字也写进 spec，就绪并发布读取地址；删除后不再可读', async t => {
+  const { dir, h, provider, id } = await setup(t);
+  assert.equal(id, h.id('source')); assert.match(id, UUID);
+  assert.equal(get(h, id).key, 'source');
+  assert.deepEqual(get(h, id).spec, { path: dir, name: 'source' });
+  assert.deepEqual(get(h, id).status, { ready: true, url: address(id) });
+  const repo = await provider.lookup(id), expected = await repository(dir);
+  assert.deepEqual([repo.path, repo.gitDir, repo.commonDir], [expected.path, expected.gitDir, expected.commonDir]);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, '.git', 'coda-state', 'sources.json'), 'utf8')),
+    { version: 2, sources: { source: { spec: { path: dir, name: 'source' }, identity: { path: expected.path, gitDir: expected.gitDir, commonDir: expected.commonDir } } } });
+  await remove(h, 'source');
+  assert.equal(get(h, id), undefined);
+  assert.equal(await provider.lookup(id), null);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, '.git', 'coda-state', 'sources.json'), 'utf8')), { version: 2, sources: {} });
 });
 
-test('删除与同 id 重建使用新实例；宿主停止期间删除的 ref 重启回收', async t => {
-  const { dir, h, provider } = await setup(t);
-  const first = get(h, SNAPSHOT, 'snapshot');
-  await h.coda.protocols.delete(SNAPSHOT, 'snapshot');
-  await put(h, SNAPSHOT, 'snapshot', { source: 'source', mode: 'worktree', run: 'run' });
-  await idle(provider);
-  const second = get(h, SNAPSHOT, 'snapshot');
-  assert.notEqual(first.status.ref, second.status.ref);
-  assert.equal(await command(dir, ['for-each-ref', first.status.ref]), '');
-  await provider.stop();
-  await h.coda.protocols.delete(SNAPSHOT, 'snapshot');
-  const restarted = new GitProvider(h.coda); t.after(() => restarted.stop()); await restarted.start(); await idle(restarted);
-  assert.equal(await command(dir, ['for-each-ref', second.status.ref]), '');
-  assert.deepEqual(JSON.parse(await readFile(join(h.coda.plugin.state, 'snapshots.json'), 'utf8')), {});
+test('登记的源经只读 smart HTTP 可 fetch 分支，快照 ref 不可取', async t => {
+  const { dir, h, provider, id } = await setup(t);
+  const hidden = await command(dir, ['commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'hidden']);
+  const ref = `refs/coda/snapshots/${'e'.repeat(64)}`;
+  await command(dir, ['update-ref', ref, hidden]);
+  const { base } = await gateway(t, h.served), url = base + get(h, id).status.url;
+  const target = join(dir, 'client'); await mkdir(target); await command(target, ['init']);
+  await command(target, ['-c', 'protocol.version=2', 'fetch', url, 'refs/heads/main:refs/heads/main']);
+  assert.equal(await command(target, ['rev-parse', 'main']), await command(dir, ['rev-parse', 'main']));
+  assert.ok(!(await command(target, ['-c', 'protocol.version=2', 'ls-remote', url])).includes('refs/coda/'));
+  await assert.rejects(command(target, ['-c', 'protocol.version=2', 'fetch', url, `${ref}:refs/heads/hidden`]));
 });
 
-test('删除源撤下读取和快照；运行读取失败不能伪造完成', async t => {
-  const { dir, h, provider } = await setup(t);
-  const ref = get(h, SNAPSHOT, 'snapshot').status.ref;
-  await h.coda.protocols.delete(SOURCE, 'source'); await idle(provider);
-  assert.equal(await provider.lookup('source'), null);
-  assert.equal(await command(dir, ['for-each-ref', ref]), '');
-  await put(h, SOURCE, 'source', { path: dir });
-  await put(h, SNAPSHOT, 'missing-run', { source: 'source', mode: 'worktree', run: 'unknown' }); await idle(provider);
-  assert.equal(get(h, SNAPSHOT, 'missing-run').status.ready, false);
-  assert.match(get(h, SNAPSHOT, 'missing-run').status.reason, /无法确认关联运行/);
-  assert.equal(get(h, SNAPSHOT, 'missing-run').status.released, undefined);
+test('管理接口按名字、仅接受本机身份，更新整份 spec 并保留 status，错误都是 { error: { message } }，不再有 /snapshots、/publish、/repos', async t => {
+  const { dir, h, id } = await setup(t);
+  assert.equal((await request(h, '/sources/foreign', { spec: { path: dir } }, { caller: { role: 'backend', device: 'backend:test' } })).code, 403);
+  assert.equal((await request(h, '/sources/foreign', { spec: { path: dir } }, { caller: { role: 'client', device: 'phone' } })).code, 403);
+  assert.deepEqual([...h.objects.keys()], [`${SOURCE}/${id}`]);
+  const old = get(h, id);
+  assert.equal(await register(h, 'source', { path: dir }), id);
+  assert.deepEqual(get(h, id), old);
+  const refused = await request(h, '/sources/source', { spec: { path: join(dir, 'missing') } });
+  assert.equal(refused.code, 400); assert.deepEqual(get(h, id), old);
+  const second = await register(h, 'second', { path: dir });
+
+  assert.match(second, UUID); assert.notEqual(second, id);
+  assert.deepEqual(get(h, second).spec, { path: dir, name: 'second' }); assert.equal(get(h, second).status.ready, true);
+  const read = await request(h, '/sources/second', {}, { method: 'GET' });
+  assert.equal(read.code, 200); assert.equal(read.value.id, second); assert.equal(read.value.spec.name, 'second');
+  await remove(h, 'second');
+  assert.equal(get(h, second), undefined);
+  assert.equal((await request(h, '/sources/second', {}, { method: 'GET' })).code, 404);
+  assert.equal((await request(h, '/sources/second/delete')).code, 404);
+  // Registered again, the name gives the same ID.
+  assert.equal(await register(h, 'second', { path: dir }), second);
+  assert.equal((await request(h, '/sources/source/publish', { enabled: true })).code, 404);
+  assert.equal((await request(h, '/snapshots/job', { spec: {} })).code, 404);
+  assert.deepEqual(await request(h, `/repos/${id}/info/refs?service=git-upload-pack`, {}, { method: 'GET' }), { code: 404, value: { error: { message: '未知管理路径' } } });
+  assert.deepEqual(await request(h, '/sources/source', {}, { method: 'PUT' }), { code: 405, value: { error: { message: '需要 GET 或 POST' } } });
+  assert.deepEqual(await request(h, '/sources/source', { spec: { path: 'x'.repeat(65536) } }), { code: 413, value: { error: { message: '请求体过大' } } });
 });
 
-test('旧 revision 的结果不能覆盖修改后的请求，旧 ref 随对账回收', async t => {
-  const dir = await fixture(t), h = host(join(dir, '.git', 'state'));
+test('同名的两个首次登记同时到达，只有一条记录', async t => {
+  const dir = await fixture(t), h = host(t, join(dir, '.git', 'coda-state'));
   const provider = new GitProvider(h.coda); t.after(() => provider.stop()); await provider.start();
-  h.run('run'); await put(h, SOURCE, 'source', { path: dir });
-  const head = await command(dir, ['rev-parse', 'HEAD']);
-  let intercepted = false, oldRef;
-  const setStatus = h.coda.protocols.setStatus;
-  h.coda.protocols.setStatus = async (kind, id, status, revision) => {
-    if (kind === SNAPSHOT && status.ready && !intercepted) {
-      intercepted = true; oldRef = status.ref;
-      await put(h, SNAPSHOT, id, { source: 'source', mode: 'commit', commit: head, run: 'run' }, revision);
-    }
-    return setStatus(kind, id, status, revision);
-  };
-  await writeFile(join(dir, 'new'), 'dirty');
-  await put(h, SNAPSHOT, 'snapshot', { source: 'source', mode: 'worktree', run: 'run' }); await idle(provider);
-  const current = get(h, SNAPSHOT, 'snapshot');
-  assert.equal(current.spec.mode, 'commit'); assert.equal(current.status.commit, head);
-  assert.notEqual(current.status.ref, oldRef); assert.equal(await command(dir, ['for-each-ref', oldRef]), '');
-  assert.deepEqual(h.failures, []);
+  const [first, second] = await Promise.all([register(h, 'source', { path: dir }), register(h, 'source', { path: dir })]);
+
+  assert.equal(second, first);
+  assert.deepEqual([...h.objects.keys()], [`${SOURCE}/${first}`]);
+  assert.equal(get(h, first).status.ready, true);
+  await remove(h, 'source');
+  assert.equal(h.objects.size, 0);
 });
 
-test('管理接口仅接受本机身份，更新须携带版本，错误符合 coda.api 信封', async t => {
-  const { Readable } = await import('node:stream');
-  const { dir, h, provider } = await setup(t);
-  const request = async (caller, url, body) => {
-    const req = Readable.from([Buffer.from(JSON.stringify(body))]); req.url = url; req.method = 'POST';
-    let code, value;
-    await provider.manage(req, { writeHead(status) { code = status; }, end(text) { value = JSON.parse(text); } }, caller);
-    return { code, value };
-  };
-  assert.equal((await request({ role: 'backend', device: 'backend:test' }, '/sources/foreign', { spec: { path: dir } })).code, 403);
-  assert.equal((await request({ role: 'client', device: 'phone' }, '/sources/foreign', { spec: { path: dir } })).code, 403);
-  assert.equal(get(h, SOURCE, 'foreign'), undefined);
-  const old = get(h, SOURCE, 'source');
-  const result = await request({ local: true }, '/sources/source', { spec: { path: dir }, revision: 'outdated' });
-  assert.equal(result.code, 400); assert.match(result.value.error.message, /revision conflict/);
-  assert.equal(get(h, SOURCE, 'source').revision, old.revision);
-});
-
-test('源暂时不可用保留活跃快照，重启恢复复用原提交，运行结束仍回收', async t => {
+test('源路径暂时失效时不可读，恢复后复用原身份重新就绪', async t => {
   const dir = await fixture(t), path = join(dir, '.git', 'source-link');
   await symlink(dir, path);
-  const h = host(join(dir, '.git', 'state'));
+  const h = host(t, join(dir, '.git', 'state'));
   const provider = new GitProvider(h.coda); t.after(() => provider.stop()); await provider.start();
-  h.run('run'); await put(h, SOURCE, 'source', { path });
-  await writeFile(join(dir, 'new'), 'captured');
-  await put(h, SNAPSHOT, 'snapshot', { source: 'source', mode: 'worktree', run: 'run' }); await idle(provider);
-  const first = get(h, SNAPSHOT, 'snapshot').status;
-  assert.equal(first.ready, true);
-  const ledger = await readFile(join(h.coda.plugin.state, 'snapshots.json'), 'utf8');
-  await unlink(path); await provider.schedule(); await idle(provider);
-  assert.equal(get(h, SOURCE, 'source').status.ready, false);
-  assert.equal(get(h, SNAPSHOT, 'snapshot').status.ready, false);
-  assert.equal(await provider.lookup('source'), null);
-  assert.equal(await command(dir, ['rev-parse', '--verify', first.ref]), first.commit);
-  assert.equal(await readFile(join(h.coda.plugin.state, 'snapshots.json'), 'utf8'), ledger);
-  await writeFile(join(dir, 'new'), 'changed while unavailable');
-  await provider.stop();
-  const restarted = new GitProvider(h.coda); t.after(() => restarted.stop()); await restarted.start(); await idle(restarted);
-  assert.equal(await restarted.lookup('source'), null);
-  assert.equal(await command(dir, ['rev-parse', '--verify', first.ref]), first.commit);
-  await symlink(dir, path); await restarted.schedule(); await idle(restarted);
-  assert.deepEqual(get(h, SNAPSHOT, 'snapshot').status, first);
-  assert.equal(await command(dir, ['show', `${first.ref}:new`]), 'captured');
-  assert.equal((await restarted.lookup('source')).refs.has(first.ref), true);
-  await unlink(path); await restarted.schedule(); await idle(restarted);
-  h.run('run', 'succeeded'); await idle(restarted);
-  assert.equal(get(h, SNAPSHOT, 'snapshot').status.released, true);
-  assert.equal(await command(dir, ['for-each-ref', first.ref]), '');
-  assert.deepEqual(JSON.parse(await readFile(join(h.coda.plugin.state, 'snapshots.json'), 'utf8')), {});
-  assert.deepEqual(h.failures, []);
+  const id = await register(h, 'source', { path });
+  assert.equal(get(h, id).status.ready, true);
+  await unlink(path); await provider.reconcile('source');
+  assert.equal(get(h, id).status.ready, false);
+  assert.equal(await provider.lookup(id), null);
+  await symlink(dir, path); await provider.reconcile('source');
+  assert.equal(get(h, id).status.ready, true);
+  assert.ok(await provider.lookup(id));
 });
 
-test('源符号链接换仓库后拒绝访问和快照，重启仍须重新登记，两个仓库均无遗留 ref', async t => {
+test('源符号链接换仓库后拒绝读取，重启仍须重新登记', async t => {
   const a = await fixture(t), b = await fixture(t), path = join(a, '.git', 'source-link');
   await symlink(a, path);
-  const h = host(join(a, '.git', 'state'));
+  const h = host(t, join(a, '.git', 'state'));
   const provider = new GitProvider(h.coda); t.after(() => provider.stop()); await provider.start();
-  h.run('run'); await put(h, SOURCE, 'source', { path });
-  await put(h, SNAPSHOT, 'snapshot', { source: 'source', mode: 'worktree', run: 'run' }); await idle(provider);
-  assert.equal(get(h, SNAPSHOT, 'snapshot').status.ready, true);
+  const id = await register(h, 'source', { path });
+  assert.equal(get(h, id).status.ready, true);
   await unlink(path); await symlink(b, path);
-  assert.equal(await provider.lookup('source'), null);
-  await provider.schedule(); await idle(provider);
-  assert.equal(get(h, SOURCE, 'source').status.ready, false);
-  assert.match(get(h, SOURCE, 'source').status.reason, /重新登记/);
-  assert.equal(await provider.lookup('source'), null);
-  assert.equal(await command(b, ['for-each-ref', 'refs/coda/snapshots/']), '');
-  await h.coda.protocols.delete(SNAPSHOT, 'snapshot'); await idle(provider);
-  assert.equal(await command(a, ['for-each-ref', 'refs/coda/snapshots/']), '');
-  assert.equal(await command(b, ['for-each-ref', 'refs/coda/snapshots/']), '');
-  assert.deepEqual(JSON.parse(await readFile(join(h.coda.plugin.state, 'snapshots.json'), 'utf8')), {});
+  assert.equal(await provider.lookup(id), null);
+  await provider.reconcile('source');
+  assert.equal(get(h, id).status.ready, false);
+  assert.match(get(h, id).status.reason, /重新登记/);
+  assert.equal(await provider.lookup(id), null);
   await provider.stop();
-  const restarted = new GitProvider(h.coda); t.after(() => restarted.stop()); await restarted.start(); await idle(restarted);
-  assert.equal(get(h, SOURCE, 'source').status.ready, false);
-  assert.equal(await restarted.lookup('source'), null);
-  await h.coda.protocols.delete(SOURCE, 'source'); await put(h, SOURCE, 'source', { path });
-  await put(h, SNAPSHOT, 'snapshot', { source: 'source', mode: 'worktree', run: 'run' }); await idle(restarted);
-  assert.equal(get(h, SNAPSHOT, 'snapshot').status.ready, true);
-  await h.coda.protocols.delete(SNAPSHOT, 'snapshot'); await idle(restarted);
-  assert.equal(await command(b, ['for-each-ref', 'refs/coda/snapshots/']), '');
+  const restarted = new GitProvider(h.coda); t.after(() => restarted.stop()); await restarted.start();
+  assert.equal(get(h, id).status.ready, false);
+  assert.equal(await restarted.lookup(id), null);
+  await remove(h, 'source');
+  const again = await register(h, 'source', { path });
+  assert.equal(again, id);
+  assert.equal(get(h, again).status.ready, true);
+  assert.equal((await restarted.lookup(again)).path, (await repository(b)).path);
 });
 
-test('旧运行查询暂时失败后，新增关联快照触发重查并恢复，无需订阅事件', async t => {
-  const dir = await fixture(t), h = host(join(dir, '.git', 'state'));
-  h.coda.api = async () => { throw new Error('temporarily unavailable'); };
+for (const name of ['constructor', '__proto__']) test(`源名为 ${name} 也是普通名字：登记、删后重登、重启都认得`, async t => {
+  const dir = await fixture(t), h = host(t, join(dir, '.git', 'coda-state'));
   const provider = new GitProvider(h.coda); t.after(() => provider.stop()); await provider.start();
-  await put(h, SOURCE, 'source', { path: dir });
-  await writeFile(join(dir, 'new'), 'captured');
-  await put(h, SNAPSHOT, 'first', { source: 'source', mode: 'worktree', run: 'old-run' }); await idle(provider);
-  assert.equal(get(h, SNAPSHOT, 'first').status.ready, false);
-  assert.match(get(h, SNAPSHOT, 'first').status.reason, /temporarily unavailable/);
-  assert.equal(await command(dir, ['for-each-ref', 'refs/coda/snapshots/']), '');
-  h.coda.api = async () => ({ id: 'old-run', state: 'running' });
-  await put(h, SNAPSHOT, 'second', { source: 'source', mode: 'worktree', run: 'old-run' }); await idle(provider);
-  for (const id of ['first', 'second']) {
-    const { status } = get(h, SNAPSHOT, id);
-    assert.equal(status.ready, true);
-    assert.equal(await command(dir, ['show', `${status.ref}:new`]), 'captured');
-  }
-  assert.deepEqual(h.failures, []);
+  const id = await register(h, name, { path: dir });
+  assert.equal(get(h, id).status.ready, true);
+  await remove(h, name);
+  const again = await register(h, name, { path: dir });
+  assert.equal(get(h, again).status.ready, true);
+  await provider.stop();
+  const restarted = new GitProvider(h.coda); t.after(() => restarted.stop()); await restarted.start();
+  assert.equal(get(h, again).status.ready, true);
+  assert.equal((await restarted.lookup(again)).path, (await repository(dir)).path);
+  assert.equal((await request(h, `/sources/${name}`, {}, { method: 'GET' })).value.id, again);
 });
 
-for (const result of ['running', 'error']) test(`运行查询失败后的重查 ${result} 不覆盖等待期间的订阅终态`, async t => {
-  // Exercise the query/event interleaving in memory; reconciliation and Git are covered above.
-  const h = host('unused'), provider = new GitProvider(h.coda); t.after(() => provider.stop());
-  provider.snapshots.set('snapshot', { spec: { run: 'run' } });
-  h.coda.api = async () => { throw new Error('temporarily unavailable'); };
-  await provider.followRuns();
-  assert.match(provider.runs.get('run').error, /temporarily unavailable/);
-  const response = Promise.withResolvers();
-  let retried = false;
-  h.coda.api = () => { retried = true; return response.promise; };
-  const pending = provider.followRuns();
-  assert.equal(retried, true);
-  h.run('run', 'succeeded');
-  if (result === 'error') response.reject(new Error('old lookup failed'));
-  else response.resolve({ id: 'run', state: 'running' });
-  await pending;
-  assert.equal(provider.runs.get('run').state, 'succeeded');
-});
-
-for (const result of ['running', 'error']) test(`运行订阅终态先于旧查询 ${result} 返回时不回退、不创建快照`, async t => {
-  const dir = await fixture(t), h = host(join(dir, '.git', 'state'));
-  const entered = Promise.withResolvers(), response = Promise.withResolvers();
-  h.coda.api = async () => { entered.resolve(); return response.promise; };
+test('启动时仓库不可用的源，修好后以相同 spec 再登记即重新核对为就绪', async t => {
+  const dir = await fixture(t), state = await mkdtemp(join(tmpdir(), 'coda-git-state-')), h = host(t, state);
+  t.after(() => rm(state, { recursive: true, force: true }));
+  const first = new GitProvider(h.coda); await first.start();
+  const id = await register(h, 'source', { path: dir });
+  assert.equal(get(h, id).status.ready, true);
+  await first.stop();
+  await rename(join(dir, '.git'), join(dir, '.git-away'));
   const provider = new GitProvider(h.coda); t.after(() => provider.stop()); await provider.start();
-  await put(h, SOURCE, 'source', { path: dir });
-  await put(h, SNAPSHOT, 'snapshot', { source: 'source', mode: 'worktree', run: 'run' });
-  await entered.promise;
-  h.run('run', 'succeeded');
-  if (result === 'error') response.reject(new Error('old lookup failed'));
-  else response.resolve({ id: 'run', state: 'running' });
-  await idle(provider);
-  assert.equal(provider.runs.get('run').state, 'succeeded');
-  assert.equal(get(h, SNAPSHOT, 'snapshot').status.released, true);
-  assert.equal(await command(dir, ['for-each-ref', 'refs/coda/snapshots/']), '');
+  assert.equal(get(h, id).status.ready, false);
+  assert.equal(await provider.lookup(id), null);
+  await rename(join(dir, '.git-away'), join(dir, '.git'));
+  assert.equal(await register(h, 'source', { path: dir }), id);
+
+  assert.equal(get(h, id).status.ready, true);
+  assert.ok(await provider.lookup(id));
+});
+
+test('启动时按 sources.json 整份给出登记的源：旧版留下、不带 key 的记录被删；旧格式的文件当作没有源', async t => {
+  const a = await fixture(t), state = await mkdtemp(join(tmpdir(), 'coda-git-state-')), h = host(t, state);
+  t.after(() => rm(state, { recursive: true, force: true }));
+  const file = join(state, 'sources.json'), identity = await repository(a);
+  const left = '7d2e9a14-3c5b-4f86-a1d0-c94b2e6f8a37';
+  await writeFile(file, JSON.stringify({ gone: { path: identity.path, gitDir: identity.gitDir, commonDir: identity.commonDir } }));
+  h.seed(SOURCE, left, { spec: { name: 'left', path: a }, status: { ready: true, url: `/v1/plugins/git/services/repository/repos/${left}` } });
+  const first = new GitProvider(h.coda); await first.start();
+  assert.equal(get(h, left), undefined);
+  assert.equal(h.objects.size, 0);
+  const id = await register(h, 'gone', { path: a });
+  assert.equal(get(h, id).status.ready, true);
+  await first.stop();
+  // Replaced from the file alone: what the host holds is not read.
+  h.objects.clear();
+  const provider = new GitProvider(h.coda); t.after(() => provider.stop()); await provider.start();
+  assert.equal(get(h, id).status.ready, true);
+  assert.equal((await provider.lookup(id)).path, identity.path);
+});
+
+test('旧格式的文件按空处理，登记名恰好叫 sources 的也是：不崩，不迁移', async t => {
+  const a = await fixture(t), state = await mkdtemp(join(tmpdir(), 'coda-git-state-')), h = host(t, state);
+  t.after(() => rm(state, { recursive: true, force: true }));
+  const identity = await repository(a);
+  await writeFile(join(state, 'sources.json'), JSON.stringify({ sources: { path: identity.path, gitDir: identity.gitDir, commonDir: identity.commonDir } }));
+  const provider = new GitProvider(h.coda); t.after(() => provider.stop()); await provider.start();
+  assert.equal(provider.sources.size, 0); assert.equal(h.objects.size, 0);
+});
+
+test('写文件失败时登记、删除都报错，内存、文件、宿主记录不变；之后别的登记不带上失败的改动', async t => {
+  const { dir, h, provider, id } = await setup(t);
+  const file = join(dir, '.git', 'coda-state', 'sources.json'), before = readFileSync(file, 'utf8'), records = structuredClone([...h.objects]);
+  await mkdir(`${file}.tmp`);
+  assert.equal((await request(h, '/sources/source/delete')).code, 400);
+  assert.equal((await request(h, '/sources/second', { spec: { path: dir } })).code, 400);
+  assert.deepEqual([...provider.sources.keys()], ['source']); assert.ok(await provider.lookup(id));
+  assert.equal(readFileSync(file, 'utf8'), before); assert.deepEqual([...h.objects], records);
+  await rm(`${file}.tmp`, { recursive: true });
+  const second = await register(h, 'second', { path: dir });
+  assert.deepEqual([...provider.sources.keys()], ['source', 'second']);
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(file, 'utf8')).sources), ['source', 'second']);
+  assert.deepEqual([...h.objects.keys()].sort(), [`${SOURCE}/${id}`, `${SOURCE}/${second}`].sort());
+});
+
+test('删除时 replace 被拒：报错，文件和内存里源还在；重试删除成功，宿主记录撤下', async t => {
+  const { dir, h, provider, id } = await setup(t);
+  const file = join(dir, '.git', 'coda-state', 'sources.json'), before = readFileSync(file, 'utf8'), replace = h.coda.replace;
+  h.coda.replace = async () => { h.coda.replace = replace; throw new Error('宿主拒绝写入'); };
+  const refused = await request(h, '/sources/source/delete');
+  assert.equal(refused.code, 400); assert.equal(refused.value.error.message, '宿主拒绝写入');
+  assert.equal(readFileSync(file, 'utf8'), before); assert.deepEqual([...provider.sources.keys()], ['source']);
+  assert.ok(await provider.lookup(id)); assert.equal(get(h, id).status.ready, true);
+  await remove(h, 'source');
+  assert.equal(get(h, id), undefined); assert.equal(h.objects.size, 0);
+  assert.equal(await provider.lookup(id), null);
+});
+
+test('登记时 put 被拒：报错，宿主记录没有 status；重试同一个登记后补上', async t => {
+  const dir = await fixture(t), h = host(t, join(dir, '.git', 'coda-state'));
+  const provider = new GitProvider(h.coda); t.after(() => provider.stop()); await provider.start();
+  const put = h.coda.put;
+  h.coda.put = async () => { h.coda.put = put; throw new Error('宿主拒绝写入'); };
+  const refused = await request(h, '/sources/first', { spec: { path: dir } }), first = h.id('first');
+  assert.equal(refused.code, 400);
+  assert.deepEqual(get(h, first).status, {});
+  assert.equal(await register(h, 'first', { path: dir }), first);
+  assert.equal(get(h, first).status.ready, true);
+  assert.ok(await provider.lookup(first));
+});
+
+test('已就绪的源改路径时 replace 被拒：文件、内存不变，宿主上仍是旧 spec 和旧 status', async t => {
+  const { dir, h, provider, id } = await setup(t);
+  const other = await fixture(t), file = join(dir, '.git', 'coda-state', 'sources.json'), before = readFileSync(file, 'utf8');
+  const status = get(h, id).status, replace = h.coda.replace;
+  h.coda.replace = async () => { h.coda.replace = replace; throw new Error('宿主拒绝写入'); };
+  assert.equal((await request(h, '/sources/source', { spec: { path: other } })).code, 400);
+  assert.equal(readFileSync(file, 'utf8'), before); assert.equal(provider.sources.get('source').spec.path, dir);
+  assert.deepEqual(get(h, id).spec, { name: 'source', path: dir });
+  assert.equal(get(h, id).status.ready, true); assert.equal(get(h, id).status.url, status.url);
+  assert.equal((await provider.lookup(id)).path, (await repository(dir)).path);
+});
+
+test('start 完就能取上次留下的源：首次核对都做完才开服务', async t => {
+  const dir = await fixture(t), state = await mkdtemp(join(tmpdir(), 'coda-git-state-')), h = host(t, state);
+  t.after(() => rm(state, { recursive: true, force: true }));
+  const first = new GitProvider(h.coda); await first.start();
+  const id = await register(h, 'source', { path: dir });
+  await first.stop();
+  const provider = new GitProvider(h.coda); t.after(() => provider.stop());
+  await provider.start();
+  assert.ok(await provider.lookup(id));
+  const { base } = await gateway(t, h.served);
+  const target = join(dir, 'client'); await mkdir(target); await command(target, ['init']);
+  await command(target, ['-c', 'protocol.version=2', 'fetch', base + get(h, id).status.url, 'refs/heads/main:refs/heads/main']);
+  assert.equal(await command(target, ['rev-parse', 'main']), await command(dir, ['rev-parse', 'main']));
+
+});
+
+
+test('旧版写的 status.url 在启动后换成流的地址', async t => {
+  const dir = await fixture(t), state = await mkdtemp(join(tmpdir(), 'coda-git-state-')), h = host(t, state);
+  t.after(() => rm(state, { recursive: true, force: true }));
+  const first = new GitProvider(h.coda); await first.start();
+  const id = await register(h, 'source', { path: dir });
+  await first.stop();
+  await h.coda.put({ kind: SOURCE, key: 'source' }, { spec: { name: 'source', path: dir },
+    status: { ready: true, url: `/v1/plugins/git/services/repository/repos/${id}` } });
+  const provider = new GitProvider(h.coda); t.after(() => provider.stop()); await provider.start();
+  assert.deepEqual(get(h, id).status, { ready: true, url: address(id) });
 });

@@ -8,10 +8,12 @@ import { appendFile, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/prom
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { instructionsBlock } from '../../helpers/agent.mjs';
 import { kimiSession } from '../../../plugins/kimi/agent/observe.mjs';
 import { KimiWaits, nextFire, nextRun } from '../../../plugins/kimi/agent/waits.mjs';
 import { KimiRelay } from '../../../plugins/kimi/agent/relay.mjs';
-import { MINIMUM, needed } from '../../../plugins/kimi/scripts/setup.mjs';
+import { SUPPORTED } from '../../../plugins/kimi/agent/observe.mjs';
+import { manifest } from '../command.mjs';
 
 const SESSION = 'session-test';
 async function layout(t, sessionId = SESSION, cwd) {
@@ -352,7 +354,7 @@ test('the relay says it reports waits, and before Kimi\'s answer to a prompt is 
   const { r, said, told, ready } = relay({ facts: () => facts });
   t.after(() => r.close());
   await ready();
-  assert.deepEqual(said[0].result.agentCapabilities, { sessionCapabilities: { systemPrompt: {} }, _meta: { coda: { waits: {} } } });
+  assert.deepEqual(said[0].result.agentCapabilities, { _meta: { coda: { waits: {} } } });
   assert.deepEqual(said.filter(m => m.method === '_coda/wait').map(m => m.params.state), ['waiting']);
   r.fromCoda({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: SESSION, prompt: [] } });
   assert.equal(told.at(-1).id, 2);
@@ -387,43 +389,29 @@ test('outside a prompt, with nothing handled, what Kimi says waits for a look: w
   assert.equal(said.at(-2).params.state, 'handling');
 });
 
-test('CODA_DISABLE_RUNTIME_PATCHES=kimi leaves a plain relay, but for the session instructions', async t => {
+test('CODA_DISABLE_RUNTIME_PATCHES=kimi leaves a plain relay', async t => {
   let looked = 0;
   const { r, said, ready } = relay({ env: { CODA_DISABLE_RUNTIME_PATCHES: 'kimi' }, facts: () => { looked++; return running; } });
   t.after(() => r.close());
   await ready();
-  assert.deepEqual([said.length, said[0].result.agentCapabilities, looked], [2, { sessionCapabilities: { systemPrompt: {} } }, 0]);
+  assert.deepEqual([said.length, said[0].result.agentCapabilities, looked], [2, {}, 0]);
 });
 
-test('Coda\'s session instructions go in front of a new session\'s first prompt only, never to Kimi as a parameter', async t => {
-  const { r, said, told } = relay();
+test('Kimi forwards Coda instructions and tracks the first prompt as before', async t => {
+  const { r, told, ready } = relay();
   t.after(() => r.close());
-  const systemPrompt = { mode: 'append', content: [{ type: 'text', text: '# Coda client' }] };
-  const prompt = (id, sessionId, text) => { r.fromCoda({ jsonrpc: '2.0', id, method: 'session/prompt', params: { sessionId, prompt: [{ type: 'text', text }] } }); return told.at(-1).params.prompt; };
-  r.fromCoda({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: '/work', mcpServers: [], systemPrompt } });
-  assert.deepEqual(told.at(-1).params, { cwd: '/work', mcpServers: [] });
-  r.fromAgent({ jsonrpc: '2.0', id: 1, result: { sessionId: SESSION } });
-  // A slash command is Kimi's to read as one: the instructions wait.
-  assert.deepEqual(prompt(2, SESSION, '/compact'), [{ type: 'text', text: '/compact' }]);
-  const [instructions, input] = prompt(3, SESSION, '你好');
-  assert.equal(instructions.type, 'text');
-  assert.match(instructions.text, /^<coda-session-instructions>\n[^]*\n\n# Coda client\n<\/coda-session-instructions>\n$/);
-  assert.deepEqual(input, { type: 'text', text: '你好' });
-  assert.deepEqual(prompt(4, SESSION, '再来'), [{ type: 'text', text: '再来' }]);
-  // A loaded session has had them.
-  r.fromCoda({ jsonrpc: '2.0', id: 5, method: 'session/load', params: { sessionId: 'other', cwd: '/work', mcpServers: [], systemPrompt } });
-  assert.deepEqual(told.at(-1).params, { sessionId: 'other', cwd: '/work', mcpServers: [] });
-  r.fromAgent({ jsonrpc: '2.0', id: 5, result: {} });
-  assert.deepEqual(prompt(6, 'other', '继续'), [{ type: 'text', text: '继续' }]);
-  // What cannot be applied opens no session.
-  const count = told.length;
-  r.fromCoda({ jsonrpc: '2.0', id: 7, method: 'session/new', params: { cwd: '/work', mcpServers: [], systemPrompt: { mode: 'override', content: [] } } });
+  await ready();
+  const message = { jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: SESSION,
+    prompt: [instructionsBlock('# Coda client'), { type: 'text', text: '你好' }] } };
+  r.fromCoda(message);
+  assert.deepEqual(told.at(-1), message);
+  assert.equal(r.prompts.has(2), true);
+  r.fromAgent({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } });
   await r.drained();
-  assert.equal(told.length, count);
-  assert.deepEqual([said.at(-1).id, said.at(-1).error.code], [7, -32602]);
+  assert.equal(r.prompts.has(2), false);
 });
 
-test('a title Kimi took from the instructions in front of the first prompt is not passed on; its own titles are', async t => {
+test('a title Kimi took from the instructions in front of the first prompt is passed on for Coda to filter', async t => {
   const { r, said } = relay();
   t.after(() => r.close());
   const info = update => r.fromAgent({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: SESSION, update: { sessionUpdate: 'session_info_update', ...update } } });
@@ -431,16 +419,71 @@ test('a title Kimi took from the instructions in front of the first prompt is no
   info({ title: '修好登录页' });
   await r.drained();
   const titles = said.filter(m => m.params?.update?.sessionUpdate === 'session_info_update').map(m => m.params.update);
-  assert.deepEqual(titles, [{ sessionUpdate: 'session_info_update', updatedAt: '2026-10-14T00:00:00Z' }, { sessionUpdate: 'session_info_update', title: '修好登录页' }]);
+  assert.deepEqual(titles, [{ sessionUpdate: 'session_info_update', title: '<coda-session-instructions> Instructions from Coda, the client this session runs in', updatedAt: '2026-10-14T00:00:00Z' }, { sessionUpdate: 'session_info_update', title: '修好登录页' }]);
 });
 
-test('setup installs a missing or broken Kimi CLI, upgrades one older than the file layout the relay reads, and keeps a newer one', () => {
-  const run = (status, stdout = '', stderr = '') => () => ({ status, stdout, stderr });
-  assert.equal(MINIMUM, '2.1.1');
-  assert.deepEqual(needed(null), { action: 'install', reason: '这台机器上没有 Kimi CLI' });
-  assert.equal(needed('/bin/kimi', run(1)).action, 'install');
-  assert.deepEqual(needed('/bin/kimi', run(0, 'kimi, version 1.6.0\n')), { action: 'upgrade', reason: 'Kimi CLI 1.6.0 低于所需的 2.1.1' });
-  assert.deepEqual(needed('/bin/kimi', run(0, '', 'kimi 2.1.1\n')), { action: 'none', version: '2.1.1' });
-  assert.deepEqual(needed('/bin/kimi', run(0, 'kimi 2.10.0\n')), { action: 'none', version: '2.10.0' });
-  assert.equal(needed('/bin/kimi', run(0, 'kimi\n')).action, 'upgrade');
+// The relay over Kimi's files as `layout` leaves them (and `change` changes them), Kimi saying it is `version`, Coda taking
+// what is not adapted when `taken`: all it said, and what of it said Kimi's files are not as understood.
+async function reported(t, { version = '2.1.1', taken = true, change = async () => {} } = {}) {
+  const f = await layout(t);
+  await f.task('job', { status: 'running', startedAt: 1 });
+  await change(f);
+  const said = [];
+  const r = new KimiRelay({ say: m => said.push(m), tell: () => {}, env: { KIMI_CODE_HOME: f.home }, startedAt: 0, every: 10, hold: 500 });
+  t.after(() => r.close());
+  r.fromCoda({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { clientCapabilities: taken ? { _meta: { coda: { unrecognized: {} } } } : {} } });
+  r.fromAgent({ jsonrpc: '2.0', id: 0, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: 'Kimi Code CLI', version } } });
+  r.fromCoda({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: f.cwd, mcpServers: [] } });
+  r.fromAgent({ jsonrpc: '2.0', id: 1, result: { sessionId: SESSION } });
+  await r.drained();
+  // Looked at three times in all: what is not understood stays so.
+  await r.look({ fresh: true }); await r.look({ fresh: true });
+  return { said, told: said.filter(m => m.method === '_coda/unrecognized').map(m => m.params) };
+}
+
+// Red if a version or layout that matches were reported, or reporting changed anything else Coda is told: the waits
+// capability, the task's wait.
+test('a Kimi of the version checked, its files as understood, is relayed as before and reports nothing unadapted', async t => {
+  const taken = await reported(t), before = await reported(t, { taken: false });
+  assert.deepEqual(taken.told, []);
+  assert.deepEqual(taken.said, before.said);
+  assert.deepEqual(taken.said[0].result.agentCapabilities._meta, { coda: { waits: {} } });
+  assert.deepEqual(taken.said.filter(m => m.method === '_coda/wait').map(m => [m.params.waitId, m.params.state]), [['job', 'waiting']]);
+});
+
+// Red if another version were not told, told each look, told to a Coda that does not take it, told without its version or without the sentence of what it costs, or if it now read the files or declared waits. The version checked tells nothing.
+test('another version of Kimi is relayed plainly and said once a session, by name, with its version and what it costs', async t => {
+  for (const version of ['2.6.0', '2.0.9']) {
+    const { said, told } = await reported(t, { version });
+    assert.equal(told.length, 1, version);
+    assert.deepEqual({ ...told[0], detail: undefined }, { sessionId: SESSION, kind: 'output', name: 'files:version', lost: true, detail: undefined });
+    assert.equal(told[0].detail, `Kimi ${version}：版本不是核对过的，不读它的会话文件（核对过的是 2.1.1），后台任务、子 Agent、定时看不见，失败的一轮可能显示成成功`);
+    assert.equal(said[0].result.agentCapabilities._meta, undefined);
+    assert.deepEqual(said.filter(m => m.method === '_coda/wait'), []);
+    assert.deepEqual((await reported(t, { version, taken: false })).told, [], 'not to a Coda that does not take it');
+  }
+  assert.match((await reported(t, { version: null })).told[0].detail, /^Kimi （版本未知）：版本不是核对过的/);
+});
+
+// Red if one of the three layout checks lost its reason, or they were told by one name: each is counted apart.
+test('Kimi 2.1.1 files not laid out as understood are said once each, by which way they differ', async t => {
+  const state = (await reported(t, { change: f => writeFile(join(f.session, 'state.json'), JSON.stringify({ ...f.state, version: 3 })) })).told;
+  assert.deepEqual(state.map(p => p.name), ['files:state.version']);
+  assert.match(state[0].detail, /^Kimi 2\.1\.1：会话的 state\.json 版本对不上/);
+  const wire = (await reported(t, { change: f => writeFile(f.wire, JSON.stringify({ type: 'metadata', protocol_version: '1.6' }) + '\n') })).told;
+  assert.deepEqual(wire.map(p => p.name), ['files:wire.protocol_version']);
+  const task = (await reported(t, { change: f => f.task('job', { kind: 'thread', status: 'running', startedAt: 1 }) })).told;
+  assert.deepEqual(task.map(p => [p.name, p.lost]), [['files:layout', true]]);
+});
+
+// SUPPORTED, the version whose files the relay reads and the install pins, is also where Coda stops the agent: the manifest's
+// `minimum` for the `kimi` tool, the one place a minimum is written, and held to it here.
+test('the manifest declares the kimi tool, found where the installer puts it and then on the PATH, at the version the relay reads, and the Kimi agent needs it', () => {
+  const { engines, contributes } = manifest('kimi');
+  assert.equal(engines.coda, 38);
+  assert.equal(contributes.setup, undefined);
+  assert.deepEqual(contributes.tools, { kimi: { find: ['~/.kimi-code/bin/kimi', 'kimi'], minimum: SUPPORTED, version: ['--version'],
+    install: 'exec "$CODA_NODE" "$CODA_PLUGIN_PATH/scripts/install.mjs"' } });
+  assert.equal(SUPPORTED, '2.1.1');
+  assert.deepEqual(contributes.agentTools, { [contributes.agents[0].id]: ['kimi'] });
 });

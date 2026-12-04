@@ -4,11 +4,12 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ClaudeSession } from '../../../plugins/claude/agent/session.mjs';
 import { describeChange } from '../../../plugins/claude/agent/permissions.mjs';
@@ -18,14 +19,21 @@ import { sdkEnvironment } from '../../../plugins/claude/agent/auth.mjs';
 import { serviceSettings } from '../../../plugins/claude/agent/providers.mjs';
 import { SessionTitle } from '../../../plugins/claude/agent/titles.mjs';
 import { ToolCallCache } from '../../../plugins/claude/agent/tools.mjs';
-import { ClaudeSessionLimits, accountHash } from '../../../plugins/claude/agent/limits.mjs';
+import { accountHash } from '../../../plugins/claude/agent/limits.mjs';
+import { KNOWN_TOOLS } from '../../../plugins/claude/agent/registry.mjs';
+import { agentCapabilitiesProblem, agentMessageProblem, agentResultProblem, agentValueProblem } from '@coda-console/protocol/agent';
 import { fixtureSdk, queries } from './fixture-sdk.mjs';
 import { substituted } from '../substitute.mjs';
 
+// The plugin's own copy of the ACP SDK (it installs its dependencies apart from the checker's): an error is its RequestError, as
+// the session tests it, only when made by that copy.
+const { RequestError } = await import(pathToFileURL(createRequire(new URL('../../../plugins/claude/package.json', import.meta.url)).resolve('@agentclientprotocol/sdk')));
 // The Claude entry on its own (agents/claude/), Coda's side played here: what it is asked over ACP, and what it says.
 const entry = fileURLToPath(new URL('../../../plugins/claude/agent/entry.mjs', import.meta.url));
 const fixture = fileURLToPath(new URL('./fixture-sdk.mjs', import.meta.url));
 async function until(fn) { for (let i = 0; i < 1000; i++) { const value = await fn(); if (value) return value; await delay(5); } throw new Error('Timed out'); }
+// A failure the plugin reports, valid in the protocol's schema.
+const marked = error => { assert.equal(agentValueProblem('failure.json', error.data._meta.coda.failure), null); return error.data._meta.coda.failure; };
 async function setup(t, { env = {}, sdk = fixtureSdk(), ...options } = {}) {
   const cwd = await mkdtemp(join(tmpdir(), 'coda-claude-entry-'));
   const out = [], answered = new Set();
@@ -55,6 +63,42 @@ async function setup(t, { env = {}, sdk = fixtureSdk(), ...options } = {}) {
 const system = (subtype, fields = {}) => ({ type: 'system', subtype, ...fields });
 const wait = (c, waitId) => c.waits().filter(w => w.waitId === waitId).map(({ sessionId: _, ...w }) => w);
 
+test('borrowed Claude uses only the trusted workspace MCP and denies native tools', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'coda-claude-borrowed-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const server = { type: 'http', url: 'http://127.0.0.1:9/internal' };
+  const c = await setup(t, { borrowed: { directory, server }, env: { CODA_TOKEN: 'fixture', CLAUDE_CODE_SHELL: '/wrong' } });
+  await c.open({ cwd: '/not-on-this-machine', mcpServers: [{ name: 'borrower', command: '/untrusted' }], additionalDirectories: ['/untrusted'] });
+  const options = c.query.options;
+  assert.equal(options.cwd, await import('node:fs/promises').then(fs => fs.realpath(directory)));
+  assert.deepEqual(options.tools, []);
+  assert.deepEqual(options.settingSources, []);
+  assert.equal(options.env.CODA_TOKEN, undefined);
+  assert.equal(options.env.CLAUDE_CODE_SHELL, undefined);
+  assert.equal(options.extraArgs['strict-mcp-config'], null);
+  assert.deepEqual(JSON.parse(readFileSync(options.extraArgs['mcp-config'], 'utf8')), { mcpServers: { controller: server } });
+  assert.equal((await options.canUseTool('Bash', {}, {})).behavior, 'deny');
+  assert.equal((await options.canUseTool('mcp__controller__workspace__bash', {}, {})).behavior, 'allow');
+  assert.equal((await options.canUseTool('mcp__other__workspace__bash', {}, {})).behavior, 'deny');
+  const mode = await c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'mode', value: 'bypassPermissions' });
+  assert.match(mode.error.message, /主控批准/);
+});
+
+test('borrowed Claude rejects a model probe when the native SDK reports no login', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'coda-claude-no-login-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const sdk = fixtureSdk(), start = sdk.query;
+  sdk.query = args => {
+    const query = start(args), initial = query.initializationResult.bind(query);
+    query.initializationResult = async () => ({ ...await initial(), account: { apiProvider: 'firstParty', tokenSource: 'none' } });
+    return query;
+  };
+  const c = await setup(t, { sdk, borrowed: { directory, server: { type: 'http', url: 'http://127.0.0.1:9/internal' } } });
+  await c.request('initialize', { protocolVersion: 1 });
+  const response = await c.request('session/new', { cwd: '/not-on-this-machine', mcpServers: [] });
+  assert.match(response.error?.message ?? '', /出借机 Claude 尚未登录/);
+});
+
 test('SDK sessions identify as Coda even when their parent supplies another entrypoint', async t => {
   for (const inherited of [undefined, 'sdk-ts', 'sdk-cli', 'another-client']) {
     await t.test(inherited ?? 'unset', async t => {
@@ -67,10 +111,33 @@ test('SDK sessions identify as Coda even when their parent supplies another entr
   }
 });
 
+test('Claude Code\'s temp root follows CODA_SESSION_TMP, and is left alone when the backend gives none', async t => {
+  await t.test('given', async t => {
+    const c = await setup(t, { env: { CODA_SESSION_TMP: '/coda/session-tmp' } });
+    await c.open();
+    assert.equal(c.query.options.env.CLAUDE_CODE_TMPDIR, '/coda/session-tmp');
+  });
+  await t.test('not given', async t => {
+    const c = await setup(t, { env: { CODA_SESSION_TMP: undefined, CLAUDE_CODE_TMPDIR: undefined } });
+    await c.open();
+    assert.equal(c.query.options.env.CLAUDE_CODE_TMPDIR, undefined);
+  });
+  await t.test('the query of a chosen service\'s model has it too', async t => {
+    const service = await modelService(t);
+    const c = await setup(t, { env: { ...service.env, CODA_SESSION_TMP: '/coda/session-tmp' } });
+    await c.open();
+    await c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'model', value: 'magpie/anthropic/fake/alpha' });
+    await c.prompt('hello');
+    assert.equal(queries.get(c.sessionId).options.model, 'fake/alpha');
+    assert.equal(queries.get(c.sessionId).options.env.CLAUDE_CODE_TMPDIR, '/coda/session-tmp');
+  });
+});
+
 test('session/new lists the concrete models the SDK resolves its rows to, and settings go to the SDK as chosen', async t => {
   const c = await setup(t);
   const init = (await c.request('initialize', { protocolVersion: 1, clientCapabilities: {} })).result;
-  assert.deepEqual(init.agentCapabilities, { loadSession: true, sessionCapabilities: { additionalDirectories: {}, systemPrompt: {} }, _meta: { coda: { waits: {}, compact: {} } } });
+  assert.deepEqual(init.agentCapabilities, { loadSession: true, sessionCapabilities: { additionalDirectories: {}, systemPrompt: {} }, _meta: { coda: { waits: {}, compact: {}, sessionState: {} } } });
+  assert.equal(agentCapabilitiesProblem(init.agentCapabilities._meta), null);
   // It takes a message into the turn going (docs/agent-protocol.md「插话」).
   assert.deepEqual(init._meta, { steering: { supported: true } });
   // The SDK it runs, by its own package version.
@@ -89,7 +156,8 @@ test('session/new lists the concrete models the SDK resolves its rows to, and se
   assert.deepEqual([option('mode').category, option('mode').currentValue], ['mode', 'default']);
   assert.equal(c.query.options.permissionMode, 'default');
   assert.equal(c.query.options.allowDangerouslySkipPermissions, true);
-  assert.deepEqual(c.query.options.mcpServers, { coda: { command: 'node', args: ['shim.mjs'] } });
+  assert.equal(c.query.options.mcpServers, undefined, 'the servers are not in the SDK\'s options, which would put them in the command line');
+  assert.deepEqual(JSON.parse(readFileSync(c.query.options.extraArgs['mcp-config'], 'utf8')), { mcpServers: { coda: { command: 'node', args: ['shim.mjs'] } } });
   assert.equal(c.query.options.sessionId, c.sessionId);
   assert.deepEqual(c.query.options.systemPrompt, { type: 'preset', preset: 'claude_code' });
   assert.deepEqual(c.query.options.settings, { crossSessionInbound: 'refuse' });
@@ -115,6 +183,27 @@ test('session/new lists the concrete models the SDK resolves its rows to, and se
   assert.equal(c.updates().findLast(u => u.sessionUpdate === 'config_option_update').configOptions.find(o => o.id === 'model').currentValue, 'fixture-model-v1[1m]');
   assert.deepEqual(c.updates().findLast(u => u.sessionUpdate === 'available_commands_update').availableCommands, [{ name: 'fixture', description: 'Fixture command' }]);
   assert.equal((await c.request('session/new', { cwd: c.cwd, mcpServers: [] })).error.code, -32600, 'one session a process');
+});
+
+test('Ultracode is a switch where the model can run it, and a change of effort keeps it on', async t => {
+  const c = await setup(t);
+  const opened = await c.open(), query = queries.get(c.sessionId);
+  const ultracode = options => options.find(o => o.id === 'ultracode');
+  assert.deepEqual(ultracode(opened.configOptions), { id: 'ultracode', name: 'Ultracode', description: '每个任务都用工作流派多个子 Agent 完成，用量明显更大',
+    category: 'model_config', type: 'boolean', currentValue: false });
+  const set = (configId, value) => c.request('session/set_config_option', { sessionId: c.sessionId, configId, value, ...(typeof value === 'boolean' ? { type: 'boolean' } : {}) });
+  assert.equal(ultracode((await set('ultracode', true)).result.configOptions).currentValue, true);
+  assert.deepEqual([query.flags.at(-1), query.ultracode], [{ ultracode: true }, true]);
+  assert.equal((await set('ultracode', 'on')).error.code, -32602);
+  const effort = (await set('effort', 'high')).result.configOptions;
+  assert.deepEqual([query.flags.at(-1), query.ultracode, ultracode(effort).currentValue], [{ effortLevel: 'high', ultracode: true }, true, true]);
+  await set('ultracode', false);
+  assert.deepEqual([query.flags.at(-1), query.ultracode], [{ ultracode: false }, false]);
+  await set('ultracode', true);
+  // A model that cannot run it has no switch, and none to set.
+  assert.equal(ultracode((await set('model', 'other-model')).result.configOptions), undefined);
+  assert.equal((await set('ultracode', true)).error.code, -32602);
+  assert.equal(ultracode((await set('model', 'fixture-model-v1')).result.configOptions).currentValue, true, 'as the SDK says it applies');
 });
 
 test('Coda\'s session instructions follow Claude Code\'s system prompt, on a new session and a loaded one; other modes are refused', async t => {
@@ -301,6 +390,35 @@ test('Claude quota failures reach ACP as quota_exhausted, retaining the reset ti
   });
 });
 
+test('the service failing reaches ACP as service_unavailable only with the final error, after Claude Code\'s own retries', async t => {
+  for (const [variant, error, reason] of [['overloaded', 'overloaded', 'API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'],
+    ['cloudflare', 'authentication_failed', 'Failed to authenticate. API Error: 403 Attention Required! | Cloudflare'],
+    ['network', 'server_error', 'API Error: Connection dropped (ECONNRESET). A VPN, firewall, or security software can cause this. Check those or switch networks, then try again.']])
+    await t.test(variant, async t => {
+      const c = await setup(t); await c.open();
+      let settled = false;
+      const pending = c.prompt('manual').then(r => { settled = true; return r; }); await until(() => c.query.inputId);
+      // Each retry of Claude Code's own is no failure of the prompt: Coda hears of one only once they are over.
+      await c.emit(system('api_retry', { attempt: 1, max_retries: 2, retry_delay_ms: 500, error_status: 529, error }),
+        system('api_retry', { attempt: 2, max_retries: 2, retry_delay_ms: 1000, error_status: 529, error }));
+      assert.equal(settled, false);
+      await c.emit(apiError(error, reason), { type: 'result', subtype: 'success', is_error: true, result: reason, user_message_uuid: c.query.inputId });
+      assert.deepEqual((await pending).error, { code: -32603, message: reason, data: { _meta: { coda: { failure: { kind: 'service_unavailable', input: 'accepted' } } } } });
+      assert.deepEqual(c.said(), []);
+    });
+});
+
+test('a service failure of the session itself rejects the queued prompts as not_accepted, a quota one is unchanged', async t => {
+  for (const [variant, reason, failure] of [['service', 'API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}', { kind: 'service_unavailable', input: 'not_accepted' }],
+    ['quota', quotaReason, { kind: 'quota_exhausted' }]])
+    await t.test(variant, async t => {
+      const c = await setup(t); await c.open();
+      const pending = c.prompt('manual'); await until(() => c.query.inputId);
+      await c.emit({ type: 'result', subtype: 'success', is_error: true, result: reason });
+      assert.deepEqual((await pending).error, { code: -32603, message: reason, data: { _meta: { coda: { failure } } } });
+    });
+});
+
 test('a quota failure says its reset as a time mark from the window last reported, also in a later turn and an autonomous one', async t => {
   const c = await setup(t); await c.open();
   const local = "You've hit your session limit · resets 5:10am (Australia/Sydney)", said = "You've hit your session limit · resets <t:2026-10-24T18:10:00.000Z>";
@@ -368,7 +486,8 @@ test('quota failure keeps its classification while queued steering is dropped', 
 test('a failed scheduled turn has a failure card while its recurring schedule remains waiting', async t => {
   const c = await setup(t); await c.open();
   await c.query.stop([{ id: 'cron', schedule: '0 9 1 1 *', recurring: true, prompt: 'check' }]);
-  await c.emit(system('init', { session_id: c.sessionId }), apiError('rate_limit', quotaReason),
+  await c.emit(system('init', { session_id: c.sessionId }), { type: 'user', message: { role: 'user', content: 'check' }, origin: { kind: 'task-notification', subkind: 'scheduled-trigger' } },
+    apiError('rate_limit', quotaReason),
     { type: 'result', subtype: 'success', is_error: true, result: quotaReason });
   assert.deepEqual(wait(c, 'cron').map(w => w.state), ['waiting', 'handling', 'waiting']);
   assert.deepEqual(wait(c, 'turn-1').at(-1), { waitId: 'turn-1', state: 'failed', title: '额度不足', detail: quotaReason });
@@ -411,6 +530,38 @@ test('a background command is waited on from its start; it ends as a turn takes 
   assert.equal(wait(c, 'bg-4').at(-1).state, 'done');
 });
 
+// A turn of Claude Code's own takes in a prompt Coda sent while it went (#222): what it handles ends before the prompt is answered.
+test('a turn of Claude\'s own that takes in a prompt Coda sent meanwhile ends its own wait, and then answers the prompt once', async t => {
+  const c = await setup(t); await c.open();
+  await c.prompt('hello');
+  const end = c.query.own(); await c.emit();
+  const answered = c.prompt('运行结果'); await until(() => c.query.received.length === 2);
+  await c.emit({ type: 'assistant', message: { id: 'own-said', content: [{ type: 'text', text: '看看结果' }] } });
+  assert.equal(wait(c, 'turn-1').at(-1).state, 'handling');
+  end(); await c.emit();
+  const reply = await answered;
+  assert.deepEqual(reply.result, { stopReason: 'end_turn' });
+  assert.equal(c.out.filter(m => m.id === reply.id && !m.method).length, 1, 'answered once');
+  const told = c.out.filter(m => (m.method === '_coda/wait' && m.params.waitId === 'turn-1') || m === reply);
+  assert.deepEqual(told.map(m => m.params?.state ?? m.result.stopReason), ['handling', 'done', 'end_turn']);
+  assert.ok(c.query.inbox.length === 0 && !c.session.waits.handling && !c.session.waits.unclaimed, 'nothing left open');
+});
+
+test('a background command a turn of Claude\'s own takes up ends with it, though that turn took in a prompt Coda sent meanwhile', async t => {
+  const c = await setup(t); await c.open();
+  await c.prompt('hello');
+  await c.emit(system('task_started', { task_id: 'bg-1', task_type: 'local_bash', description: '后台', is_backgrounded: true }),
+    system('task_notification', { task_id: 'bg-1', status: 'completed' }));
+  const end = c.query.own(); await c.emit();
+  const answered = c.prompt('运行结果'); await until(() => c.query.received.length === 2);
+  await c.emit({ type: 'assistant', message: { id: 'own-said', content: [{ type: 'text', text: '看看结果' }] } });
+  assert.equal(wait(c, 'bg-1').at(-1).state, 'handling');
+  end(); await c.emit();
+  assert.deepEqual((await answered).result, { stopReason: 'end_turn' });
+  assert.deepEqual(wait(c, 'bg-1').map(w => w.state), ['waiting', 'handling', 'done']);
+  assert.ok(!c.session.waits.handling && !c.session.waits.unclaimed, 'nothing left open');
+});
+
 test('Coda stops a task through the SDK; the stop is confirmed by the task\'s own end', async t => {
   const c = await setup(t); await c.open();
   await c.prompt('background');
@@ -442,11 +593,12 @@ test('a command in the foreground is its tool call, not a wait; put in the backg
   assert.deepEqual(wait(c, 'fg-4'), [{ waitId: 'fg-4', state: 'waiting', kind: 'task', title: 'test', stoppable: true, toolCallId: 'fg-4-call' }]);
 });
 
-test('a turn of Claude\'s own handles what its opening message names, else the one wakeup there is, else a wait of its own', async t => {
-  const c = await setup(t); await c.open();
+test('a turn of Claude\'s own handles what its opening message names, else the one wakeup due, else a wait of its own', async t => {
+  const time = { at: new Date(2026, 10, 30, 10, 15, 30).getTime(), now: () => time.at };
+  const c = await setup(t, { now: time.now }); await c.open();
   await c.prompt('scheduled');
   assert.deepEqual(wait(c, 'cron-1')[0], { waitId: 'cron-1', state: 'waiting', kind: 'timer', title: 'fixture followup', detail: '47 11 23 9 *',
-    recurring: false, stoppable: false, at: new Date(nextRun('47 11 23 9 *')).toISOString() });
+    recurring: false, stoppable: false, at: new Date(nextRun('47 11 23 9 *', time.at)).toISOString() });
   // Two commands end; the turn that follows says which woke it.
   for (const [id, run] of [['bg-8', 'run-8'], ['bg-9', 'run-9']])
     await c.emit(system('task_started', { task_id: id, run_id: run, task_type: 'local_bash', description: id, is_backgrounded: true }), system('task_notification', { task_id: id, status: 'completed' }));
@@ -455,7 +607,8 @@ test('a turn of Claude\'s own handles what its opening message names, else the o
   await c.emit({ type: 'result', subtype: 'success', is_error: false });
   assert.deepEqual(['bg-8', 'bg-9'].map(id => wait(c, id).at(-1).state), ['waiting', 'done']);
   await c.emit(system('session_state_changed', { state: 'idle' }));
-  // The only wakeup there is: handled, and the snapshot that removes it while it is handled ends it with the turn.
+  // The one wakeup due: handled, and the snapshot that removes it while it is handled ends it with the turn.
+  time.at = Date.parse(wait(c, 'cron-1')[0].at);
   await c.emit(system('init', { session_id: c.sessionId }));
   await c.emit({ type: 'assistant', message: { id: 'cron-turn', content: [{ type: 'text', text: '定时执行' }] } });
   assert.equal(wait(c, 'cron-1').at(-1).state, 'handling');
@@ -550,6 +703,32 @@ test('a recurring wakeup that fires waits for its next time; several of which no
   assert.equal(nextRun('*/15 9-17 * * 1-5', Date.parse('2026-10-10T12:00:00')), Date.parse('2026-10-12T09:00:00'), 'a weekday schedule skips the weekend');
   assert.equal(nextRun('0 0 31 2 *'), null, 'never');
   assert.equal(nextRun('every hour'), null);
+});
+
+test('a turn of Claude\'s own with no known cause and nothing ended takes up a wakeup only once it is due', async t => {
+  const time = { at: new Date(2026, 10, 30, 10, 15, 30).getTime(), now: () => time.at };
+  const c = await setup(t, { now: time.now }); await c.open();
+  await c.query.stop([{ id: 'cron-once', schedule: '0 9 1 1 *', recurring: false, prompt: '以后看看' }]);
+  assert.deepEqual(wait(c, 'cron-once').map(w => w.state), ['waiting']);
+  const at = Date.parse(wait(c, 'cron-once')[0].at);
+  assert.ok(at > time.at + 60_000, 'far from due');
+  // A command ends while a turn goes, which takes in its result: nothing is left waiting to be taken up.
+  const turn = c.prompt('hold'); await until(() => c.said().includes('holding'));
+  await c.emit(system('task_started', { task_id: 'bg-took', task_type: 'local_bash', description: '后台', is_backgrounded: true }),
+    system('task_notification', { task_id: 'bg-took', status: 'completed' }));
+  c.query.cancelWait(); await turn;
+  assert.deepEqual(wait(c, 'bg-took').map(w => w.state), ['waiting', 'done']);
+  // A turn that names no cause, with the wakeup not due: it is none of that wakeup's.
+  await c.emit(system('init', { session_id: c.sessionId }), { type: 'assistant', message: { id: 'own-1', content: [{ type: 'text', text: '自己继续' }] } },
+    { type: 'result', subtype: 'success', is_error: false });
+  assert.deepEqual(wait(c, 'cron-once').map(w => w.state), ['waiting']);
+  assert.deepEqual(wait(c, 'turn-1').map(w => w.state), ['handling', 'done']);
+  // The same turn once it is due: the one wakeup due is the one that fired.
+  time.at = at;
+  await c.emit(system('init', { session_id: c.sessionId }), { type: 'assistant', message: { id: 'own-2', content: [{ type: 'text', text: '定时到了' }] } },
+    { type: 'result', subtype: 'success', is_error: false });
+  assert.deepEqual(wait(c, 'cron-once').map(w => w.state), ['waiting', 'handling', 'done']);
+  assert.ok(!c.waits().some(w => w.waitId === 'turn-2'), 'taken up, not a turn of its own');
 });
 
 test('a subagent\'s session is its launching call: what it says before its task is kept for it, its model and continued runs are told', async t => {
@@ -729,7 +908,21 @@ test('Claude\'s questions are a plain form: a choice per question, one of them t
   assert.deepEqual((await asking).updatedInput.answers, { 选一个: 'C', 选多个: 'X, Z' });
   const declined = c.query.options.canUseTool('AskUserQuestion', input, { signal: new AbortController().signal, toolUseID: 'ask-2' });
   c.answer((await c.asked('elicitation/create')).id, { action: 'decline' });
-  assert.equal((await declined).behavior, 'deny');
+  assert.deepEqual(await declined, { behavior: 'deny', message: '用户取消了问答' });
+});
+
+test('a declined question tells Claude the host\'s reason as it is; a decline without one and a cancel stay the user\'s cancel', async t => {
+  const c = await setup(t); await c.open();
+  const input = { questions: [{ question: '选一个', options: [{ label: 'A' }], multiSelect: false }] };
+  const ask = async (response, id) => {
+    const asking = c.query.options.canUseTool('AskUserQuestion', input, { signal: new AbortController().signal, toolUseID: id });
+    c.answer((await c.asked('elicitation/create')).id, response);
+    return asking;
+  };
+  assert.deepEqual(await ask({ action: 'decline', _meta: { coda: { reason: '  契约开发运行期间不找用户。\n自己定。' } } }, 'r-1'),
+    { behavior: 'deny', message: '  契约开发运行期间不找用户。\n自己定。' });
+  assert.deepEqual(await ask({ action: 'decline', _meta: { coda: { reason: '' } } }, 'r-2'), { behavior: 'deny', message: '用户取消了问答' });
+  assert.deepEqual(await ask({ action: 'cancel', _meta: { coda: { reason: '不该用' } } }, 'r-3'), { behavior: 'deny', message: '用户取消了问答' });
 });
 
 test('an MCP server\'s form passes as it is, and its link is a link', async t => {
@@ -744,40 +937,74 @@ test('an MCP server\'s form passes as it is, and its link is a link', async t =>
   assert.deepEqual(c.said().map(JSON.parse), [{ action: 'accept', content: { n: 3 } }, { action: 'accept' }]);
 });
 
-test('the plan windows a session reports go to the limits file in the plugin\'s state, merged with what is there; nothing is said to Coda', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'coda-claude-limits-')), path = join(dir, 'limits.json');
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  await writeFile(path, JSON.stringify({ version: 1, windows: { seven_day_opus: { utilization: 0.5, resetsAt: 4102444800 } } }));
-  const c = await setup(t, { env: { CODA_PLUGIN_STATE: dir } }); await c.open();
-  const before = c.out.length;
+// The SDK as it starts a session signed in as `email` (none: it does not say).
+const signedInAs = email => {
+  const base = fixtureSdk();
+  return { ...base, query: options => {
+    const q = base.query(options), start = q.initializationResult.bind(q);
+    q.initializationResult = async () => ({ ...(await start()), account: email ? { email } : {} });
+    return q;
+  } };
+};
+// What the plugin tells, valid in the protocol's schema.
+const quotas = c => c.out.filter(m => m.method === '_coda/quota').map(m => { assert.equal(agentMessageProblem(m.method, m.params), null); return m.params; });
+const oneWindow = { status: 'allowed', rateLimitType: 'seven_day_sonnet', utilization: 0.4, resetsAt: 4102444800 };
+
+test('the plan windows a session reports are told to Coda as `_coda/quota` of the account it runs as, every window of an event at once', async t => {
+  const c = await setup(t, { sdk: signedInAs(' A@example.com ') }); await c.open();
   await c.prompt('rate-limit');
-  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')).windows, { seven_day_opus: { utilization: 0.5, resetsAt: 4102444800 },
-    five_hour: { utilization: 0.11, resetsAt: 4102444800 - 86400 }, seven_day: { utilization: 0.91, resetsAt: 4102444800 } });
-  assert.ok(!c.out.slice(before).some(m => JSON.stringify(m).includes('rate_limit')));
-  assert.equal(new ClaudeSessionLimits({ path, now: () => 0 }).quota().length, 3);
+  assert.deepEqual(quotas(c), [{ sessionId: c.sessionId, resourceType: 'limits', accountId: accountHash('a@example.com'), windows: [
+    { id: 'five_hour', label: '5 小时', usedFraction: 0.11, resetsAt: '2099-12-31T00:00:00.000Z' },
+    { id: 'seven_day', label: '7 天', usedFraction: 0.91, resetsAt: '2100-01-01T00:00:00.000Z' }] }]);
+  assert.ok(!JSON.stringify(c.out).includes('example.com'), 'the email itself does not leave');
+  // A CLI that sends only the window that limits now: only that one, told each time it comes.
+  await c.emit({ type: 'rate_limit_event', rate_limit_info: oneWindow }, { type: 'rate_limit_event', rate_limit_info: oneWindow });
+  assert.deepEqual(quotas(c).slice(1).map(q => q.windows), Array(2).fill([{ id: 'seven_day_sonnet', label: 'Sonnet · 7 天', usedFraction: 0.4, resetsAt: '2100-01-01T00:00:00.000Z' }]));
+  assert.equal(c.session.turnLimits, oneWindow, 'the failure classification still has what the event said');
 });
 
-test('a session files what it reports under the account it started as, and an older one of another account files nothing', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'coda-claude-account-')), path = join(dir, 'limits.json');
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  // The SDK as it starts a session signed in as `email`.
-  const as = email => {
-    const base = fixtureSdk();
-    return { ...base, query: options => {
-      const q = base.query(options), start = q.initializationResult.bind(q);
-      q.initializationResult = async () => ({ ...(await start()), account: email ? { email } : {} });
-      return q;
-    } };
-  };
-  const a = await setup(t, { env: { CODA_PLUGIN_STATE: dir }, sdk: as('A@example.com') }); await a.open();
-  await a.prompt('rate-limit');
-  assert.equal(JSON.parse(await readFile(path, 'utf8')).account, accountHash('a@example.com'));
-  const b = await setup(t, { env: { CODA_PLUGIN_STATE: dir }, sdk: as('b@example.com') }); await b.open();
-  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), { version: 1, windows: {}, account: accountHash('b@example.com') });
-  await a.prompt('rate-limit');
-  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')).windows, {}, 'what A\'s session reports is not B\'s');
-  const unknown = await setup(t, { env: { CODA_PLUGIN_STATE: dir }, sdk: as(null) }); await unknown.open();
-  assert.equal(JSON.parse(await readFile(path, 'utf8')).account, undefined, 'a session that does not say who it is names no one');
+test('a session without an account email reports quota under a stable local identity', async t => {
+  const first = await setup(t, { sdk: signedInAs(null) });
+  const sameMachine = await setup(t, { sdk: signedInAs(null), env: { CODA_PLUGIN_STATE: first.cwd } });
+  const otherMachine = await setup(t, { sdk: signedInAs(null) });
+  const reports = [];
+  for (const c of [first, sameMachine, otherMachine]) {
+    await c.open();
+    await c.prompt('rate-limit');
+    const updates = quotas(c);
+    assert.equal(updates.length, 1, 'valid windows are reported even without an email');
+    assert.deepEqual(updates[0].windows.map(w => w.id), ['five_hour', 'seven_day']);
+    assert.equal(c.session.window.status, 'allowed_warning');
+    reports.push(updates[0].accountId);
+  }
+  assert.equal(reports[0], reports[1], 'sessions on the same backend share an identity');
+  assert.notEqual(reports[0], reports[2], 'different backends have different identities');
+});
+
+test('a query on a chosen service\'s model does not report quota for the local Claude session', async t => {
+  const service = await modelService(t);
+  const c = await setup(t, { env: service.env, sdk: signedInAs(null) }); await c.open();
+  await c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'model', value: 'magpie/anthropic/fake/alpha' });
+  await c.prompt('rate-limit');
+  assert.deepEqual(quotas(c), []);
+  await c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'model', value: 'fixture-model-v1' });
+  await c.prompt('rate-limit');
+  assert.equal(quotas(c).length, 1, 'on Claude\'s own model again, it is told');
+});
+
+test('before the session has its identity nothing is told, and an event with no valid window tells nothing', async t => {
+  const c = await setup(t, { sdk: signedInAs('a@example.com') });
+  c.session.account = accountHash('a@example.com');
+  c.session.quota(oneWindow);
+  await c.open();
+  assert.deepEqual(quotas(c), []);
+  c.session.quota({ rateLimitType: 'overage', utilization: 0.5, resetsAt: 4102444800 });
+  c.session.quota({ rateLimitType: 'seven_day', utilization: -1, resetsAt: 4102444800 });
+  await c.request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+  assert.deepEqual(quotas(c), []);
+  c.session.quota(oneWindow);
+  await c.request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+  assert.equal(quotas(c).length, 1);
 });
 
 test('the entry speaks ACP over standard input and output with the SDK it is given, and ends with its input or a signal', { timeout: 20000 }, async t => {
@@ -925,7 +1152,7 @@ test('the session publishes its title as session info, and a stopped turn starts
 
 // A model service of another plugin, as Coda hands it to Claude's processes (docs/plugins.md「模型服务」): listing `models`;
 // `env` chooses it alone.
-async function modelService(t, { ref = 'magpie/anthropic', title = 'Magpie · Anthropic', models = ['fake/alpha', 'fake/beta'] } = {}) {
+async function modelService(t, { ref = 'magpie/anthropic', title = 'Magpie · Anthropic', models = ['fake/alpha', 'fake/beta'], path = '' } = {}) {
   const { createServer } = await import('node:http');
   const asked = [];
   const server = createServer((request, response) => {
@@ -935,7 +1162,7 @@ async function modelService(t, { ref = 'magpie/anthropic', title = 'Magpie · An
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => server.close());
-  const url = `http://127.0.0.1:${server.address().port}`, provided = { [ref]: { plugin: ref.split('/')[0], title, api: 'anthropic-messages', url } };
+  const url = `http://127.0.0.1:${server.address().port}${path}`, provided = { [ref]: { plugin: ref.split('/')[0], title, api: 'anthropic-messages', url } };
   return { asked, url, ref, provided, env: chosen(provided) };
 }
 // The services Coda hands Claude's processes, all chosen in this order.
@@ -984,6 +1211,17 @@ test('the chosen model service\'s models are listed beside Claude\'s own; a turn
   assert.deepEqual([queries.get(c.sessionId), fourth.model], [fourth, 'fixture-model-v1']);
 });
 
+test('a turn on a model service reached through Coda\'s injected address says that service and the model asked in its usage; an address of another shape says neither', async t => {
+  const id = '6f1a7c52-0d3b-4e8a-9a41-2b7d5c0e9f13';
+  for (const [path, told] of [[`/resources/anthropic-messages/${id}/v1`, { service: `coda://anthropic-messages/${id}`, asked: 'fake/alpha' }], ['/v1', {}]]) {
+    const service = await modelService(t, { path });
+    const c = await setup(t, { env: service.env });
+    await c.open();
+    await c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'model', value: 'magpie/anthropic/fake/alpha' });
+    assert.deepEqual((await c.prompt('hello')).result, { stopReason: 'end_turn', usage: { totalTokens: 10, inputTokens: 10, outputTokens: 0, ...told } });
+  }
+});
+
 test('a session with nothing said yet starts afresh on the service\'s model, and no model of another service is chosen while what Claude runs goes on', async t => {
   const service = await modelService(t);
   const c = await setup(t, { env: service.env });
@@ -1017,8 +1255,8 @@ test('a turn stopped while the session moves to the service\'s query ends cancel
   await delay(50); release();
   assert.deepEqual((await stopped).result, { stopReason: 'cancelled' });
   assert.equal(c.said().includes('hello'), false, 'the input of a stopped turn is not given');
-  // The next turn runs on the service's query, as chosen.
-  assert.deepEqual((await c.prompt('again')).result, { stopReason: 'end_turn' });
+  // The next turn runs on the service's query, as chosen (its transcript was resumed: the main loop's usage says what it used).
+  assert.deepEqual((await c.prompt('again')).result, { stopReason: 'end_turn', usage: { totalTokens: 10, inputTokens: 10, outputTokens: 0 } });
   assert.equal(queries.get(c.sessionId).options.model, 'fake/alpha');
 });
 
@@ -1057,6 +1295,7 @@ test('a query for the service\'s model that does not start ends the session: the
   await c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'model', value: 'magpie/anthropic/fake/alpha' });
   const failed = await c.prompt('hello');
   assert.deepEqual([failed.error?.code, failed.error?.message], [-32001, 'Claude 初始化超时']);
+  assert.deepEqual(marked(failed.error), { kind: 'session_ended', input: 'not_accepted' });
   assert.deepEqual([ended, hung.closed], [1, true], 'the session ends, as one whose query ends of itself does');
   const refused = await c.prompt('again');
   assert.deepEqual([refused.error?.code, started], [-32001, 2], 'refused at once, no other query started');
@@ -1073,9 +1312,28 @@ test('a query for the service\'s model that cannot even be started ends the sess
   await c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'model', value: 'magpie/anthropic/fake/alpha' });
   const failed = await c.prompt('hello');
   assert.deepEqual([failed.error?.code, failed.error?.message], [-32603, 'args must be a string without null bytes']);
+  assert.deepEqual(marked(failed.error), { kind: 'session_ended', input: 'not_accepted' });
   assert.equal(ended, 1);
   const refused = await c.prompt('again');
   assert.deepEqual([refused.error?.code, started], [-32001, 2]);
+});
+
+test('a move to the service\'s query that fails with a failure of its own keeps its kind, and takes not_accepted where the kind has an input', async t => {
+  const service = await modelService(t);
+  for (const [name, own, expected] of [['quota', { kind: 'quota_exhausted' }, { kind: 'quota_exhausted', input: 'not_accepted' }],
+    ['service', { kind: 'service_unavailable', input: 'accepted' }, { kind: 'service_unavailable', input: 'not_accepted' }],
+    ['login', { kind: 'auth_required', login: 'Anthropic OAuth' }, { kind: 'auth_required', login: 'Anthropic OAuth' }]])
+    await t.test(name, async t => {
+      const sdk = fixtureSdk(), info = sdk.getSessionInfo;
+      let moving = false;
+      sdk.getSessionInfo = (...args) => { if (moving) throw new RequestError(-32603, 'own failure', { _meta: { coda: { failure: own } } }); return info(...args); };
+      const c = await setup(t, { env: service.env, sdk });
+      await c.open();
+      await c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'model', value: 'magpie/anthropic/fake/alpha' });
+      moving = true;
+      const failed = await c.prompt('hello');
+      assert.deepEqual([failed.error.code, failed.error.message, marked(failed.error)], [-32603, 'own failure', expected]);
+    });
 });
 
 // A message into the turn going (docs/agent-protocol.md「插话」): sent to Claude Code marked `next`, which takes it at the turn's
@@ -1256,6 +1514,21 @@ test('asked by Coda, a session compacts in a turn of no one\'s that says nothing
   assert.deepEqual(c.said(), ['hello', 'again', 'after']);
 });
 
+test('when the session ends during a compaction, the prompt waiting behind it is not accepted: the turn going is the compaction\'s', async t => {
+  const write = process.stderr.write;
+  process.stderr.write = () => true;
+  t.after(() => { process.stderr.write = write; });
+  const c = await compactable(t);
+  await c.prompt('hello');
+  c.query.compactHeld = true;
+  // The prompt comes before the compaction's init is read, so that init does not open a turn of Claude's own.
+  const asked = c.session.compact({ sessionId: c.sessionId }), waiting = c.session.prompt({ prompt: [{ type: 'text', text: 'manual' }] }).catch(error => error);
+  await until(() => c.query.received.length === 3 && c.compactions().length === 1);
+  c.query.queue.push(() => { throw new Error('killed'); }); c.query.wake?.();
+  assert.deepEqual(marked(await waiting), { kind: 'session_ended', input: 'not_accepted' });
+  assert.equal((await asked).compacted, false);
+});
+
 test('compaction status and boundary finish one entry in either order; the next compaction gets its own', async t => {
   for (const compactBoundaryFirst of [false, true]) await t.test(compactBoundaryFirst ? 'boundary first' : 'status first', async t => {
     const c = await compactable(t);
@@ -1380,6 +1653,221 @@ test('a subagent going on while the session compacts opens no turn of Claude\'s 
   assert.ok(!c.waits().some(w => w.waitId.startsWith('turn-')), 'no turn of no cause');
 });
 
+// A compaction Coda asks for whose turn the test says (compactManual): asked, its input taken, its init said.
+async function manualCompaction(c) {
+  c.query.compactManual = true;
+  const asked = c.ask();
+  await until(() => c.session.compacting && c.query.inputId === c.session.compacting.id);
+  return { asked, id: c.session.compacting.id };
+}
+// As a compaction Coda asked for went on a session idle, when the account's weekly limit was used up: Claude Code says the
+// limit as Claude's, streamed and complete, then the result that names the compaction's input, and goes idle.
+const WEEKLY = 'You\'ve hit your weekly limit · resets Dec 3, 9am';
+const limited = id => [
+  system('status', { status: 'compacting' }),
+  { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', rateLimitType: 'seven_day', utilization: 1, resetsAt: 4102444800 } },
+  system('status', { status: null, compact_result: 'failed', compact_error: WEEKLY }),
+  { type: 'stream_event', event: { type: 'message_start', message: { id: 'limit-said' } } },
+  { type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } },
+  { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: WEEKLY } } },
+  { type: 'assistant', error: 'rate_limit', message: { id: 'limit-said', model: '<synthetic>', content: [{ type: 'text', text: WEEKLY }] } },
+  { type: 'result', subtype: 'success', is_error: true, result: WEEKLY, user_message_uuid: id, user_message_uuids: [id], usage: {}, modelUsage: {}, total_cost_usd: 0 },
+  system('session_state_changed', { state: 'idle' }),
+];
+
+test('a compaction Coda asked for that fails on a limit opens no turn of Claude\'s own: nothing handled, its error not said, and it answers why', async t => {
+  await t.test('as it went', async t => {
+    const c = await compactable(t);
+    await c.prompt('hello');
+    const { asked, id } = await manualCompaction(c);
+    await c.emit(...limited(id));
+    const { result } = await asked;
+    assert.equal(result.compacted, false);
+    assert.match(result.reason, /weekly limit/);
+    assert.deepEqual(c.waits(), [], 'no turn of Claude\'s own');
+    assert.deepEqual(c.said(), ['hello']);
+    assert.deepEqual(c.compactions(), ['in_progress', 'failed']);
+    assert.equal(c.session.execution, 'idle');
+    assert.deepEqual((await c.prompt('after')).result, { stopReason: 'end_turn' });
+    assert.deepEqual(c.said(), ['hello', 'after']);
+    assert.deepEqual(c.waits(), []);
+  });
+  await t.test('only what it said says why', async t => {
+    const c = await compactable(t);
+    await c.prompt('hello');
+    const { asked, id } = await manualCompaction(c);
+    await c.emit(system('status', { status: 'compacting' }),
+      { type: 'assistant', error: 'rate_limit', message: { id: 'limit-said', content: [{ type: 'text', text: WEEKLY }] } },
+      { type: 'result', subtype: 'success', is_error: true, user_message_uuid: id, user_message_uuids: [id], usage: {} },
+      system('session_state_changed', { state: 'idle' }));
+    assert.deepEqual((await asked).result, { compacted: false, reason: WEEKLY });
+    assert.deepEqual(c.waits(), []);
+    assert.deepEqual(c.said(), ['hello']);
+  });
+});
+
+test('a compaction failing on a limit takes up neither a task that ended nor a wakeup due', async t => {
+  const c = await compactable(t);
+  await c.prompt('hello');
+  await c.emit(system('task_started', { task_id: 'bg-done', run_id: 'run-done', task_type: 'local_bash', description: '后台', is_backgrounded: true }),
+    system('task_notification', { task_id: 'bg-done', status: 'completed' }));
+  await c.query.stop([{ id: 'cron-due', schedule: '* * * * *', recurring: true, prompt: '每分钟看看' }]);
+  const { asked, id } = await manualCompaction(c);
+  await c.emit(...limited(id));
+  assert.equal((await asked).result.compacted, false);
+  assert.deepEqual(wait(c, 'bg-done').map(w => w.state), ['waiting', 'done'], 'let go as the session idles, never handled');
+  assert.deepEqual(wait(c, 'cron-due').map(w => w.state), ['waiting']);
+  assert.ok(!c.waits().some(w => w.waitId.startsWith('turn-')), 'no turn of no cause');
+  assert.deepEqual(c.said(), ['hello']);
+});
+
+test('what a subagent says while a compaction fails is said in its session at once', async t => {
+  const c = await compactable(t);
+  await c.prompt('hello');
+  await c.emit(system('task_started', { task_id: 'sub-1', tool_use_id: 'tool-sub', task_type: 'local_agent', description: '子 Agent', is_backgrounded: true }));
+  const { asked, id } = await manualCompaction(c);
+  const messages = limited(id);
+  await c.emit(...messages.slice(0, -2), { type: 'assistant', parent_tool_use_id: 'tool-sub', message: { id: 'sub-said', content: [{ type: 'text', text: '子 Agent 进展' }] } });
+  assert.deepEqual(c.said('tool-sub'), ['子 Agent 进展'], 'before the compaction\'s result');
+  await c.emit(...messages.slice(-2));
+  assert.equal((await asked).result.compacted, false);
+  assert.deepEqual(wait(c, 'sub-1').map(w => w.state), ['waiting']);
+  assert.ok(!c.waits().some(w => w.waitId.startsWith('turn-')), 'no turn of no cause');
+  assert.deepEqual(c.said(), ['hello']);
+});
+
+test('a turn of Claude\'s own that runs ahead of a compaction is its own, said in order, whether or not it first says what woke it', async t => {
+  for (const woken of [true, false]) await t.test(woken ? 'woken by a notice' : 'saying first', async t => {
+    const c = await compactable(t);
+    await c.prompt('hello');
+    await c.emit(system('task_started', { task_id: 'bg-own', run_id: 'run-own', task_type: 'local_bash', description: '后台', is_backgrounded: true }),
+      system('task_notification', { task_id: 'bg-own', status: 'completed' }));
+    // Not read yet when Coda asks: the compaction runs after it.
+    const release = c.query.hold();
+    c.query.init();
+    if (woken) c.query.emit({ type: 'user', message: { role: 'user', content: '<task-notification>' }, origin: { kind: 'task-notification', runId: 'run-own' } });
+    c.query.emit({ type: 'stream_event', event: { type: 'message_start', message: { id: 'own-turn' } } });
+    c.query.emit({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } });
+    c.query.emit({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '后台结果' } } });
+    c.query.emit({ type: 'assistant', message: { id: 'own-turn', content: [{ type: 'text', text: '后台结果看过了' }] } });
+    c.query.emit({ type: 'result', subtype: 'success', is_error: false });
+    const asked = c.ask();
+    await until(() => c.query.received.some(m => m.message.content === '/compact'));
+    release();
+    assert.deepEqual((await asked).result, { compacted: true, before: 180000, after: 9000 });
+    assert.deepEqual(wait(c, 'bg-own').map(w => w.state), ['waiting', 'handling', 'done']);
+    assert.deepEqual(c.said(), ['hello', '后台结果', '看过了']);
+    const handling = c.out.findIndex(m => m.method === '_coda/wait' && m.params.state === 'handling');
+    assert.ok(handling < c.out.findIndex(m => m.method === 'session/update' && m.params.update.content?.text === '后台结果'), 'what it handles comes first');
+    assert.ok(!c.waits().some(w => w.waitId.startsWith('turn-')), 'no turn of no cause');
+  });
+});
+
+test('as the native loop goes idle, what the main session still handles leaves it: as it ended, back to waiting, or as not known', async t => {
+  const c = await compactable(t);
+  // Wakeups' times are read by the session's clock: the next minute is known.
+  c.time.at = new Date(2026, 10, 30, 10, 15, 30).getTime();
+  await c.prompt('hello');
+  // What goes on in the background throughout, and is not touched.
+  await c.emit(system('task_started', { task_id: 'bg-run', task_type: 'local_bash', description: '一直在跑', is_backgrounded: true }),
+    system('task_started', { task_id: 'sub-run', tool_use_id: 'tool-sub-run', task_type: 'local_agent', description: '子 Agent', is_backgrounded: true }));
+  // Each turn of Claude's own misses its result, and the loop says idle.
+  const leftOver = (...messages) => { c.query.init(); return c.emit(...messages, system('session_state_changed', { state: 'idle' })); };
+  // A turn of no cause that said something.
+  await leftOver({ type: 'assistant', message: { id: 'own-1', content: [{ type: 'text', text: '自己继续' }] } });
+  // A task that ended, failed.
+  await c.emit(system('task_started', { task_id: 'bg-failed', task_type: 'local_bash', description: '失败的', is_backgrounded: true }),
+    system('task_notification', { task_id: 'bg-failed', status: 'failed' }));
+  await leftOver({ type: 'assistant', message: { id: 'own-2', content: [{ type: 'text', text: '看失败' }] } });
+  // A task named by the notice that woke it, whose end is not known.
+  await c.emit(system('task_started', { task_id: 'bg-live', run_id: 'run-live', task_type: 'local_bash', description: '结果不明', is_backgrounded: true }));
+  await leftOver({ type: 'user', message: { role: 'user', content: '<task-notification>' }, origin: { kind: 'task-notification', runId: 'run-live' } });
+  // A recurring wakeup due.
+  await c.query.stop([{ id: 'cron-r', schedule: '* * * * *', recurring: true, prompt: '每分钟看看' }]);
+  await leftOver({ type: 'assistant', message: { id: 'own-3', content: [{ type: 'text', text: '定时到了' }] } });
+  assert.deepEqual(wait(c, 'turn-1').map(w => w.state), ['handling'], 'told nothing it did not know');
+  assert.deepEqual(wait(c, 'bg-failed').map(w => w.state), ['waiting', 'handling', 'failed']);
+  assert.deepEqual(wait(c, 'bg-live').map(w => w.state), ['waiting', 'handling']);
+  const cron = wait(c, 'cron-r');
+  assert.deepEqual(cron.map(w => w.state), ['waiting', 'handling', 'waiting']);
+  assert.equal(cron.at(-1).at, new Date(2026, 10, 30, 10, 16).toISOString());
+  assert.deepEqual(wait(c, 'bg-run').map(w => w.state), ['waiting']);
+  assert.deepEqual(wait(c, 'sub-run').map(w => w.state), ['waiting']);
+  assert.equal(c.session.waits.handling, false);
+  // Kept by session (the main session's: none) and wait.
+  assert.deepEqual([...c.session.waits.exited], ['\nturn-1', '\nbg-live']);
+  assert.equal(c.session.execution, 'idle');
+  // That a task not known left the list says nothing of how it went; its end, told later, does.
+  await c.emit(system('background_tasks_changed', { tasks: [{ task_id: 'bg-run', task_type: 'local_bash', description: '一直在跑' }] }));
+  assert.deepEqual(wait(c, 'bg-live').map(w => w.state), ['waiting', 'handling']);
+  await c.emit(system('task_notification', { task_id: 'bg-live', status: 'failed' }));
+  assert.deepEqual(wait(c, 'bg-live').map(w => w.state), ['waiting', 'handling', 'failed']);
+  assert.deepEqual([...c.session.waits.exited], ['\nturn-1']);
+  assert.deepEqual(wait(c, 'bg-run').map(w => w.state), ['waiting']);
+  // No turn is left going: the session compacts, and takes a prompt.
+  assert.deepEqual((await c.ask()).result, { compacted: true, before: 180000, after: 9000 });
+  assert.deepEqual((await c.prompt('after')).result, { stopReason: 'end_turn' });
+  assert.equal(c.session.execution, 'idle');
+});
+
+test('a prompt given while a compaction goes is told nothing the compaction said, whether it came before its init was read or after', async t => {
+  for (const before of [true, false]) await t.test(before ? 'before the init' : 'after the init', async t => {
+    const c = await compactable(t);
+    await c.prompt('hello');
+    const release = before ? c.query.hold() : null;
+    const { asked, id } = await manualCompaction(c);
+    if (!before) await c.emit();
+    // What is given waits behind the compaction, as Claude Code runs it after.
+    const resume = c.query.pause();
+    const after = c.prompt('after');
+    await until(() => c.query.received.length === 3);
+    release?.();
+    await c.emit(...limited(id));
+    assert.equal((await asked).result.compacted, false);
+    assert.deepEqual(c.said(), ['hello']);
+    resume();
+    assert.deepEqual((await after).result, { stopReason: 'end_turn' });
+    assert.deepEqual(c.said(), ['hello', 'after']);
+    assert.deepEqual(c.waits(), []);
+  });
+});
+
+test('a turn that opens and says nothing before the loop goes idle takes up nothing, and leaves no turn going', async t => {
+  const c = await compactable(t);
+  await c.prompt('hello');
+  await c.emit(system('task_started', { task_id: 'bg-idle', task_type: 'local_bash', description: '后台', is_backgrounded: true }),
+    system('task_notification', { task_id: 'bg-idle', status: 'completed' }));
+  await c.query.stop([{ id: 'cron-once', schedule: '47 11 23 9 *', recurring: false, prompt: '以后看看' }]);
+  for (let i = 0; i < 2; i++) { c.query.init(); await c.emit(system('session_state_changed', { state: 'idle' })); }
+  assert.deepEqual(wait(c, 'bg-idle').map(w => w.state), ['waiting', 'done'], 'let go as the session idles, never handled');
+  assert.deepEqual(wait(c, 'cron-once').map(w => w.state), ['waiting']);
+  assert.ok(!c.waits().some(w => w.waitId.startsWith('turn-')), 'no turn of no cause');
+  assert.deepEqual((await c.ask()).result, { compacted: true, before: 180000, after: 9000 });
+});
+
+test('a compaction that fails says why by what its main thread said, streamed or whole, before only that it failed', async t => {
+  const fails = async (t, ...said) => {
+    const c = await compactable(t);
+    await c.prompt('hello');
+    const { asked, id } = await manualCompaction(c);
+    await c.emit(system('status', { status: 'compacting' }), system('status', { status: null, compact_result: 'failed' }), ...said,
+      { type: 'result', subtype: 'success', is_error: false, user_message_uuid: id, user_message_uuids: [id], usage: {} },
+      system('session_state_changed', { state: 'idle' }));
+    const { result } = await asked;
+    assert.deepEqual(c.said(), ['hello']);
+    assert.deepEqual(c.waits(), []);
+    return result;
+  };
+  const streamed = [{ type: 'stream_event', event: { type: 'message_start', message: { id: 'limit-said' } } },
+    { type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } },
+    { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: WEEKLY.slice(0, 10) } } },
+    { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: WEEKLY.slice(10) } } }];
+  await t.test('streamed only', async t => assert.deepEqual(await fails(t, ...streamed), { compacted: false, reason: WEEKLY }));
+  await t.test('streamed and whole, said once', async t => assert.deepEqual(await fails(t, ...streamed,
+    { type: 'assistant', error: 'rate_limit', message: { id: 'limit-said', content: [{ type: 'text', text: WEEKLY }] } }), { compacted: false, reason: WEEKLY }));
+  await t.test('nothing said', async t => assert.deepEqual(await fails(t), { compacted: false, reason: '压缩失败' }));
+});
+
 test('a session that cannot compact now, or whose compaction fails or compacts nothing, says why', async t => {
   await t.test('a turn going', async t => {
     const c = await compactable(t);
@@ -1402,4 +1890,629 @@ test('a session that cannot compact now, or whose compaction fails or compacts n
     const c = await compactable(t);
     assert.equal((await c.ask('other')).error.code, -32602);
   });
+});
+
+// What the SDK sends that is not registered (registry.mjs), within a turn of Coda's: a new kind of message, of system message,
+// of content block in an assistant's and in a user's message, of result; and what is registered as not shown.
+const unregisteredTurn = c => [
+  system('brand_new', { content: '新的提示' }), system('brand_new', { content: '又一条' }), { type: 'new_kind', data: 1 },
+  system('hook_started', { hook_id: 'h' }), { type: 'tool_progress', tool_use_id: 't' }, system('post_turn_summary'),
+  system('dev_intent', { kind: 'ios_app', trigger: 'xcode_project' }), { type: 'command_lifecycle', command_uuid: 'c', state: 'queued' },
+  system('permission_check_status', { tool_use_id: 't', status: 'checking' }), system('permission_check_status', { tool_use_id: 't', status: 'done' }),
+  { type: 'assistant', message: { id: 'm1', content: [{ type: 'text', text: '说话' }, { type: 'novel', text: '新块里的话' }, { type: 'opaque' }, { type: 'redacted_thinking', data: 'x' }] } },
+  { type: 'user', message: { content: [{ type: 'mystery', content: [{ type: 'text', text: '用户块的字' }] }, { type: 'image', source: {} }] } },
+  { type: 'result', subtype: 'error_new_kind', is_error: true, errors: ['新的失败'], user_message_uuid: c.query.inputId }];
+const reports = c => c.out.filter(m => m.method === '_coda/unrecognized').map(m => m.params);
+
+test('what the SDK sends that is not registered is told to Coda once a name, its text said but a user\'s message\'s; a native tool not known is told too', async t => {
+  const c = await setup(t);
+  await c.open({}, { _meta: { coda: { unrecognized: {} } } });
+  // The known tools one short: that one is new here. An MCP server's are the user's, never compared.
+  KNOWN_TOOLS.delete('Bash'); t.after(() => KNOWN_TOOLS.add('Bash'));
+  const pending = c.prompt('manual'); await until(() => c.query.inputId);
+  await c.emit(system('init', { tools: ['Read', 'Bash', 'mcp__coda__send'] }), system('init', { tools: ['Bash'] }), ...unregisteredTurn(c));
+  assert.equal((await pending).error.message, '新的失败', 'a result of a new subtype ends the turn as any result does');
+  const sessionId = c.sessionId, lost = name => ({ sessionId, kind: 'output', name, lost: true, detail: `Claude Code 发来了入口还不认识的内容（${name}），没有显示出来` });
+  assert.deepEqual(reports(c), [
+    { sessionId, kind: 'tool', name: 'tool:Bash', lost: false },
+    { sessionId, kind: 'output', name: 'sdk:system/brand_new', lost: false },
+    lost('sdk:new_kind'),
+    { sessionId, kind: 'output', name: 'block:novel', lost: false },
+    lost('block:opaque'),
+    // A user's message is the model's input: its text is not Claude's to say.
+    lost('block:mystery'),
+    { sessionId, kind: 'output', name: 'sdk:result/error_new_kind', lost: false }]);
+  assert.deepEqual(c.said(), ['新的提示', '又一条', '说话', '新块里的话']);
+});
+
+test('a client that has not said it takes them is told nothing of what is not registered, which is said all the same', async t => {
+  const c = await setup(t);
+  await c.open();
+  const pending = c.prompt('manual'); await until(() => c.query.inputId);
+  await c.emit(system('init', { tools: ['BrandNewTool'] }), ...unregisteredTurn(c));
+  await pending;
+  assert.deepEqual(reports(c), []);
+  assert.deepEqual(c.said(), ['新的提示', '又一条', '说话', '新块里的话']);
+});
+
+// What the MCP servers' environment holds (Coda's token) stays out of the command line (plugins/claude/README.md「MCP 配置不进命令行」).
+const SERVERS = [{ name: 'coda', command: 'node', args: ['shim.mjs'], env: [{ name: 'CODA_TOKEN', value: 'placeholder-not-a-token' }] }];
+const mcpFile = query => query.options.extraArgs['mcp-config'];
+
+test('MCP servers go to Claude in a file only this user reads, by path: the same file in every query, deleted with the session', async t => {
+  const service = await modelService(t);
+  const c = await setup(t, { env: service.env });
+  await c.open({ mcpServers: SERVERS });
+  const first = c.query, file = mcpFile(first), dir = dirname(file);
+  assert.equal(first.options.mcpServers, undefined);
+  assert.deepEqual(Object.keys(first.options.extraArgs), ['mcp-config']);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { mcpServers: { coda: { command: 'node', args: ['shim.mjs'], env: { CODA_TOKEN: 'placeholder-not-a-token' } } } });
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  assert.equal(statSync(dir).mode & 0o777, 0o700);
+  // A query of another model service (reroute) reads the same file.
+  await c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'model', value: 'magpie/anthropic/fake/alpha' });
+  await c.prompt('hello');
+  const second = queries.get(c.sessionId);
+  assert.notEqual(second, first);
+  assert.equal(mcpFile(second), file);
+  assert.equal(second.options.mcpServers, undefined);
+  assert.equal(existsSync(file), true);
+  await c.session.close();
+  assert.equal(existsSync(dir), false);
+});
+
+test('a query that ends with an error tells the turn going and the log why as an ended session, and later prompts are refused as not accepted with that reason', async t => {
+  const logged = [], write = process.stderr.write;
+  process.stderr.write = chunk => { logged.push(String(chunk)); return true; };
+  t.after(() => { process.stderr.write = write; });
+  let ended = 0;
+  const c = await setup(t, { onEnded: () => { ended++; } });
+  await c.open();
+  const reason = 'Claude Code process exited with code 1\nstderr: TCC denied';
+  const pending = c.prompt('manual'); await until(() => c.query.inputId);
+  c.query.queue.push(() => { throw new Error(reason); }); c.query.wake?.();
+  const failed = await pending;
+  assert.equal(failed.error.message, `Claude 会话已结束：${reason}`);
+  assert.deepEqual(marked(failed.error), { kind: 'session_ended', input: 'accepted' }, 'its turn was running: the input was taken');
+  assert.equal(ended, 1);
+  assert.ok(logged.includes(`Claude 会话结束：${reason}\n`));
+  const refused = await c.prompt('again');
+  assert.deepEqual([refused.error.code, refused.error.message], [-32001, `Claude 会话未在运行：${reason}`]);
+  assert.deepEqual(marked(refused.error), { kind: 'session_ended', input: 'not_accepted' });
+  assert.equal(c.query.received.length, 1, 'the refused input never went into the query');
+  // A setting is refused with the reason too, without a mark: it has no input.
+  const config = await c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'mode', value: 'plan' });
+  assert.equal(config.error.message, `Claude 会话未在运行：${reason}`);
+  assert.equal(config.error.data, undefined);
+});
+
+test('when the session ends with the turn over and a message of it not taken (held), the prompt is accepted and the ones queued behind it are not', async t => {
+  const write = process.stderr.write;
+  process.stderr.write = () => true;
+  t.after(() => { process.stderr.write = write; });
+  const c = await setup(t);
+  await c.open();
+  const first = c.prompt('hold-idle:until-end');
+  await until(() => c.said().includes('等着结束'));
+  assert.deepEqual((await steer(c, '再补一句')).result, { outcome: 'injected' });
+  await writeFile(join(c.cwd, '.end-turn'), '');
+  await resulted(c);
+  const second = c.prompt('manual'); await until(() => c.session.prompts.size === 2);
+  c.query.queue.push(() => { throw new Error('killed'); }); c.query.wake?.();
+  assert.deepEqual(marked((await first).error), { kind: 'session_ended', input: 'accepted' });
+  assert.deepEqual(marked((await second).error), { kind: 'session_ended', input: 'not_accepted' });
+});
+
+test('a query that ends without an error says so, and a session Coda closes is not logged as an end', async t => {
+  const logged = [], write = process.stderr.write;
+  process.stderr.write = chunk => { logged.push(String(chunk)); return true; };
+  t.after(() => { process.stderr.write = write; });
+  const c = await setup(t);
+  await c.open();
+  c.query.closed = true; c.query.wake?.();
+  await until(() => c.session.phase === 'ended');
+  const refused = await c.prompt('again');
+  assert.equal(refused.error.message, 'Claude 会话未在运行：Claude SDK 查询结束，没有给出错误');
+  assert.deepEqual(marked(refused.error), { kind: 'session_ended', input: 'not_accepted' });
+  assert.deepEqual(logged, ['Claude 会话结束：Claude SDK 查询结束，没有给出错误\n']);
+  const d = await setup(t);
+  await d.open(); logged.length = 0;
+  await d.session.close();
+  assert.deepEqual(logged, []);
+  assert.equal((await d.prompt('again')).error.message, 'Claude 会话未在运行：Coda 关闭了会话');
+});
+
+test('when the session ends, the prompt whose turn runs is accepted, the ones queued behind it are not, and with no turn going nothing is said', async t => {
+  const write = process.stderr.write;
+  process.stderr.write = () => true;
+  t.after(() => { process.stderr.write = write; });
+  const c = await setup(t);
+  await c.open();
+  const first = c.prompt('manual'); await until(() => c.query.inputId);
+  const second = c.prompt('manual'); await until(() => c.query.received.length === 2);
+  c.query.queue.push(() => { throw new Error('killed'); }); c.query.wake?.();
+  assert.deepEqual(marked((await first).error), { kind: 'session_ended', input: 'accepted' });
+  assert.deepEqual(marked((await second).error), { kind: 'session_ended', input: 'not_accepted' });
+  // Given to a query that ends before any turn of it began: whether it was read cannot be told.
+  const d = await setup(t);
+  await d.open();
+  d.send({ id: 'p', method: 'session/prompt', params: { sessionId: d.sessionId, prompt: [{ type: 'text', text: 'manual' }] } });
+  await until(() => d.session.prompts.size);
+  d.session.turning = false; d.session.end(d.session.query, new Error('killed'));
+  assert.deepEqual(marked((await until(() => d.out.find(m => m.id === 'p'))).error), { kind: 'session_ended' });
+});
+
+test('the MCP servers\' file is deleted when the session ends of itself, and when it fails to start', async t => {
+  const service = await modelService(t);
+  const sdk = fixtureSdk(), make = sdk.query;
+  let started = 0, ended = 0;
+  sdk.query = options => { if (++started === 1) return make(options); throw new TypeError('cannot start'); };
+  const c = await setup(t, { env: service.env, sdk, onEnded: () => { ended++; } });
+  await c.open({ mcpServers: SERVERS });
+  const dir = dirname(mcpFile(c.query));
+  await c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'model', value: 'magpie/anthropic/fake/alpha' });
+  await c.prompt('hello');
+  assert.equal(ended, 1);
+  assert.equal(existsSync(dir), false);
+  // The first query never says it is ready: the session is closed by the failed start.
+  const hung = fixtureSdk(); let kept;
+  hung.query = ({ options }) => { kept = options; return { closed: false, initializationResult: () => new Promise(() => {}), close() { this.closed = true; this.wake?.(); },
+    async *[Symbol.asyncIterator]() { await new Promise(resolve => { this.wake = resolve; }); } }; };
+  const d = await setup(t, { sdk: hung, initializationTimeoutMs: 50 });
+  await d.request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+  const failed = await d.request('session/new', { cwd: d.cwd, mcpServers: SERVERS });
+  assert.equal(failed.error?.code, -32001);
+  assert.equal(existsSync(dirname(kept.extraArgs['mcp-config'])), false);
+});
+
+test('a session without MCP servers makes no directory and passes no argument', async t => {
+  const c = await setup(t);
+  await c.open({ mcpServers: [{ name: 'remote', type: 'http', url: 'https://example.invalid', headers: [] }] });
+  assert.equal(c.query.options.extraArgs, undefined);
+  assert.equal(c.query.options.mcpServers, undefined);
+  assert.equal(c.session.mcpDir, undefined);
+  const e = await setup(t);
+  await e.open();
+  assert.equal(e.query.options.extraArgs, undefined);
+  assert.equal(e.session.mcpDir, undefined);
+});
+
+test('ACP 2 stable v1 preserves Coda request fields through the registered parsers', async t => {
+  const c = await setup(t);
+  const meta = { coda: { review: { id: 'review' } }, steering: { idleBehavior: 'promptRequired' } };
+  await c.request('initialize', { protocolVersion: 1, clientCapabilities: { _meta: { coda: { unrecognized: {} } } }, _meta: meta });
+  assert.equal(c.session.unrecognized.taken, true);
+  const sessionId = 'session', prompt = [{ type: 'text', text: 'hello', _meta: meta }];
+  const base = { sessionId, _meta: meta };
+  const systemPrompt = { mode: 'append', content: [{ type: 'text', text: 'instructions' }] };
+  const opened = { cwd: c.cwd, mcpServers: [{ name: 'coda', command: 'node', args: ['shim.mjs'], env: [{ name: 'A', value: 'B' }], _meta: meta }],
+    additionalDirectories: ['/tmp'], systemPrompt, _meta: meta };
+  for (const [method, handler, params] of [
+    ['session/new', 'open', opened], ['session/load', 'open', { ...opened, sessionId }],
+    ['session/prompt', 'prompt', { ...base, prompt }], ['_session/steering', 'steer', { ...base, prompt }],
+    ['_coda/wait/stop', 'stopWait', { ...base, waitId: 'task' }], ['_coda/session/compact', 'compact', base],
+  ]) {
+    let received;
+    c.session[handler] = value => { received = value; return {}; };
+    assert.ok((await c.request(method, params)).result, method);
+    assert.deepEqual(received, params, method);
+  }
+  let configured;
+  c.session.configure = (id, value) => { configured = [id, value]; return {}; };
+  assert.ok((await c.request('session/set_config_option', { ...base, configId: 'effort', value: 'high' })).result);
+  assert.deepEqual(configured, ['effort', 'high']);
+  assert.ok((await c.request('session/set_mode', { ...base, modeId: 'auto' })).result);
+  assert.deepEqual(configured, ['mode', 'auto']);
+});
+
+test('MCP tasks use ordinary waits when backgrounded, complete and stop by their native id', async t => {
+  const c = await setup(t);
+  await c.open();
+  await c.emit(system('task_started', { task_id: 'mcp', task_type: 'mcp_task', tool_use_id: 'call', description: 'MCP job', is_backgrounded: false }));
+  assert.deepEqual(wait(c, 'mcp'), []);
+  await c.emit(system('task_updated', { task_id: 'mcp', patch: { is_backgrounded: true } }));
+  assert.equal(wait(c, 'mcp')[0].kind, 'task');
+  assert.equal(wait(c, 'mcp')[0].toolCallId, 'call');
+  await c.emit(system('task_notification', { task_id: 'mcp', status: 'completed' }), system('session_state_changed', { state: 'idle' }));
+  assert.equal(wait(c, 'mcp').at(-1).state, 'done');
+  await c.emit(system('background_tasks_changed', { tasks: [{ task_id: 'mcp-stop', task_type: 'mcp_task', description: 'stop me' }] }));
+  let stopped;
+  c.query.stopTask = async id => { stopped = id; };
+  assert.ok((await c.request('_coda/wait/stop', { sessionId: c.sessionId, waitId: 'mcp-stop' })).result);
+  assert.equal(stopped, 'mcp-stop');
+});
+
+test('session writes lost is intentionally ignored after a result, without unrecognized output or changing that result', async t => {
+  const c = await setup(t);
+  await c.request('initialize', { protocolVersion: 1, clientCapabilities: { _meta: { coda: { unrecognized: {} } } } });
+  const opened = (await c.request('session/new', { cwd: c.cwd, mcpServers: [] })).result;
+  c.sessionId = opened.sessionId; c.query = queries.get(opened.sessionId);
+  const result = await c.prompt('hello');
+  const before = c.out.length;
+  for (const error_code of ['ENOSPC', 'EDQUOT'])
+    await c.emit(system('session_writes_lost', { error_code, lost: ['transcript', 'global_config'], transcript_session_ids: [c.sessionId] }));
+  assert.deepEqual(result.result, { stopReason: 'end_turn' });
+  assert.deepEqual(c.out.slice(before).filter(m => m.method), []);
+});
+
+test('new startup failure reasons retain their errors, and credential expiry does not alter results', async t => {
+  for (const reason of [null, 'sandbox_required_unavailable', 'initialize_not_first', 'config_file_invalid']) await t.test(reason ?? 'success', async t => {
+    const c = await setup(t); await c.open();
+    c.session.unrecognized.taken = true;
+    const pending = c.prompt('manual'); await until(() => c.query.inputId);
+    await c.emit({ type: 'result', subtype: reason ? 'error_during_execution' : 'success', is_error: !!reason,
+      ...(reason ? { startup_failure_reason: reason, errors: [`startup: ${reason}`] } : {}),
+      credential_expires_at: '2026-12-01T00:00:00Z', user_message_uuid: c.query.inputId });
+    const reply = await pending;
+    if (reason) assert.equal(reply.error.message, `startup: ${reason}`);
+    else assert.deepEqual(reply.result, { stopReason: 'end_turn' });
+    assert.deepEqual(c.out.filter(m => m.method === '_coda/unrecognized'), []);
+  });
+});
+
+test('native tools observed with SDK 0.3.322 use generic tool calls without unrecognized reports', async t => {
+  const c = await setup(t); await c.open();
+  c.session.unrecognized.taken = true;
+  const names = ['ArtifactComments', 'ArtifactData', 'DesignSync', 'SendToProject', 'SendToProjectContext'];
+  await c.emit(system('init', { tools: names }));
+  for (const name of names) {
+    await c.emit({ type: 'assistant', message: { id: name, content: [{ type: 'tool_use', id: name, name, input: {} }] } },
+      { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: name, content: 'ok' }] } });
+    assert.equal(c.updates().find(u => u.sessionUpdate === 'tool_call' && u.toolCallId === name).title, name);
+    assert.equal(c.updates().findLast(u => u.toolCallId === name).status, 'completed');
+  }
+  assert.deepEqual(c.out.filter(m => m.method === '_coda/unrecognized'), []);
+});
+
+// Coda's check of how the session stands (docs/agent-protocol.md「会话状态对账」), as the protocol has its request and answer;
+// read only: nothing is told meanwhile.
+async function checked(c, { sessionId = c.sessionId, ...params } = {}) {
+  const sent = { sessionId, ...params }, told = c.waits().length;
+  assert.equal(agentMessageProblem('_coda/session/state', sent), null);
+  const reply = await c.request('_coda/session/state', sent);
+  assert.equal(agentResultProblem('_coda/session/state', reply.result), null, JSON.stringify(reply));
+  assert.equal(c.waits().length, told, 'nothing told while checking');
+  return reply.result;
+}
+
+test('_coda/session/state says the main loop running, asking, idle, or not known before the SDK says or while the session moves', async t => {
+  await t.test('as the session goes', async t => {
+    const c = await setup(t); await c.open();
+    assert.deepEqual(await checked(c), { execution: 'unknown', waits: [] }, 'nothing said yet is not idle');
+    await c.prompt('hello');
+    assert.deepEqual(await checked(c), { execution: 'idle', waits: [] });
+    const held = c.prompt('hold'); await until(() => c.said().includes('holding'));
+    assert.equal((await checked(c)).execution, 'running');
+    await c.emit(system('session_state_changed', { state: 'requires_action' }));
+    assert.equal((await checked(c)).execution, 'requires_action');
+    c.send({ method: 'session/cancel', params: { sessionId: c.sessionId } }); await held;
+    assert.equal((await checked(c)).execution, 'idle');
+    // An approval asked of Coda, whatever the SDK last said.
+    const asking = c.prompt('permission');
+    const request = await c.asked('session/request_permission');
+    assert.equal((await checked(c)).execution, 'requires_action');
+    c.answer(request.id, { outcome: { outcome: 'selected', optionId: 'allow-once' } });
+    await asking;
+    // A turn of Claude's own opened is running though the SDK has not said so.
+    await c.emit(system('init', { session_id: c.sessionId }));
+    assert.equal((await checked(c)).execution, 'running');
+    await c.emit({ type: 'result', subtype: 'success', is_error: false }, system('session_state_changed', { state: 'idle' }));
+    assert.equal((await checked(c)).execution, 'idle');
+  });
+  await t.test('while the session moves to another query', async t => {
+    const service = await modelService(t);
+    const sdk = fixtureSdk(), info = sdk.getSessionInfo;
+    let release, asked;
+    const reading = new Promise(resolve => { asked = resolve; });
+    sdk.getSessionInfo = (...args) => { asked(); return new Promise(resolve => { release = () => resolve(info(...args)); }); };
+    const c = await setup(t, { env: service.env, sdk });
+    await c.open();
+    await c.prompt('hello');
+    await c.request('session/set_config_option', { sessionId: c.sessionId, configId: 'model', value: 'magpie/anthropic/fake/alpha' });
+    const moved = c.prompt('again');
+    await reading;
+    assert.equal((await checked(c)).execution, 'unknown');
+    release();
+    assert.deepEqual((await moved).result.stopReason, 'end_turn');
+  });
+  await t.test('refused: a session not its own, or what is not a check', async t => {
+    const c = await setup(t); await c.open();
+    // A wait asked twice in one check is not one (uniqueItems).
+    const twice = { sessionId: c.sessionId, handlingWaitIds: ['nope', 'bg-1', 'nope'] };
+    assert.notEqual(agentMessageProblem('_coda/session/state', twice), null);
+    for (const params of [{ sessionId: 'other' }, {}, { sessionId: '' }, { sessionId: c.sessionId, handlingWaitIds: 'bg-1' },
+      { sessionId: c.sessionId, handlingWaitIds: [1] }, { sessionId: c.sessionId, handlingWaitIds: Array.from({ length: 201 }, (_, i) => `w-${i}`) }, twice])
+      assert.equal((await c.request('_coda/session/state', params)).error.code, -32602, JSON.stringify(params).slice(0, 80));
+  });
+});
+
+test('_coda/session/state checks each wait asked in the session asked: as it stands, handled while the loop goes, and not known elsewhere', async t => {
+  const c = await compactable(t);
+  c.time.at = new Date(2026, 10, 30, 10, 15, 30).getTime();
+  await c.prompt('hello');
+  // A command, a subagent and a command it launched (in its session), a command whose end is not to be known, a recurring wakeup.
+  await c.emit(system('task_started', { task_id: 'bg-run', task_type: 'local_bash', description: '一直在跑', is_backgrounded: true }),
+    system('task_started', { task_id: 'agent-1', tool_use_id: 'agent-call', task_type: 'local_agent', description: '子 Agent', is_backgrounded: true }),
+    system('task_started', { task_id: 'child-bg', tool_use_id: 'child-bg-call', task_type: 'local_bash', description: '子 Agent 的命令', is_backgrounded: true, parent_task_id: 'agent-1' }),
+    system('task_started', { task_id: 'bg-live', run_id: 'run-live', task_type: 'local_bash', description: '结果不明', is_backgrounded: true }));
+  await c.query.stop([{ id: 'cron-r', schedule: '0 9 1 1 *', recurring: true, prompt: '看看' }]);
+  assert.equal(c.waits().find(w => w.waitId === 'child-bg').sessionId, 'agent-call');
+  const at = wait(c, 'cron-r').at(-1).at;
+  assert.deepEqual(await checked(c, { handlingWaitIds: ['bg-run', 'cron-r', 'child-bg', 'nope'] }), { execution: 'idle', waits: [
+    { waitId: 'bg-run', state: 'waiting' }, { waitId: 'cron-r', state: 'waiting', at }, { waitId: 'child-bg', state: 'unknown' }, { waitId: 'nope', state: 'unknown' }] });
+  // A subagent's session: its own waits, never the main session's; its loop's state the SDK does not say.
+  assert.deepEqual(await checked(c, { sessionId: 'agent-call', handlingWaitIds: ['child-bg', 'bg-run', 'cron-r'] }), { execution: 'unknown', waits: [
+    { waitId: 'child-bg', state: 'waiting' }, { waitId: 'bg-run', state: 'unknown' }, { waitId: 'cron-r', state: 'unknown' }] });
+  // A turn of Claude's own handles it: handled while the loop goes, asking included.
+  c.query.init();
+  await c.emit({ type: 'user', message: { role: 'user', content: '<task-notification>' }, origin: { kind: 'task-notification', runId: 'run-live' } });
+  assert.equal(wait(c, 'bg-live').at(-1).state, 'handling');
+  assert.deepEqual(await checked(c, { handlingWaitIds: ['bg-live'] }), { execution: 'running', waits: [{ waitId: 'bg-live', state: 'handling' }] });
+  await c.emit(system('session_state_changed', { state: 'requires_action' }));
+  assert.deepEqual(await checked(c, { handlingWaitIds: ['bg-live'] }), { execution: 'requires_action', waits: [{ waitId: 'bg-live', state: 'handling' }] });
+  assert.deepEqual(await checked(c, { sessionId: 'agent-call', handlingWaitIds: ['bg-live'] }), { execution: 'unknown', waits: [{ waitId: 'bg-live', state: 'unknown' }] });
+  // Its result missed, the loop idle: it left with its outcome not known, in the main session only.
+  await c.emit(system('session_state_changed', { state: 'idle' }));
+  assert.deepEqual(await checked(c, { handlingWaitIds: ['bg-live'] }), { execution: 'idle', waits: [{ waitId: 'bg-live', state: 'ended_unknown' }] });
+  assert.deepEqual(await checked(c, { sessionId: 'agent-call', handlingWaitIds: ['bg-live'] }), { execution: 'unknown', waits: [{ waitId: 'bg-live', state: 'unknown' }] });
+  // Ended as they are told: failed, stopped (in the subagent's session), and a wakeup no longer listed done.
+  await c.emit(system('task_notification', { task_id: 'bg-run', status: 'failed' }), system('task_notification', { task_id: 'child-bg', status: 'killed' }),
+    system('session_state_changed', { state: 'idle' }));
+  await c.query.stop([]);
+  assert.deepEqual([wait(c, 'bg-run').at(-1).state, wait(c, 'child-bg').at(-1).state, wait(c, 'cron-r').at(-1).state], ['failed', 'cancelled', 'done']);
+  assert.deepEqual(await checked(c, { handlingWaitIds: ['bg-run', 'cron-r', 'child-bg'] }), { execution: 'idle', waits: [
+    { waitId: 'bg-run', state: 'failed' }, { waitId: 'cron-r', state: 'done' }, { waitId: 'child-bg', state: 'unknown' }] });
+  assert.deepEqual(await checked(c, { sessionId: 'agent-call', handlingWaitIds: ['child-bg'] }), { execution: 'unknown', waits: [{ waitId: 'child-bg', state: 'cancelled' }] });
+  await c.emit(system('task_notification', { task_id: 'agent-1', status: 'completed' }), system('session_state_changed', { state: 'idle' }));
+  assert.deepEqual(await checked(c, { handlingWaitIds: ['agent-1'] }), { execution: 'idle', waits: [{ waitId: 'agent-1', state: 'done' }] });
+});
+
+test('a turn of Claude\'s own stopped once the loop is idle is not interrupted: what it handled ends as it ended, a recurring wakeup waits again, and what is not known is checked as ended_unknown, never told', async t => {
+  const notice = { kind: 'task-notification' };
+  const cases = [
+    { name: 'tasks that ended', origin: notice, waits: { 'bg-ok': 'done', 'bg-bad': 'failed', 'bg-killed': 'cancelled' },
+      prepare: c => c.emit(...[['bg-ok', 'completed'], ['bg-bad', 'failed'], ['bg-killed', 'killed']].flatMap(([id, status]) => [
+        system('task_started', { task_id: id, task_type: 'local_bash', description: id, is_backgrounded: true }), system('task_notification', { task_id: id, status })])) },
+    { name: 'a recurring wakeup', origin: notice, waits: { 'cron-r': 'waiting' },
+      prepare: c => c.query.stop([{ id: 'cron-r', schedule: '* * * * *', recurring: true, prompt: '每分钟看看' }]) },
+    // Nothing says it ran through: no result came.
+    { name: 'a wakeup that does not recur', origin: notice, waits: { 'cron-once': 'ended_unknown' },
+      prepare: c => c.query.stop([{ id: 'cron-once', schedule: '* * * * *', recurring: false, prompt: '只看一次' }]) },
+    { name: 'a task whose end is not known', origin: { ...notice, runId: 'run-live' }, waits: { 'bg-live': 'ended_unknown' },
+      prepare: c => c.emit(system('task_started', { task_id: 'bg-live', run_id: 'run-live', task_type: 'local_bash', description: '结果不明', is_backgrounded: true })) },
+    { name: 'a turn of no known cause', origin: notice, waits: { 'turn-1': 'ended_unknown' }, prepare: async () => {},
+      messages: [{ type: 'assistant', message: { id: 'own', content: [{ type: 'text', text: '自己继续' }] } }] },
+    // That it left the list says nothing of how it went: its end told later does.
+    { name: 'a task that only left the list of background tasks', origin: { ...notice, runId: 'run-gone' }, waits: { 'bg-gone': 'ended_unknown' },
+      prepare: c => c.emit(system('task_started', { task_id: 'bg-gone', run_id: 'run-gone', task_type: 'local_bash', description: '消失的', is_backgrounded: true })),
+      messages: [system('background_tasks_changed', { tasks: [] })], late: [system('task_notification', { task_id: 'bg-gone', status: 'failed' }), { 'bg-gone': 'failed' }] },
+  ];
+  for (const { name, origin, waits, prepare, messages = [], late } of cases) await t.test(name, async t => {
+    const c = await compactable(t);
+    c.time.at = new Date(2026, 10, 30, 10, 15, 30).getTime();
+    await c.prompt('hello');
+    await prepare(c);
+    // The turn opened while a compaction Coda asked for goes, and the loop says idle before the compaction's result: what that
+    // turn handles is left handled with nothing going.
+    const { asked, id } = await manualCompaction(c);
+    await c.emit({ type: 'user', message: { role: 'user', content: '<task-notification>' }, origin }, ...messages,
+      system('session_state_changed', { state: 'idle' }), { type: 'result', subtype: 'success', is_error: false, user_message_uuids: [id] });
+    await asked;
+    const ids = Object.keys(waits), next = new Date(2026, 10, 30, 10, 16).toISOString();
+    assert.deepEqual(ids.map(id => wait(c, id).at(-1).state), ids.map(() => 'handling'));
+    const expected = ids.map(waitId => ({ waitId, state: waits[waitId], ...(waits[waitId] === 'waiting' ? { at: next } : {}) }));
+    assert.deepEqual(await checked(c, { handlingWaitIds: ids }), { execution: 'idle', waits: expected });
+    const interrupts = c.query.interrupts?.length ?? 0;
+    c.send({ method: 'session/cancel', params: { sessionId: c.sessionId } });
+    await c.request('_test/written');
+    assert.equal(c.query.interrupts?.length ?? 0, interrupts, 'nothing to interrupt');
+    // Told at once where it is known, and never as stopped or done where it is not.
+    for (const { waitId, state, at } of expected) {
+      const { state: told, at: toldAt } = wait(c, waitId).at(-1);
+      assert.deepEqual([told, toldAt], [state === 'ended_unknown' ? 'handling' : state, at]);
+    }
+    assert.equal(c.session.waits.handling, false);
+    assert.deepEqual(await checked(c, { handlingWaitIds: ids }), { execution: 'idle', waits: expected });
+    if (!late) return;
+    const [end, ended] = late;
+    await c.emit(end);
+    for (const [waitId, state] of Object.entries(ended)) assert.equal(wait(c, waitId).at(-1).state, state);
+    assert.deepEqual(await checked(c, { handlingWaitIds: ids }), { execution: 'idle', waits: ids.map(waitId => ({ waitId, state: ended[waitId] })) });
+    assert.deepEqual([...c.session.waits.exited], []);
+  });
+});
+
+test('a handled task that only left the list of background tasks is not told done as the loop goes idle: it is ended_unknown until its end is told', async t => {
+  const c = await setup(t); await c.open();
+  await c.prompt('hello');
+  await c.emit(system('task_started', { task_id: 'bg-gone', run_id: 'run-gone', task_type: 'local_bash', description: '消失的', is_backgrounded: true }));
+  c.query.init();
+  await c.emit({ type: 'user', message: { role: 'user', content: '<task-notification>' }, origin: { kind: 'task-notification', runId: 'run-gone' } },
+    system('background_tasks_changed', { tasks: [] }));
+  assert.deepEqual(await checked(c, { handlingWaitIds: ['bg-gone'] }), { execution: 'running', waits: [{ waitId: 'bg-gone', state: 'handling' }] });
+  await c.emit(system('session_state_changed', { state: 'idle' }));
+  assert.deepEqual(wait(c, 'bg-gone').map(w => w.state), ['waiting', 'handling']);
+  assert.deepEqual(await checked(c, { handlingWaitIds: ['bg-gone'] }), { execution: 'idle', waits: [{ waitId: 'bg-gone', state: 'ended_unknown' }] });
+  await c.emit(system('task_notification', { task_id: 'bg-gone', status: 'failed' }));
+  assert.deepEqual(wait(c, 'bg-gone').map(w => w.state), ['waiting', 'handling', 'failed']);
+  assert.deepEqual(await checked(c, { handlingWaitIds: ['bg-gone'] }), { execution: 'idle', waits: [{ waitId: 'bg-gone', state: 'failed' }] });
+  assert.deepEqual([...c.session.waits.exited], []);
+});
+
+test('_coda/session/state answers what nothing else holds any more as it ended, in its own session: a turn of Claude\'s own, a subagent\'s earlier run', async t => {
+  const c = await setup(t); await c.open();
+  await c.prompt('hello');
+  // A turn of no known cause that says something and ends; another that fails.
+  await c.emit(system('init', { session_id: c.sessionId }), { type: 'assistant', message: { id: 'own-1', content: [{ type: 'text', text: '自己继续' }] } },
+    { type: 'result', subtype: 'success', is_error: false }, system('session_state_changed', { state: 'idle' }));
+  await c.emit(system('init', { session_id: c.sessionId }), { type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['出错了'] },
+    system('session_state_changed', { state: 'idle' }));
+  assert.deepEqual(['turn-1', 'turn-2'].map(id => wait(c, id).at(-1).state), ['done', 'failed']);
+  // A subagent that ended, continued by another call: its earlier run is a wait of its own.
+  await c.emit(system('task_started', { task_id: 'agent-1', tool_use_id: 'agent-call', task_type: 'local_agent', description: '查', is_backgrounded: true }),
+    system('task_notification', { task_id: 'agent-1', status: 'failed' }),
+    system('task_started', { task_id: 'agent-1', tool_use_id: 'send-call', task_type: 'local_agent', description: '再查' }));
+  assert.deepEqual(wait(c, 'agent-1').map(w => w.state), ['waiting', 'failed']);
+  assert.deepEqual(await checked(c, { handlingWaitIds: ['turn-1', 'turn-2', 'agent-1', 'agent-1#2'] }), { execution: 'idle', waits: [
+    { waitId: 'turn-1', state: 'done' }, { waitId: 'turn-2', state: 'failed', detail: '出错了' }, { waitId: 'agent-1', state: 'failed' }, { waitId: 'agent-1#2', state: 'waiting' }] });
+  assert.deepEqual(await checked(c, { sessionId: 'agent-call', handlingWaitIds: ['turn-1', 'agent-1'] }), { execution: 'unknown', waits: [
+    { waitId: 'turn-1', state: 'unknown' }, { waitId: 'agent-1', state: 'unknown' }] });
+});
+
+test('a subagent whose end was not known, then told, keeps that end when it is continued: its earlier run checks as it ended', async t => {
+  const c = await setup(t); await c.open();
+  await c.prompt('hello');
+  await c.emit(system('task_started', { task_id: 'agent-1', run_id: 'run-a', tool_use_id: 'agent-call', task_type: 'local_agent', description: '查', is_backgrounded: true }));
+  c.query.init();
+  // Handled, it leaves the list and the loop goes idle: its end not known, then told.
+  await c.emit({ type: 'user', message: { role: 'user', content: '<task-notification>' }, origin: { kind: 'task-notification', runId: 'run-a' } },
+    system('background_tasks_changed', { tasks: [] }), system('session_state_changed', { state: 'idle' }), system('task_notification', { task_id: 'agent-1', status: 'failed' }));
+  await c.emit(system('task_started', { task_id: 'agent-1', run_id: 'run-b', tool_use_id: 'send-call', task_type: 'local_agent', description: '再查' }));
+  assert.deepEqual(wait(c, 'agent-1').map(w => w.state), ['waiting', 'handling', 'failed']);
+  assert.deepEqual(await checked(c, { handlingWaitIds: ['agent-1', 'agent-1#2'] }), { execution: 'idle', waits: [
+    { waitId: 'agent-1', state: 'failed' }, { waitId: 'agent-1#2', state: 'waiting' }] });
+});
+
+test('a subagent\'s subagent that ended and was continued before its session was known checks its earlier run as it ended, in that session', async t => {
+  const c = await setup(t); await c.open();
+  await c.prompt('hello');
+  // The parent listed before its start: its session is not known yet, and what it launches is held.
+  await c.emit(system('background_tasks_changed', { tasks: [{ task_id: 'agent-1', task_type: 'local_agent', description: '父' }] }),
+    system('task_started', { task_id: 'agent-2', tool_use_id: 'nested-call', task_type: 'local_agent', description: '子', is_backgrounded: true, parent_task_id: 'agent-1' }),
+    system('task_notification', { task_id: 'agent-2', status: 'completed' }),
+    system('task_started', { task_id: 'agent-2', tool_use_id: 'nested-send', task_type: 'local_agent', description: '子再查', parent_task_id: 'agent-1' }));
+  assert.deepEqual(wait(c, 'agent-2'), []);
+  await c.emit(system('task_started', { task_id: 'agent-1', tool_use_id: 'agent-call', task_type: 'local_agent', description: '父' }));
+  assert.deepEqual(c.waits().filter(w => w.waitId.startsWith('agent-2')).map(w => [w.sessionId, w.waitId, w.state]),
+    [['agent-call', 'agent-2', 'waiting'], ['agent-call', 'agent-2', 'done'], ['agent-call', 'agent-2#2', 'waiting']]);
+  assert.deepEqual(await checked(c, { sessionId: 'agent-call', handlingWaitIds: ['agent-2', 'agent-2#2'] }), { execution: 'unknown', waits: [
+    { waitId: 'agent-2', state: 'done' }, { waitId: 'agent-2#2', state: 'waiting' }] });
+  assert.deepEqual(await checked(c, { handlingWaitIds: ['agent-2'] }), { execution: 'idle', waits: [{ waitId: 'agent-2', state: 'unknown' }] });
+});
+
+test('a task that left the list of background tasks is not known to have ended any way: handled, its turn missing its result, it leaves as ended_unknown', async t => {
+  await t.test('left before a turn of Claude\'s own took it up', async t => {
+    const c = await setup(t); await c.open();
+    await c.prompt('hello');
+    await c.emit(system('task_started', { task_id: 'bg-gone', run_id: 'run-gone', task_type: 'local_bash', description: '消失的', is_backgrounded: true }),
+      system('background_tasks_changed', { tasks: [] }));
+    c.query.init();
+    await c.emit({ type: 'user', message: { role: 'user', content: '<task-notification>' }, origin: { kind: 'task-notification', runId: 'run-gone' } });
+    assert.deepEqual(await checked(c, { handlingWaitIds: ['bg-gone'] }), { execution: 'running', waits: [{ waitId: 'bg-gone', state: 'handling' }] });
+    await c.emit(system('session_state_changed', { state: 'idle' }));
+    assert.deepEqual(wait(c, 'bg-gone').map(w => w.state), ['waiting', 'handling']);
+    assert.equal(c.session.waits.handling, false);
+    assert.deepEqual(await checked(c, { handlingWaitIds: ['bg-gone'] }), { execution: 'idle', waits: [{ waitId: 'bg-gone', state: 'ended_unknown' }] });
+    // Its end told later says how.
+    await c.emit(system('task_notification', { task_id: 'bg-gone', status: 'completed' }));
+    assert.deepEqual(wait(c, 'bg-gone').map(w => w.state), ['waiting', 'handling', 'done']);
+    assert.deepEqual(await checked(c, { handlingWaitIds: ['bg-gone'] }), { execution: 'idle', waits: [{ waitId: 'bg-gone', state: 'done' }] });
+  });
+  // A subagent handled that left the list, continued: its earlier run is told nothing, and checks as not known.
+  for (const idleFirst of [true, false]) await t.test(idleFirst ? 'a subagent continued once the loop is idle' : 'a subagent continued in the turn that handles it', async t => {
+    const c = await setup(t); await c.open();
+    await c.prompt('hello');
+    await c.emit(system('task_started', { task_id: 'agent-1', run_id: 'run-a', tool_use_id: 'agent-call', task_type: 'local_agent', description: '查', is_backgrounded: true }));
+    c.query.init();
+    await c.emit({ type: 'user', message: { role: 'user', content: '<task-notification>' }, origin: { kind: 'task-notification', runId: 'run-a' } },
+      system('background_tasks_changed', { tasks: [] }), ...idleFirst ? [system('session_state_changed', { state: 'idle' })] : []);
+    await c.emit(system('task_started', { task_id: 'agent-1', run_id: 'run-b', tool_use_id: 'send-call', task_type: 'local_agent', description: '再查' }));
+    if (!idleFirst) await c.emit(system('session_state_changed', { state: 'idle' }));
+    assert.deepEqual(wait(c, 'agent-1').map(w => w.state), ['waiting', 'handling'], 'never told done');
+    assert.deepEqual(wait(c, 'agent-1#2').map(w => w.state), ['waiting']);
+    assert.equal(c.session.waits.handling, false);
+    assert.deepEqual(await checked(c, { handlingWaitIds: ['agent-1', 'agent-1#2'] }), { execution: 'idle', waits: [
+      { waitId: 'agent-1', state: 'ended_unknown' }, { waitId: 'agent-1#2', state: 'waiting' }] });
+  });
+});
+
+test('what a turn of Claude\'s own took up in a subagent\'s session leaves it as the loop goes idle, in that session; what still goes there is not touched', async t => {
+  const c = await compactable(t);
+  await c.prompt('hello');
+  await c.emit(system('task_started', { task_id: 'agent-1', tool_use_id: 'agent-call', task_type: 'local_agent', description: '子 Agent', is_backgrounded: true }),
+    ...[['child-ok', 'run-ok'], ['child-gone', 'run-gone'], ['child-run', 'run-run']].map(([id, run]) => system('task_started',
+      { task_id: id, run_id: run, tool_use_id: `${id}-call`, task_type: 'local_bash', description: id, is_backgrounded: true, parent_task_id: 'agent-1' })),
+    system('task_notification', { task_id: 'child-ok', status: 'completed' }));
+  // A turn taking up what ended, one taking up what is not known to have, each missing its result.
+  for (const origin of [{ kind: 'task-notification' }, { kind: 'task-notification', runId: 'run-gone' }]) {
+    c.query.init();
+    await c.emit({ type: 'user', message: { role: 'user', content: '<task-notification>' }, origin });
+    assert.equal(c.session.waits.handling, true);
+    await c.emit(system('session_state_changed', { state: 'idle' }));
+    assert.equal(c.session.waits.handling, false);
+  }
+  const told = id => c.waits().filter(w => w.waitId === id).map(w => [w.sessionId, w.state]);
+  assert.deepEqual(told('child-ok'), [['agent-call', 'waiting'], ['agent-call', 'handling'], ['agent-call', 'done']]);
+  assert.deepEqual(told('child-gone'), [['agent-call', 'waiting'], ['agent-call', 'handling']]);
+  assert.deepEqual(told('child-run'), [['agent-call', 'waiting']]);
+  assert.deepEqual(await checked(c, { sessionId: 'agent-call', handlingWaitIds: ['child-ok', 'child-gone', 'child-run'] }), { execution: 'unknown', waits: [
+    { waitId: 'child-ok', state: 'done' }, { waitId: 'child-gone', state: 'ended_unknown' }, { waitId: 'child-run', state: 'waiting' }] });
+  assert.deepEqual(await checked(c, { handlingWaitIds: ['child-gone'] }), { execution: 'idle', waits: [{ waitId: 'child-gone', state: 'unknown' }] });
+  assert.deepEqual((await c.ask()).result, { compacted: true, before: 180000, after: 9000 });
+});
+
+test('what a subagent asks is its session\'s: the main session idle meanwhile is not asking, and its turn leaves as the loop goes idle', async t => {
+  const c = await setup(t); await c.open();
+  await c.prompt('hello');
+  await c.emit(system('task_started', { task_id: 'agent-1', tool_use_id: 'agent-call', task_type: 'local_agent', description: '子 Agent', is_backgrounded: true }));
+  const asking = c.query.options.canUseTool('Bash', { command: 'ls' }, { signal: new AbortController().signal, toolUseID: 'child-bash', agentID: 'agent-1', suggestions: [] });
+  const request = await c.asked('session/request_permission');
+  assert.equal(request.params.sessionId, 'agent-call');
+  assert.equal((await checked(c)).execution, 'idle');
+  // A turn of Claude's own that says something and misses its result, while the subagent still asks.
+  c.query.init();
+  await c.emit({ type: 'assistant', message: { id: 'own', content: [{ type: 'text', text: '自己继续' }] } });
+  assert.deepEqual(await checked(c, { handlingWaitIds: ['turn-1'] }), { execution: 'running', waits: [{ waitId: 'turn-1', state: 'handling' }] });
+  await c.emit(system('session_state_changed', { state: 'idle' }));
+  assert.equal(c.session.waits.handling, false);
+  assert.deepEqual(await checked(c, { handlingWaitIds: ['turn-1'] }), { execution: 'idle', waits: [{ waitId: 'turn-1', state: 'ended_unknown' }] });
+  c.answer(request.id, { outcome: { outcome: 'selected', optionId: 'allow-once' } });
+  assert.equal((await asking).behavior, 'allow');
+});
+
+test('an MCP server\'s request while a compaction Coda asked for goes is asked of Coda, but takes the turn opened then for none of Claude\'s own', async t => {
+  const c = await compactable(t);
+  await c.prompt('hello');
+  await c.emit(system('task_started', { task_id: 'bg-done', run_id: 'run-done', task_type: 'local_bash', description: '后台', is_backgrounded: true }),
+    system('task_notification', { task_id: 'bg-done', status: 'completed' }));
+  const { asked, id } = await manualCompaction(c);
+  const messages = limited(id);
+  await c.emit(...messages.slice(0, -2));
+  // It says not whose it is: a subagent's MCP tool may ask.
+  const answered = c.query.options.onElicitation({ mode: 'form', message: '填写数字', requestedSchema: { type: 'object', properties: { n: { type: 'integer' } } } },
+    { signal: new AbortController().signal });
+  const request = await c.asked('elicitation/create');
+  assert.equal(request.params.sessionId, c.sessionId);
+  assert.ok(!c.waits().some(w => w.state === 'handling'), 'nothing taken up');
+  c.answer(request.id, { action: 'accept', content: { n: 1 } });
+  assert.deepEqual(await answered, { action: 'accept', content: { n: 1 } });
+  await c.emit(...messages.slice(-2));
+  assert.deepEqual((await asked).result, { compacted: false, reason: WEEKLY });
+  assert.deepEqual(wait(c, 'bg-done').map(w => w.state), ['waiting', 'done'], 'let go as the session idles, never handled');
+  assert.ok(!c.waits().some(w => w.waitId.startsWith('turn-')), 'no turn of no cause');
+  assert.deepEqual(c.said(), ['hello']);
+});
+
+test('the end of a subagent\'s earlier run told after it was continued is that run\'s, by its run id: the run that goes on is untouched', async t => {
+  const c = await setup(t); await c.open();
+  await c.prompt('hello');
+  await c.emit(system('task_started', { task_id: 'agent-1', run_id: 'run-a', tool_use_id: 'agent-call', task_type: 'local_agent', description: '查', is_backgrounded: true }));
+  c.query.init();
+  await c.emit({ type: 'user', message: { role: 'user', content: '<task-notification>' }, origin: { kind: 'task-notification', runId: 'run-a' } },
+    system('background_tasks_changed', { tasks: [] }), system('session_state_changed', { state: 'idle' }));
+  await c.emit(system('task_started', { task_id: 'agent-1', run_id: 'run-b', tool_use_id: 'send-call', task_type: 'local_agent', description: '再查' }));
+  assert.deepEqual(await checked(c, { handlingWaitIds: ['agent-1', 'agent-1#2'] }), { execution: 'idle', waits: [
+    { waitId: 'agent-1', state: 'ended_unknown' }, { waitId: 'agent-1#2', state: 'waiting' }] });
+  await c.emit(system('task_notification', { task_id: 'agent-1', run_id: 'run-a', status: 'failed', output_file: '', summary: '' }));
+  assert.deepEqual(wait(c, 'agent-1').map(w => w.state), ['waiting', 'handling', 'failed']);
+  assert.deepEqual(wait(c, 'agent-1#2').map(w => w.state), ['waiting']);
+  assert.deepEqual(await checked(c, { handlingWaitIds: ['agent-1', 'agent-1#2'] }), { execution: 'idle', waits: [
+    { waitId: 'agent-1', state: 'failed' }, { waitId: 'agent-1#2', state: 'waiting' }] });
+  // An end of a run not the one going, told again or late, is not the one going's.
+  await c.emit(system('task_updated', { task_id: 'agent-1', run_id: 'run-a', patch: { status: 'completed' } }));
+  assert.deepEqual(wait(c, 'agent-1#2').map(w => w.state), ['waiting']);
+  assert.equal(wait(c, 'agent-1').at(-1).state, 'failed');
+  // One that names no run is the run going's, told as the loop is idle.
+  await c.emit(system('task_notification', { task_id: 'agent-1', status: 'completed', output_file: '', summary: '' }), system('session_state_changed', { state: 'idle' }));
+  assert.deepEqual(wait(c, 'agent-1#2').map(w => w.state), ['waiting', 'done']);
 });

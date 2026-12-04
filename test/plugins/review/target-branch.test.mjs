@@ -69,11 +69,11 @@ test('the base check waits only when the PR base differs from the configured tar
     assert.equal(result.code, 0, result.stderr);
     assert.deepEqual(result.outputs, { stacked, base, target: effective });
     if (stacked === 'true') {
-      assert.ok(result.summary.includes(`当前 base 为 ${base}，等待改到合并目标分支 ${effective}`));
+      assert.ok(result.summary.includes(`base 是 ${base}，不是合并目标分支 ${effective}`));
       assert.match(result.summary, /不会自动修改 PR 的 base/);
     } else assert.equal(result.summary, '');
     assert.equal(result.calls.length, 1);
-    assert.deepEqual(result.calls[0].slice(0, 2), ['api', 'repos/acme/app/pulls/4']);
+    assert.deepEqual(result.calls[0].slice(0, 4), ['api', '--hostname', 'github.com', 'repos/acme/app/pulls/4']);
   }
 });
 
@@ -83,8 +83,8 @@ test('merging a configured non-default branch keeps the reviewed head guard and 
     const approved = run('approval', { BASE: target,
       APPROVED: JSON.stringify({ options: { deploy: true, preview: true, notify: true } }) });
     assert.equal(approved.code, 0, approved.stderr);
-    assert.deepEqual([approved.outputs.base, approved.outputs.deleteBranch, approved.outputs.deploy, approved.outputs.release, approved.outputs.releaseKinds, approved.outputs.notify],
-      [target, 'false', 'true', 'true', 'preview', 'true']);
+    assert.deepEqual([approved.outputs.base, approved.outputs.deleteBranch, approved.outputs.notify, approved.outputs.only],
+      [target, 'false', 'true', '[]']);
     const result = run('merge', { TARGET: target, FAKE_BASE: target, METHOD: 'rebase', WHAT: approved.outputs.what });
     assert.equal(result.code, 0, result.stderr);
     assert.deepEqual(result.calls[1], ['pr', 'merge', url, '--rebase', '--match-head-commit', head]);
@@ -105,7 +105,7 @@ test('a base changed on GitHub cannot merge into another branch or follow a newl
     assert.deepEqual([result.outputs.merged, result.outputs.refused], ['false', 'true']);
     assert.ok(result.outputs.reason.includes(`base 是 ${base}，不是合并目标分支 ${target}`));
     assert.equal(result.calls.length, 1);
-    assert.deepEqual(result.calls[0].slice(0, 2), ['api', 'repos/acme/app/pulls/4']);
+    assert.deepEqual(result.calls[0].slice(0, 4), ['api', '--hostname', 'github.com', 'repos/acme/app/pulls/4']);
   }
 });
 

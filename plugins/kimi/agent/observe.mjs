@@ -2,16 +2,18 @@ import { constants, watch } from 'node:fs';
 import { open, readdir, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { homedir } from 'node:os';
-import { KimiSubagentBridge } from './subagents.mjs';
+import { KimiSubagentBridge, loopUpdate } from './subagents.mjs';
+import { wireUsage } from './usage.mjs';
 
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const identifier = value => typeof value === 'string' && /^[\w-]+$/.test(value);
-const unread = () => null;
 
 // What Kimi keeps of a session in its own files (KIMI_CODE_HOME): its tasks, its main agent's turns, the crons it scheduled
 // (`cron.add` / `cron.delete` / `cron.cursor` on the main wire) and its subagents' own conversations, which its ACP does
-// not tell. These files are an implementation detail, not an ACP contract. Accept only the layout inspected in 2.1.1; a
-// new version simply loses this observation.
+// not tell. These files are an implementation detail, not an ACP contract. Accept only the layout inspected in 2.1.1; under
+// another version the observation is not made, and both say so (`unread`, relay.mjs), the layout of 2.1.1 that is not as
+// understood by which way it is not. SUPPORTED is also the version the install pins (scripts/install.mjs), and the manifest's
+// `minimum` for the `kimi` tool, which a test holds equal to it: Coda stops the agent under anything older.
 export const SUPPORTED = '2.1.1';
 // Bounded ordinary-file reads also prevent a broken index/FIFO from holding up
 // the entry. No paths, prompts, task output or credentials leave this module.
@@ -40,11 +42,15 @@ async function contained(root, path) {
 }
 
 // The session `sessionId` that Kimi keeps for `cwd`. `startedAt`: when this agent process started; a subagent's run from
-// before it is another process's, whose conversation is not told again.
-export function kimiSession({ sessionId, cwd, env = {}, version, startedAt = 0 }) {
+// before it is another process's, whose conversation is not told again. `unread`: why a look found nothing, each time.
+export function kimiSession({ sessionId, cwd, env = {}, version, startedAt = 0, unread: told = () => {} }) {
+  const unread = reason => { told(reason); return null; };
   const home = env.KIMI_CODE_HOME || join(env.HOME || homedir(), '.kimi-code');
   let directory;
   let subagents;
+  // Lines of the main wire whose goal and turns were already given (`main`). The first look gives what it finds as of
+  // its end: the wire before it is another process's, or this one's from before it looked.
+  let given = null;
   return {
   // Calls `changed` whenever the session's files may have changed, and once its watches are in place; `lost` if one
   // breaks. Its directory is watched whole; its main agent's wire is a file appended to, whose watch (that of a file) is
@@ -70,11 +76,15 @@ export function kimiSession({ sessionId, cwd, env = {}, version, startedAt = 0 }
   // when its main agent last ended a turn (`turnEndedAt`, 0 for never), every cron the wire still tells of (`crons`, each
   // `waiting`, `handling`, `done` or `cancelled`, with the created time and fire cursor its next fire is counted from) and
   // the schedule config that count uses (`schedule`), and what its subagents said since the last look, to `emit` as their
-  // own sessions' updates. A cron's prompt does not leave here, only a short title cut from its first line. Null when the
-  // files are not this session's, or not laid out as understood; a read that fails (a file being written) throws. A cron
-  // event that is not the shape understood is skipped, so one of them cannot hide the tasks.
+  // own sessions' updates. `main` is what the main wire added since the last look, in its order, for turns.mjs: the goal
+  // as it changes, each main turn as it begins and ends (with the error a failed one ended with), each step's usage of a
+  // Coda prompt's turn (`usage`, summed by the turn), and what is said in a
+  // goal's or Coda's prompt's turn (as ACP updates), and each compaction of its context as it begins and ends; it opens with the goal and the turns still going as of the last look. A cron's prompt and a goal's objective
+  // do not leave here, only a short title cut from the first line. Null when the files are not this session's, or not laid
+  // out as understood; a read that fails (a file being written) throws. A cron or goal event that is not the shape
+  // understood is skipped, so one of them cannot hide the tasks.
   async observe({ signal, emit = () => {} }) {
-    if (version !== SUPPORTED) return unread('unsupported_version');
+    if (version !== SUPPORTED) return unread('files:version');
     if (!identifier(sessionId) || !isAbsolute(home ?? '') || !isAbsolute(cwd ?? '')) return unread('unbound_session');
     const root = await realpath(join(home, 'sessions')), workspace = await realpath(cwd);
     if (!directory) {
@@ -92,10 +102,11 @@ export function kimiSession({ sessionId, cwd, env = {}, version, startedAt = 0 }
     }
     const session = await contained(root, directory);
     const state = JSON.parse(await read(join(session, 'state.json'), 1024 * 1024, signal));
-    if (state.version !== 2 || state.id !== sessionId || typeof state.cwd !== 'string' ||
-      await realpath(state.cwd) !== workspace || !object(state.agents) || !object(state.agents.main)) return unread('unsupported_layout');
+    if (state.version !== 2) return unread('files:state.version');
+    if (state.id !== sessionId || typeof state.cwd !== 'string' ||
+      await realpath(state.cwd) !== workspace || !object(state.agents) || !object(state.agents.main)) return unread('files:layout');
     const agents = Object.keys(state.agents);
-    if (agents.length > 256 || !agents.every(identifier)) return unread('unsupported_layout');
+    if (agents.length > 256 || !agents.every(identifier)) return unread('files:layout');
 
     const records = [];
     for (const id of agents) {
@@ -104,16 +115,16 @@ export function kimiSession({ sessionId, cwd, env = {}, version, startedAt = 0 }
       try { tasks = await contained(agent, join(agent, 'tasks')); }
       catch (error) { if (error.code === 'ENOENT') continue; throw error; }
       const files = await readdir(tasks, { withFileTypes: true });
-      if (files.length > 4096) return unread('unsupported_layout');
+      if (files.length > 4096) return unread('files:layout');
       for (const file of files) {
         signal.throwIfAborted();
         if (!file.name.endsWith('.json')) continue;
-        if (!file.isFile()) return unread('unsupported_layout');
+        if (!file.isFile()) return unread('files:layout');
         const task = JSON.parse(await read(join(tasks, file.name), 1024 * 1024, signal));
         if (!object(task) || !identifier(task.taskId) || file.name !== `${task.taskId}.json` ||
-          !['agent', 'process'].includes(task.kind) || typeof task.status !== 'string') return unread('unsupported_layout');
+          !['agent', 'process'].includes(task.kind) || typeof task.status !== 'string') return unread('files:layout');
         if (task.status !== 'running' && (!['completed', 'failed', 'killed', 'lost', 'timed_out'].includes(task.status) ||
-          !Number.isSafeInteger(task.endedAt) || task.endedAt <= 0)) return unread('unsupported_layout');
+          !Number.isSafeInteger(task.endedAt) || task.endedAt <= 0)) return unread('files:layout');
         records.push(task);
       }
     }
@@ -126,35 +137,99 @@ export function kimiSession({ sessionId, cwd, env = {}, version, startedAt = 0 }
     const wire = await read(join(session, 'agents/main/wire.jsonl'), 32 * 1024 * 1024, signal);
     const lines = wire.trimEnd().split('\n');
     const metadata = JSON.parse(lines.shift());
-    if (metadata.type !== 'metadata' || metadata.protocol_version !== '1.5') return unread('unsupported_layout');
+    if (metadata.type !== 'metadata') return unread('files:layout');
+    if (metadata.protocol_version !== '1.5') return unread('files:wire.protocol_version');
     // `cron.delete` is written when a fire is delivered and when CronDelete removes a job during a turn that is not that
     // fire. Which one it was is kept with the job: the open `cron_job` turn, that turn once it ended, or the delete that
     // landed inside some other turn already going. A delete before any such turn is not a cancel: the fire's turn.prompt
     // is written after the delete. `cron.cursor` is the ideal minute that fire advanced to.
     const crons = new Map();
     const span = { turn: null };
-    let turnId = null, turnEndedAt = 0;
-    for (const line of lines) {
+    // Main turns begun and not yet ended. Kimi writes the next turn's start before the end of the one it follows.
+    const going = new Map();
+    const main = [];
+    let turnEndedAt = 0, goal = null, loopTurn = null;
+    const since = () => {
+      if (goal) main.push({ type: 'goal', id: goal.id, title: goal.title, active: goal.active });
+      for (const [turnId, turn] of going) if (turn.kind) main.push({ type: 'turn', turnId, ...turn });
+    };
+    const from = given ?? lines.length;
+    for (let i = 0; i < lines.length; i++) {
       signal.throwIfAborted();
-      const event = JSON.parse(line);
+      if (i === from) since();
+      const fresh = i >= from, event = JSON.parse(lines[i]);
       if (event.type === 'cron.add') noteCron(crons, event);
       else if (event.type === 'cron.delete') dropCron(crons, event, span.turn);
       else if (event.type === 'cron.cursor') noteCursor(crons, event);
       else if (event.type === 'agent.turn.started' || (event.type === 'turn.prompt' && event.agentId === 'main')) {
         if (!span.turn || span.turn.turnId !== event.turnId) span.turn = { turnId: event.turnId, time: event.time, prompted: false, jobId: undefined };
-        turnId = event.turnId;
-        if (event.type === 'turn.prompt') noteFire(crons, event, span.turn);
+        if (!going.has(event.turnId)) going.set(event.turnId, {});
+        if (event.type === 'turn.prompt') {
+          noteFire(crons, event, span.turn);
+          const turn = { kind: turnKind(event.origin), time: event.time };
+          going.set(event.turnId, turn);
+          if (fresh) main.push({ type: 'turn', turnId: event.turnId, ...turn });
+        }
       } else if (event.type === 'turn.ended') {
-        if (event.agentId !== 'main' || event.turnId !== turnId || !['completed', 'cancelled', 'failed', 'blocked'].includes(event.reason) ||
-          !Number.isSafeInteger(event.time) || event.time <= 0) return unread('unsupported_layout');
+        if (event.agentId !== 'main' || !going.has(event.turnId) || !['completed', 'cancelled', 'failed', 'blocked'].includes(event.reason) ||
+          !Number.isSafeInteger(event.time) || event.time <= 0) return unread('files:layout');
+        going.delete(event.turnId);
         turnEndedAt = event.time;
         for (const cron of crons.values()) if (cron.fireTurn === event.turnId) cron.fireEnded = true;
-        span.turn = null;
+        if (span.turn?.turnId === event.turnId) span.turn = null;
+        if (fresh) main.push({ type: 'ended', turnId: event.turnId, reason: event.reason, ...(object(event.error) ? { error: event.error } : {}) });
+      } else if (event.type === 'usage.record') {
+        // A step's usage as the wire records it, written in the turn it is used in (it names no turn; `usageScope` 'turn'),
+        // and counted only as a look reads it happening: what the first look replays of what already ran belongs to no
+        // answer. The `step.end` beside it says the same and is not read (subagents.mjs), so nothing is counted twice. A
+        // goal's or cron's turn belongs to no prompt of Coda's, a subagent's usage is in its own wire, and a record that
+        // says no readable count is no record.
+        const turn = fresh && event.agentId === 'main' && event.usageScope === 'turn' ? going.get(span.turn?.turnId) : undefined;
+        const usage = turn?.kind === 'user' ? wireUsage(event.usage) : null;
+        if (usage) main.push({ type: 'usage', turnId: span.turn.turnId, usage });
+      } else if (COMPACTION[event.type]) {
+        if (fresh && event.agentId === 'main') main.push({ type: 'compaction', phase: COMPACTION[event.type], time: event.time });
+      } else if (event.type === 'goal.create' || event.type === 'goal.update' || event.type === 'goal.clear') {
+        const next = noteGoal(goal, event);
+        if (next === goal) continue;
+        goal = next;
+        if (fresh) main.push({ type: 'goal', id: goal.id, title: goal.title, active: goal.active });
+      } else if (event.type === 'context.append_loop_event' && event.agentId === 'main' && object(event.event)) {
+        // A call's result names no turn: it is of the turn its call was made in, the one the loop is in.
+        if (event.event.turnId !== undefined) loopTurn = Number(event.event.turnId);
+        const kind = going.get(loopTurn)?.kind;
+        if (!fresh || (kind !== 'goal' && kind !== 'user')) continue;
+        const update = loopUpdate(event.event, { messageId: event.event.uuid, toolCallId: `${loopTurn}:${event.event.toolCallId}` });
+        if (update) main.push({ type: 'update', turnId: loopTurn, update });
       }
     }
-    return { tasks, turnEndedAt, schedule: await cronClock(home, env, signal),
+    if (from >= lines.length) since();
+    given = lines.length;
+    return { tasks, turnEndedAt, main, schedule: await cronClock(home, env, signal),
       crons: [...crons.values()].map(publishCron) };
   } };
+}
+
+// How the main wire tells its context being compacted (`full_compaction.begin` of an auto or a manual one, then one of the others).
+const COMPACTION = { 'full_compaction.begin': 'begin', 'full_compaction.complete': 'complete', 'full_compaction.cancel': 'cancel' };
+// Who began a main turn: Coda's prompt (`user`), the goal (`goal`), or something else Kimi took up.
+function turnKind(origin) {
+  if (origin?.kind === 'user') return 'user';
+  return origin?.kind === 'system_trigger' && origin.name === 'goal_continuation' ? 'goal' : 'other';
+}
+// Kimi's goal as its wire leaves it: `active` while Kimi keeps continuing toward it. Each time it turns active it is
+// waited on afresh (`id`), since a wait that ended cannot begin again. A clear ends it.
+function noteGoal(goal, event) {
+  if (event.type === 'goal.clear') return goal?.active ? { ...goal, active: false } : goal;
+  if (event.type === 'goal.create') {
+    if (!identifier(event.goalId) || typeof event.objective !== 'string') return goal;
+    return { goalId: event.goalId, runs: 1, id: event.goalId, title: event.objective.split(/\r?\n/, 1)[0].trim().slice(0, 100),
+      active: event.status === undefined || event.status === 'active' };
+  }
+  if (!goal || typeof event.status !== 'string' || (event.goalId !== undefined && event.goalId !== goal.goalId)) return goal;
+  const active = event.status === 'active';
+  if (active === goal.active) return goal;
+  return active ? { ...goal, runs: goal.runs + 1, id: `${goal.goalId}:${goal.runs + 1}`, active } : { ...goal, active };
 }
 
 // A cron.add that is not the shape from 2.1.1 is ignored. A later add of the same id replaces it.

@@ -1,0 +1,64 @@
+/* 模型路由管理页：只用 App 的外观变量（`--coda-*`，随 coda-dark / coda-light 变），先照手机竖屏排版，宽屏再分两栏。 */
+:root {
+  font: var(--coda-font-size, 13px)/1.45 var(--coda-font, -apple-system, system-ui, sans-serif);
+  color: var(--coda-foreground, #1d1d1f); background: transparent;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left; }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--coda-accent, #0a84ff); outline-offset: 2px; border-radius: 6px; }
+button:disabled { opacity: .45; cursor: default; }
+.secondary { color: var(--coda-secondary, #6e6e73); }
+.num { font-variant-numeric: tabular-nums; }
+.truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.small { font-size: .85em; }
+.warn { color: var(--coda-orange, #ff9500); }
+.ok { color: var(--coda-green, #34c759); }
+p { margin: 0; overflow-wrap: anywhere; }
+
+.page { max-width: 1100px; margin: 0 auto; padding: 12px 16px 24px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 22px; }
+@media (min-width: 900px) {
+  .page { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); grid-template-areas: "top top" "editor leaves" "editor diag"; align-items: start; }
+  .page > :nth-child(1) { grid-area: top; } .page > :nth-child(2) { grid-area: editor; }
+  .page > :nth-child(3) { grid-area: leaves; } .page > :nth-child(4) { grid-area: diag; }
+}
+h2 { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0 0 8px 4px; font-size: .9em; font-weight: 400; color: var(--coda-secondary, #6e6e73); }
+h3 { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; margin: 0 0 6px; font-size: 1em; font-weight: 600; }
+.act { color: var(--coda-accent, #0a84ff); }
+.empty { padding: 4px 4px 0; color: var(--coda-secondary, #6e6e73); }
+.empty.small { font-size: .85em; }
+
+.card { padding: 12px 14px; border-radius: var(--coda-radius-card, 12px); background: var(--coda-secondary-background, rgba(120, 120, 128, .08)); }
+.card + .card { margin-top: 10px; }
+.version { margin: 0 4px 8px; font-weight: 600; }
+.anchor { margin: 8px 4px 0; }
+section > .warn, section > .act { margin: 8px 4px 0; display: block; }
+.nodes { display: flex; flex-direction: column; gap: 8px; }
+.node { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
+.node .who { flex: 1 1 100%; font-weight: 600; }
+.meta { display: inline-flex; align-items: baseline; gap: 6px; }
+.who { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.tag { flex: none; padding: 0 4px; border: 1px solid var(--coda-tertiary, #8e8e93); border-radius: 4px; font-size: .8em; font-weight: 600; color: var(--coda-secondary, #6e6e73); }
+.tag.on { border-color: var(--coda-accent, #0a84ff); color: var(--coda-accent, #0a84ff); }
+.tag.warn { border-color: var(--coda-orange, #ff9500); color: var(--coda-orange, #ff9500); }
+
+.line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-bottom: 6px; }
+input[type="text"], select { min-width: 0; flex: 1 1 140px; padding: 6px 8px; font: inherit; color: inherit; border: 1px solid var(--coda-separator, rgba(60, 60, 67, .18)); border-radius: 8px; background: var(--coda-background, Canvas); }
+select { flex: 1 1 180px; }
+.check { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.step { flex: none; padding: 4px 6px; color: var(--coda-accent, #0a84ff); }
+.api { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--coda-separator, rgba(60, 60, 67, .18)); }
+.tier { margin: 8px 0 0; padding: 8px 10px; border-radius: 8px; background: var(--coda-fill, rgba(120, 120, 128, .12)); }
+.member { margin: 6px 0; padding: 6px 0; border-top: 1px solid var(--coda-separator, rgba(60, 60, 67, .18)); }
+.member.off { opacity: .6; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { max-width: 100%; padding: 2px 8px; border-radius: 10px; background: var(--coda-secondary-background, rgba(120, 120, 128, .08)); overflow-wrap: anywhere; color: var(--coda-accent, #0a84ff); }
+.foot { margin-top: 12px; }
+.foot > p { margin-bottom: 6px; }
+
+.proto { margin-top: 6px; }
+.leaf { padding: 6px 0; }
+.leaf .who { flex: 1 1 auto; }
+.models { margin-top: 2px; }
+.row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; padding: 3px 0; }
+.route { padding: 4px 0; border-top: 1px solid var(--coda-separator, rgba(60, 60, 67, .18)); overflow-wrap: anywhere; }

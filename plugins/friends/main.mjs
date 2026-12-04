@@ -1,0 +1,127 @@
+// 好友插件的模块（Coda 的 docs/plugins.md「插件宿主」）。好友页自己的 Accord 读写在页面里发起（页面用自己的 coda.watch /
+// coda.call）；模块管这几样：
+// - 业务无关的社交网关 friends/social@1（lib/gateway.mjs）：别的插件经它读好友、发布与撤回记录，全部透传 coda/accord@1；
+//   发布策略用 `coda self policy.get|policy.setKind` 读写；
+// - 签名网关的持有方（lib/rpc-holder.mjs）：把本机或同一空间里别的机器的 remote-exec 记录的 exec 授给好友、转发好友签名的调用，
+//   授权与操作记录用 `coda self grants.list|grants.grant|grants.restrict|grants.revoke|ledger.list` 读写。持有方出错不影响社交网关。
+// - 签名网关的调用方（lib/rpc-caller.mjs）：把好友授给本机的记录登记成代理记录，接住对它的 exec 转给好友签名执行。调用方出错不影响社交网关与持有方。
+//   好友授给本机的代理记录用 `coda self proxies.list` 读；授予时可选的 remote-exec 记录（本机的与同空间别的机器的）用 `coda self grants.targets` 读。
+// - 借给好友的 Agent 的出借端（lib/agent-lending.mjs）：把本机支持的 Agent 授给好友机器、发定向目录、持有好友桥记录和处理撤权，
+//   用 `coda self agents.list|agents.grant|agents.revoke` 读写，`agents.targets` 列出本机能借出的 Agent。出借端出错不影响别的。
+// - 好友借给本机的 Agent 的借用端（lib/agent-gateway.mjs）：本机一条 coda/agent-gateway@1，目录是好友发给本机的定向目录，六条流经好友通道转到持有机的好友桥；
+//   只接本机 Coda 自己的调用。借用端出错不影响别的。
+// 持有方、调用方、出借端的这几样（shared）好友页也经视图消息调用。
+// - 好友页是目录聚合视图，读的是目录里的 friends/machine@1：模块跟着网关已有的 Accord 订阅，把本机的身份与好友摘要写成一条记录（lib/machine-record.mjs）。
+import { rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { createClaudeProxy } from './lib/claude-proxy.mjs';
+import { createAgentGateway } from './lib/agent-gateway.mjs';
+import { createLending } from './lib/agent-lending.mjs';
+import { createSessionRead, SHARE } from './lib/session-read.mjs';
+import { createGateway } from './lib/gateway.mjs';
+import { createMachineRecord } from './lib/machine-record.mjs';
+import { createCaller } from './lib/rpc-caller.mjs';
+import { sandboxHint } from './lib/rpc-format.mjs';
+import { createHolder } from './lib/rpc-holder.mjs';
+import { createRpcStore } from './lib/rpc-store.mjs';
+
+const HOLDER_ACTIONS = ['grants.list', 'grants.grant', 'grants.restrict', 'grants.revoke', 'ledger.list'];
+const LENDING_ACTIONS = ['agents.list', 'agents.grant', 'agents.revoke', 'agents.targets'];
+const TARGET_KIND = 'remote-exec/machine@1';
+let gateway = null, machineRecord = null, holder = null, caller = null, callerStart = null, callerDown = null, lending = null, agentGateway = null, claudeProxy = null;
+const handles = [];
+
+export async function activate(coda) {
+  const dir = coda.plugin.state;
+  gateway = createGateway(coda, dir);
+  const sessionShares = createSessionRead(coda, gateway);
+  // 好友页的「共享」一节用的：持有方的五个操作、调用方的代理记录、可授出的 remote-exec 记录。
+  const shared = {
+    'sessions.list': sessionShares.list,
+    'sessions.targets': sessionShares.targets,
+    'sessions.grant': sessionShares.grant,
+    'sessions.revoke': sessionShares.revoke,
+    ...Object.fromEntries(HOLDER_ACTIONS.map(name => [name, input => {
+      if (!holder) throw new Error('这台机器没有插件状态目录，好友授权存不下');
+      return holder.self[name](input);
+    }])),
+    ...Object.fromEntries(LENDING_ACTIONS.map(name => [name, input => {
+      if (!lending) throw new Error('这台机器没有插件状态目录，借出 Agent 的授权存不下');
+      return lending.self[name](input);
+    }])),
+    'proxies.list': async input => {
+      if (!caller) throw new Error('这台机器没有插件状态目录，好友授给本机的授权读不出来');
+      await callerStart;
+      if (callerDown) throw new Error(callerDown);
+      return caller.list(input);
+    },
+    // 本机的在前，然后是同一空间里别的机器自己的；只列 remote-exec 提供的（好友分享来的代理记录 provider 是 friends，不列）。
+    'grants.targets': async () => (await coda.list(TARGET_KIND)).filter(entry => entry.plugin === 'remote-exec')
+      .map(entry => ({ id: entry.id, name: entry.spec?.name ?? entry.id, os: entry.spec?.os ?? '', user: entry.spec?.user ?? '', available: entry.status?.available === true, local: entry.local === true,
+        restrictHint: sandboxHint(entry.spec?.os) })),
+  };
+  coda.views.register('friends', {
+    open(view) {
+      view.onMessage(async message => {
+        const name = message?.type;
+        if (!Object.hasOwn(shared, name) || typeof message.rid !== 'string') return;
+        try { view.postMessage({ type: 'reply', rid: message.rid, ok: true, value: await shared[name](message) }); }
+        catch (e) { view.postMessage({ type: 'reply', rid: message.rid, ok: false, error: String(e?.message ?? e), effects: e?.effects, ...(typeof e?.code === 'string' ? { code: e.code } : {}) }); }
+      });
+    },
+  });
+  for (const [name, fn] of Object.entries(gateway.policy)) handles.push(coda.self.handle(name, input => fn(input ?? {})));
+  // 先挂上再 start：网关订阅 Accord 时给的第一次（ADDED）就是启动时写的那一次。
+  machineRecord = createMachineRecord(coda);
+  handles.push(gateway.onAccord(event => machineRecord.onAccord(event)));
+  await gateway.start();
+  handles.push(await coda.stream(SHARE, 'share', sessionShares.incoming));
+  const sharedRecord = await coda.put({ kind: SHARE, key: 'local' }, { spec: {} });
+  handles.push(await coda.stream(SHARE, 'read', (request, ctx) => sessionShares.outgoing(sharedRecord.owner, request, ctx)));
+  agentGateway = createAgentGateway(coda, { pages: gateway.pages, onAccord: gateway.onAccord });
+  if (dir) {
+    claudeProxy = createClaudeProxy(coda, { targets: () => agentGateway.claude(), bridge: () => lending?.id(), refresh: () => agentGateway.refresh() });
+    await claudeProxy.start().catch(error => console.error(`本机好友 Claude 入口没能启动：${error.message}`));
+  }
+  agentGateway.start().catch(e => console.error(`好友借给本机的 Agent 没能启动：${e?.message ?? e}`));
+  if (dir) {
+    await rm(join(dir, 'workspace-relay-v1'), { recursive: true, force: true })
+      .catch(error => console.error(`清理旧 Claude 目录缓存失败：${error.message}`));
+    const store = createRpcStore(dir), rpc = { store, signRpc: gateway.signRpc, retractRpc: gateway.retractRpc, onAccord: gateway.onAccord, pages: gateway.pages };
+    try {
+      holder = createHolder(coda, rpc);
+      holder.start().catch(() => {});
+    } catch { holder = null; }
+    try {
+      caller = createCaller(coda, rpc);
+      callerStart = caller.start().catch(async e => {
+        // 只有协议确实不在（读它的记录报 not_found）才说没装；别的启动失败按实际原因报。
+        const absent = await coda.list(TARGET_KIND, { scope: 'local' }).then(() => false, error => error?.code === 'not_found');
+        callerDown = absent ? '不可用：这台没装远程执行插件，好友授给本机的远程执行用不了' : `好友授给本机的远程执行没能启动：${e?.message ?? e}`;
+      });
+    } catch { caller = null; }
+    lending = createLending(coda, { ...rpc, reverseMcp: claudeProxy?.reverseMcp });
+    lending.start().catch(e => console.error(`借给好友的 Agent 没能启动：${e?.message ?? e}`));
+  }
+  for (const [name, fn] of Object.entries(shared)) handles.push(coda.self.handle(name, input => fn(input ?? {})));
+}
+
+export function deactivate() {
+  const stopped = claudeProxy?.stop();
+  claudeProxy = null;
+  agentGateway?.stop();
+  agentGateway = null;
+  lending?.stop();
+  lending = null;
+  caller?.stop();
+  caller = null;
+  callerStart = callerDown = null;
+  holder?.stop();
+  holder = null;
+  gateway?.stop();
+  gateway = null;
+  machineRecord?.stop();
+  machineRecord = null;
+  for (const handle of handles.splice(0)) handle?.dispose?.();
+  return stopped;
+}
