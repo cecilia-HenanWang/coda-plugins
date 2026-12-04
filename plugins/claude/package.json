@@ -3,7 +3,7 @@
   "id": "claude",
   "displayName": "Claude",
   "description": "用 Claude Agent SDK 跑会话",
-  "version": "1.22.1",
+  "version": "1.22.2",
   "engines": {
     "coda": 28
   },
@@ -12,7 +12,7 @@
   ],
   "dependencies": {
     "@agentclientprotocol/sdk": "2.6.0",
-    "@anthropic-ai/claude-agent-sdk": "0.3.322"
+    "@anthropic-ai/claude-agent-sdk": "0.3.333"
   },
   "contributes": {
     "agents": [
