@@ -15,6 +15,7 @@ import { agent, PROTOCOL_VERSION, RequestError } from '@agentclientprotocol/sdk'
 import { accountHash, localQuotaId, quotaWindows } from './limits.mjs';
 import { claudeFailure } from './errors.mjs';
 import { sdkEnvironment } from './auth.mjs';
+import { sessionShell } from './session-shell.mjs';
 import { chosenServices, listedModels, serviceReference, serviceSettings } from './providers.mjs';
 import { SessionTitle } from './titles.mjs';
 import { MODEL_EFFORT, MODES, claudeModels, configOptions, reportedModel } from './models.mjs';
@@ -174,6 +175,7 @@ export class ClaudeSession {
       const environment = await this.environment(this.env);
       if (this.phase !== 'starting') throw failure('Claude 会话在启动时已关闭', -32001);
       this.sessionId = resume ?? randomUUID(); this.cwd = dir;
+      const shell = sessionShell(this.env, dir);
       // Coda's servers are stdio ones; the SDK keys them by name.
       const servers = Object.fromEntries(mcpServers.filter(server => typeof server.command === 'string').map(({ name, command, args = [], env = [] }) =>
         [name, { command, args, ...(env.length ? { env: Object.fromEntries(env.map(variable => [variable.name, variable.value])) } : {}) }]));
@@ -192,6 +194,7 @@ export class ClaudeSession {
         // Claude Code reports running and idle only when asked: idle is what ends a task's wait.
         // Claude Code's own temp root (scratchpad, tasks) goes under the directory Coda reclaims with the session; older backends give none.
         env: { ...environment, CLAUDE_CODE_ENTRYPOINT: 'coda', CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1',
+          ...(shell ? { CLAUDE_CODE_SHELL: shell } : {}),
           ...(this.env.CODA_SESSION_TMP ? { CLAUDE_CODE_TMPDIR: this.env.CODA_SESSION_TMP } : {}) },
         // Stop supplies the complete list of scheduled wakeups. A CronCreate result alone cannot tell whether one was later
         // deleted or fired.

@@ -22,6 +22,11 @@ Coda 给会话一个临时目录时（环境变量 `CODA_SESSION_TMP`，绝对�
 - 已经留在 `/private/tmp/claude-*` 下的存量目录不在这里处理。
 - 上一节的 `coda-claude-mcp-*` 会话结束时由入口自己删，不在这个目录里。
 
+## 会话 Shell 执行器
+
+宿主提供 `CODA_SESSION_SHELL_EXECUTOR` 时，Claude 适配器在会话的临时目录生成 SDK 所需的 Shell 启动器。
+它用执行器传递命令、输入输出、退出状态和工作目录。没有执行器时，SDK 按自己的方式启动 Shell。
+
 ## 会话怎样结束、结束后怎么答
 
 SDK 的查询自己结束（Claude 进程被杀、崩溃、正常退出）时，入口把原因记下来：查询抛的错误文字（SDK 已把原生进程的退出码或信号和 stderr 末尾几行写在里面），没有错误就写「Claude SDK 查询结束，没有给出错误」。
