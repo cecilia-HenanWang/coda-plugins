@@ -148,7 +148,7 @@ async function setup(t, { dir, streamError, watchErrors = [], platform = 'darwin
 const catalogs = accord => accord.records.filter(r => r.kind === KIND_AGENTS);
 const read = async reader => new TextDecoder().decode((await reader.read()).value);
 
-test('the bridge protocol is valid, open to friends on exactly its six streams and to no plugin, and the manifest uses lend on coda/agent@1 at Level 45', () => {
+test('the bridge protocol is valid, open to friends on exactly its six streams and to no plugin, and the manifest uses lend on coda/agent@1', () => {
   const definition = manifest.contributes.protocols.find(one => one.name === BRIDGE);
   assert.equal(definitionProblem(definition, { namespace: 'friends', where: BRIDGE }), null);
   const streams = ['acp-out', 'acp-in', 'project-in', 'project-out', 'attachment-in', 'file-out'];
@@ -167,8 +167,9 @@ test('the bridge protocol is valid, open to friends on exactly its six streams a
   assert.ok(manifest.contributes.protocolImplementations.includes(BRIDGE));
   assert.ok(manifest.contributes.reservedAccordKinds.includes(KIND_AGENTS));
   assert.deepEqual(manifest.uses[AGENT], ['read', 'lend']);
-  // 借出 Antigravity 的宿主支持在 API Level 49：门槛只在这里立，不新增运行时能力位；降回去会让新版授出却跑不了 Antigravity。
-  assert.equal(manifest.engines.coda, 49);
+  // 工作目录驱动在宿主 API Level 50 开放。
+  assert.deepEqual(manifest.contributes.agentWorkspaceDriver, { entry: 'agent-workspace/entry.mjs', agents: ['claude-sdk'] });
+  assert.equal(manifest.engines.coda, 50);
 });
 
 test('only Claude and Antigravity on this machine are granted (Codex is not), only to a machine of a friend bound now; nothing is written for a refusal, and the same grant again is the same row', async t => {
