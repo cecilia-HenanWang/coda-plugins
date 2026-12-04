@@ -2,9 +2,14 @@
 // are supplied once at launch, and no request can change them.
 import { createInterface } from 'node:readline';
 import { decode, digestOf, packageFor, receive } from './directory-mirror.mjs';
+import { restoreClaudeTimers, saveClaudeTimers } from './claude-timers.mjs';
 
-const [root, candidates] = process.argv.slice(2);
-let base = [], sent = null;
+const [root, candidates, options] = process.argv.slice(2);
+const { agent, stateDirectory } = JSON.parse(options ?? '{}');
+const localState = stateDirectory && agent === 'claude-sdk' ? {
+  restore: () => restoreClaudeTimers(root, stateDirectory), save: () => saveClaudeTimers(root, stateDirectory),
+} : null;
+let base = [], sent = null, initialized = false;
 
 function after(before, change) {
   if (change.base !== digestOf(before)) throw new Error('好友目录镜像的基线不一致');
@@ -30,6 +35,7 @@ function exchange({ op, files }) {
   }
   if (sent !== null) throw new Error('目录镜像仍在等待上一份回执');
   if (op === 'prepare') {
+    if (initialized) localState?.save();
     const change = packageFor(root, base);
     sent = after(base, decode(change));
     return change;
@@ -37,6 +43,11 @@ function exchange({ op, files }) {
   if (op === 'receive') {
     const incoming = after(base, decode(files));
     apply(files, base);
+    if (initialized) localState?.save();
+    else {
+      localState?.restore();
+      initialized = true;
+    }
     const change = packageFor(root, incoming);
     base = after(incoming, decode(change));
     return change;
@@ -44,10 +55,14 @@ function exchange({ op, files }) {
   throw new Error('不支持的目录镜像请求');
 }
 
-for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
-  let reply;
-  try { reply = { result: exchange(JSON.parse(line)) }; }
-  catch (error) { reply = { error: error.message }; }
-  await new Promise((resolve, reject) => process.stdout.write(JSON.stringify(reply) + '\n', error => error ? reject(error) : resolve()));
-  if (reply.error) break;
+try {
+  for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+    let reply;
+    try { reply = { result: exchange(JSON.parse(line)) }; }
+    catch (error) { reply = { error: error.message }; }
+    await new Promise((resolve, reject) => process.stdout.write(JSON.stringify(reply) + '\n', error => error ? reject(error) : resolve()));
+    if (reply.error) break;
+  }
+} finally {
+  if (initialized) localState?.save();
 }

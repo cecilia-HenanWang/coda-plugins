@@ -22,11 +22,10 @@ Coda 给会话一个临时目录时（环境变量 `CODA_SESSION_TMP`，绝对�
 - 已经留在 `/private/tmp/claude-*` 下的存量目录不在这里处理。
 - 上一节的 `coda-claude-mcp-*` 会话结束时由入口自己删，不在这个目录里。
 
-## 好友出借的 Shell
+## 会话 Shell 执行器
 
-宿主为出借会话给出私有的 `CODA_LENT_SHELL_RELAY` 时，Claude 插件在会话临时目录内生成原生 Shell 启动器。
-启动器把 SDK 的 Bash 命令交给中继，接回输出、退出状态和工作目录。持久定时器文件由插件保存在出借会话的私有配置目录，重连时恢复。
-没有中继的会话使用原生 SDK 的默认 Shell。
+宿主提供 `CODA_SESSION_SHELL_EXECUTOR` 时，Claude 适配器在会话的临时目录生成 SDK 所需的 Shell 启动器。
+它用执行器传递命令、输入输出、退出状态和工作目录。没有执行器时，SDK 按自己的方式启动 Shell。
 
 ## 会话怎样结束、结束后怎么答
 

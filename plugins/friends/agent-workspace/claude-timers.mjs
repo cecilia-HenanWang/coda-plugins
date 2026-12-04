@@ -24,7 +24,7 @@ function stateDirectory(project, create) {
   return dir;
 }
 
-// The workspace copy goes away when a friend disconnects. Keep only the native durable cron file in its private config directory.
+// The workspace copy goes away when a friend disconnects. Keep only the native durable cron file outside the rebuilt mirror.
 export function restoreClaudeTimers(project, native) {
   const saved = readState(join(native, SAVED));
   if (saved) writeFileSync(join(stateDirectory(project, true), TIMERS), saved, { mode: 0o600, flag: 'wx' });
